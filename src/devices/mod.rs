@@ -35,11 +35,26 @@ pub trait RgbDevice: Send {
     fn set_zone_color(&mut self, zone: usize, color: Rgb) -> Result<()>;
 
     fn set_all(&mut self, color: Rgb) -> Result<()> {
-        for z in 0..self.zones().len() {
-            self.set_zone_color(z, color)?;
-        }
-        Ok(())
+        let colors = vec![color; self.zones().len()];
+        self.set_zones(&colors)
     }
+
+    /// Set every zone at once. Devices that write whole-state packets
+    /// (e.g. MSI) override this to send a single write.
+    fn set_zones(&mut self, colors: &[Rgb]) -> Result<()> {
+        // Try every zone even if one fails; report the first error.
+        let mut first_err = None;
+        for (z, &c) in colors.iter().enumerate() {
+            if let Err(e) = self.set_zone_color(z, c) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Ask the device to also store colours in its own memory, where it
+    /// supports that (used by one-shot CLI changes, not by the app).
+    fn set_persistent(&mut self, _persist: bool) {}
 }
 
 /// Probe every backend and return the devices that answered.

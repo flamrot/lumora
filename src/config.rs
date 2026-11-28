@@ -1,22 +1,25 @@
-//! Saved colours, stored at %APPDATA%\LightSync\config.json and re-applied
-//! on startup.
+//! The desired lighting state. Saved at %APPDATA%\LightSync\config.json,
+//! and also what the UI/tray send to the worker to apply.
 
 use crate::devices::Rgb;
+use crate::effects::Effect;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
+    /// true: `effect` drives every zone. false: per-zone static colours.
     pub sync_all: bool,
-    pub sync_color: Rgb,
-    /// device id -> colour per zone
+    pub effect: Effect,
+    /// device id -> colour per zone (used when sync_all is false)
     pub devices: HashMap<String, Vec<Rgb>>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { sync_all: true, sync_color: Rgb::new(0, 160, 255), devices: HashMap::new() }
+        Self { sync_all: true, effect: Effect::default(), devices: HashMap::new() }
     }
 }
 
@@ -26,10 +29,20 @@ fn path() -> Option<PathBuf> {
 
 impl Config {
     pub fn load() -> Self {
-        path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+            return Self::default();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        let mut cfg: Config = serde_json::from_value(value.clone()).unwrap_or_default();
+        // Configs from before effects stored the synced colour as `sync_color`.
+        if value.get("effect").is_none() {
+            if let Some(c) = value.get("sync_color").and_then(|v| serde_json::from_value::<Rgb>(v.clone()).ok()) {
+                cfg.effect.color = c;
+            }
+        }
+        cfg
     }
 
     pub fn save(&self) {
@@ -40,5 +53,14 @@ impl Config {
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(p, s);
         }
+    }
+
+    /// Colour of one zone when not syncing.
+    pub fn zone_color(&self, device_id: &str, zone: usize) -> Rgb {
+        self.devices
+            .get(device_id)
+            .and_then(|v| v.get(zone))
+            .copied()
+            .unwrap_or(self.effect.color)
     }
 }

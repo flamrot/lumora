@@ -108,6 +108,9 @@ pub struct LogitechMouse {
     led_feature: u8,
     led_zones: Vec<LedZone>,
     zones: Vec<Zone>,
+    /// Write to flash too (one-shot CLI changes). The app keeps this off:
+    /// it re-applies colours itself and animations must not wear flash.
+    persist: bool,
 }
 
 fn location_name(loc: u16, n: usize) -> String {
@@ -157,9 +160,12 @@ impl LogitechMouse {
             .device_name()
             .or_else(|| info.product_string().map(str::to_string))
             .unwrap_or_else(|| format!("Logitech {:04x}", info.product_id()));
-        let id = format!("logitech:{:04x}:{:04x}", info.vendor_id(), info.product_id());
+        let id = match info.serial_number().filter(|s| !s.is_empty()) {
+            Some(s) => format!("logitech:{:04x}:{:04x}:{s}", info.vendor_id(), info.product_id()),
+            None => format!("logitech:{:04x}:{:04x}", info.vendor_id(), info.product_id()),
+        };
 
-        Ok(Some(Self { hid, id, name, led_feature, led_zones, zones }))
+        Ok(Some(Self { hid, id, name, led_feature, led_zones, zones, persist: false }))
     }
 }
 
@@ -173,17 +179,21 @@ impl RgbDevice for LogitechMouse {
     fn zones(&self) -> &[Zone] {
         &self.zones
     }
+    fn set_persistent(&mut self, persist: bool) {
+        self.persist = persist;
+    }
     fn set_zone_color(&mut self, zone: usize, c: Rgb) -> Result<()> {
         let z = self.led_zones.get(zone).ok_or_else(|| anyhow!("no zone {zone}"))?;
         // setZoneEffect: zone, effect index, 10 effect params, persistence.
         // Fixed-colour params: R, G, B, ramp(0 = default).
+        // Persistence: 0 = RAM only, 1 = RAM and flash (see libratbag).
         let mut p = [0u8; 13];
         p[0] = z.zone_index;
         p[1] = z.fixed_effect_index;
         p[2] = c.r;
         p[3] = c.g;
         p[4] = c.b;
-        p[12] = 0x01;
+        p[12] = u8::from(self.persist);
         self.hid.request(self.led_feature, 3, &p)?;
         Ok(())
     }

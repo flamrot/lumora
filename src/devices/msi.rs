@@ -100,7 +100,10 @@ impl MsiBoard {
         b[7] = c.b;
     }
 
-    fn write(&self) -> Result<()> {
+    fn write(&mut self) -> Result<()> {
+        // Byte 184 asks the controller to commit the state to flash. Never
+        // set it for live/animation writes (OpenRGB clears it too).
+        self.state[PACKET_LEN - 1] = 0;
         self.dev.send_feature_report(&self.state).context("writing Mystic Light state")?;
         Ok(())
     }
@@ -123,9 +126,14 @@ impl RgbDevice for MsiBoard {
         }
         self.write()
     }
-    fn set_all(&mut self, c: Rgb) -> Result<()> {
-        let offs: Vec<usize> = self.map.iter().flat_map(|z| z.blocks.clone()).collect();
-        for off in offs {
+    fn set_zones(&mut self, colors: &[Rgb]) -> Result<()> {
+        let plan: Vec<(usize, Rgb)> = self
+            .map
+            .iter()
+            .zip(colors)
+            .flat_map(|(z, &c)| z.blocks.iter().map(move |&off| (off, c)))
+            .collect();
+        for (off, c) in plan {
             self.apply_block(off, c);
         }
         self.write()
@@ -162,9 +170,18 @@ pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
 
     let map = zone_map();
     let zones = map.iter().map(|z| Zone { name: z.name.to_string() }).collect();
+    let serial = api
+        .device_list()
+        .find(|d| d.vendor_id() == MSI_VID && d.product_id() == pid)
+        .and_then(|d| d.serial_number().map(str::to_string))
+        .filter(|s| !s.is_empty());
+    let id = match serial {
+        Some(s) => format!("msi:{MSI_VID:04x}:{pid:04x}:{s}"),
+        None => format!("msi:{MSI_VID:04x}:{pid:04x}"),
+    };
     Ok(vec![Box::new(MsiBoard {
         dev,
-        id: format!("msi:{MSI_VID:04x}:{pid:04x}"),
+        id,
         name: model.to_string(),
         state,
         map,

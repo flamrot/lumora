@@ -1,9 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod config;
 mod devices;
+mod effects;
+mod icon_art;
+mod shared;
 mod smbus;
+mod tray;
 mod worker;
 
 use devices::Rgb;
@@ -51,6 +56,14 @@ fn parse_reports(d: &[u8]) -> Vec<(&'static str, u8, usize)> {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Release builds have no console; reuse the terminal's console so the
+    // command-line helpers can still print.
+    #[cfg(not(debug_assertions))]
+    if args.iter().any(|a| a != "--tray") {
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
 
     // Headless helpers, handy for testing and scripting:
     //   lightsync --list
@@ -224,6 +237,10 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("--msi-restore") => {
+            anyhow::ensure!(
+                !tray::instance_running(),
+                "LightSync is running and would overwrite the restore. Quit it from the tray first."
+            );
             let api = hidapi::HidApi::new()?;
             let Some((dev, pid, _)) = devices::msi::open_raw(&api)? else {
                 anyhow::bail!("No supported MSI Mystic Light controller found.");
@@ -242,11 +259,17 @@ fn main() -> anyhow::Result<()> {
                 .get(1)
                 .and_then(|s| parse_hex(s))
                 .ok_or_else(|| anyhow::anyhow!("usage: lightsync --set RRGGBB"))?;
+            anyhow::ensure!(
+                !tray::instance_running(),
+                "LightSync is running and would overwrite this. Change the colour in the app, or quit it from the tray first."
+            );
             let (mut devs, warnings) = devices::discover_all();
             for w in warnings {
                 eprintln!("warning: {w}");
             }
             for d in devs.iter_mut() {
+                // Nothing will re-apply this later, so store it on the device.
+                d.set_persistent(true);
                 match d.set_all(color) {
                     Ok(()) => println!("{}: set to #{}", d.name(), args[1].trim_start_matches('#')),
                     Err(e) => eprintln!("{}: {e:#}", d.name()),
@@ -257,17 +280,35 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("LightSync")
-            .with_inner_size([520.0, 640.0])
-            .with_min_inner_size([420.0, 400.0]),
-        ..Default::default()
-    };
+    match args.first().map(String::as_str) {
+        None | Some("--tray") => {}
+        Some(other) => anyhow::bail!("unknown option {other}"),
+    }
+
+    // Only one LightSync at a time: a second launch just shows the window.
+    if !tray::claim_single_instance() {
+        return Ok(());
+    }
+
+    let start_hidden = args.first().map(String::as_str) == Some("--tray");
+    let icon = eframe::egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("LightSync")
+        .with_icon(icon)
+        .with_visible(!start_hidden)
+        .with_inner_size([520.0, 680.0])
+        .with_min_inner_size([420.0, 420.0]);
+    if start_hidden {
+        // eframe always shows the window after its first frame. Open it far
+        // off-screen so that brief show isn't seen; the app hides it and
+        // moves it back on-screen straight away.
+        viewport = viewport.with_position([-32000.0, -32000.0]);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "LightSync",
         options,
-        Box::new(|cc| Ok(Box::new(app::LightSyncApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::LightSyncApp::new(cc, start_hidden)))),
     )
     .map_err(|e| anyhow::anyhow!("UI failed: {e}"))
 }

@@ -1,12 +1,15 @@
-//! Background thread that owns the devices. The UI sends colour changes;
-//! the worker coalesces bursts (e.g. dragging a colour picker) so only the
-//! latest colour per zone is written, keeping the UI responsive even if a
-//! device is slow or unplugged.
+//! Background thread that owns the devices and the desired lighting state.
+//! It renders effects (~30 fps when animating), writes only devices whose
+//! colours changed, and re-applies the state after every scan, so lighting
+//! is restored at startup even when the window is never opened.
 
-use crate::devices::{self, Rgb};
-use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender};
+use crate::config::Config;
+use crate::devices::{self, Rgb, RgbDevice};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
+
+const FRAME: Duration = Duration::from_millis(33);
 
 #[derive(Clone, Debug)]
 pub struct DeviceMeta {
@@ -16,7 +19,7 @@ pub struct DeviceMeta {
 }
 
 pub enum Command {
-    SetZone { device: usize, zone: usize, color: Rgb },
+    Apply(Config),
     Rescan,
 }
 
@@ -25,51 +28,124 @@ pub enum Event {
     Error(String),
 }
 
-pub fn spawn() -> (Sender<Command>, Receiver<Event>) {
+struct Worker {
+    state: Config,
+    devs: Vec<Box<dyn RgbDevice>>,
+    /// Settings key per device (unique even for identical devices).
+    ids: Vec<String>,
+    last: Vec<Option<Vec<Rgb>>>,
+    start: Instant,
+    last_error: String,
+    events: Sender<Event>,
+}
+
+impl Worker {
+    fn scan(&mut self) {
+        let (found, warnings) = devices::discover_all();
+        self.devs = found;
+        self.last = vec![None; self.devs.len()];
+        // Identical devices (same VID:PID) get "#2", "#3"... so their
+        // per-zone settings stay separate.
+        self.ids.clear();
+        for d in &self.devs {
+            let base = d.id();
+            let n = self.ids.iter().filter(|i| **i == base || i.starts_with(&format!("{base}#"))).count();
+            self.ids.push(if n == 0 { base } else { format!("{base}#{}", n + 1) });
+        }
+        let meta = self
+            .devs
+            .iter()
+            .zip(&self.ids)
+            .map(|(d, id)| DeviceMeta {
+                id: id.clone(),
+                name: d.name(),
+                zones: d.zones().iter().map(|z| z.name.clone()).collect(),
+            })
+            .collect();
+        let _ = self.events.send(Event::Devices { devices: meta, warnings });
+    }
+
+    fn render(&mut self) {
+        let t = self.start.elapsed().as_secs_f32();
+        let total = self.devs.iter().map(|d| d.zones().len()).sum::<usize>().max(1);
+        let mut idx = 0;
+        for (i, d) in self.devs.iter_mut().enumerate() {
+            let id = &self.ids[i];
+            let n = d.zones().len();
+            let colors: Vec<Rgb> = (0..n)
+                .map(|z| {
+                    if self.state.sync_all {
+                        self.state.effect.color_at(t, (idx + z) as f32 / total as f32)
+                    } else {
+                        self.state.zone_color(id, z)
+                    }
+                })
+                .collect();
+            idx += n;
+            if self.last[i].as_ref() == Some(&colors) {
+                continue;
+            }
+            match d.set_zones(&colors) {
+                Ok(()) => self.last[i] = Some(colors),
+                Err(e) => {
+                    // A partial write leaves the device in an unknown state:
+                    // forget the cache so the next frame rewrites everything.
+                    self.last[i] = None;
+                    let msg = format!("{}: {e:#}", d.name());
+                    if msg != self.last_error {
+                        let _ = self.events.send(Event::Error(msg.clone()));
+                        self.last_error = msg;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn spawn(initial: Config) -> (Sender<Command>, Receiver<Event>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     let (evt_tx, evt_rx) = mpsc::channel::<Event>();
 
     thread::Builder::new()
         .name("lightsync-worker".into())
         .spawn(move || {
-            let mut devs = Vec::new();
-            let scan = |devs: &mut Vec<Box<dyn devices::RgbDevice>>| {
-                let (found, warnings) = devices::discover_all();
-                *devs = found;
-                let meta = devs
-                    .iter()
-                    .map(|d| DeviceMeta {
-                        id: d.id(),
-                        name: d.name(),
-                        zones: d.zones().iter().map(|z| z.name.clone()).collect(),
-                    })
-                    .collect();
-                let _ = evt_tx.send(Event::Devices { devices: meta, warnings });
+            let mut w = Worker {
+                state: initial,
+                devs: Vec::new(),
+                ids: Vec::new(),
+                last: Vec::new(),
+                start: Instant::now(),
+                last_error: String::new(),
+                events: evt_tx,
             };
-            scan(&mut devs);
+            w.scan();
+            loop {
+                w.render();
 
-            while let Ok(first) = cmd_rx.recv() {
-                let mut pending: HashMap<(usize, usize), Rgb> = HashMap::new();
+                let animated = w.state.sync_all && w.state.effect.is_animated();
+                let first = if animated {
+                    match cmd_rx.recv_timeout(FRAME) {
+                        Ok(c) => Some(c),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match cmd_rx.recv() {
+                        Ok(c) => Some(c),
+                        Err(_) => break,
+                    }
+                };
+
                 let mut rescan = false;
-                for cmd in std::iter::once(first).chain(cmd_rx.try_iter()) {
+                for cmd in first.into_iter().chain(cmd_rx.try_iter()) {
                     match cmd {
-                        Command::SetZone { device, zone, color } => {
-                            pending.insert((device, zone), color);
-                        }
+                        Command::Apply(cfg) => w.state = cfg,
                         Command::Rescan => rescan = true,
                     }
                 }
                 if rescan {
-                    pending.clear();
-                    scan(&mut devs);
-                    continue;
-                }
-                for ((device, zone), color) in pending {
-                    if let Some(d) = devs.get_mut(device) {
-                        if let Err(e) = d.set_zone_color(zone, color) {
-                            let _ = evt_tx.send(Event::Error(format!("{}: {e:#}", d.name())));
-                        }
-                    }
+                    w.last_error.clear();
+                    w.scan();
                 }
             }
         })
