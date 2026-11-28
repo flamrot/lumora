@@ -130,15 +130,12 @@ impl LumoraApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.scanning {
-                            "Scanning…"
-                        } else {
-                            "Rescan"
-                        };
+                        let scanning = self.scanning;
+                        let label = if scanning { "Scanning…" } else { "Rescan" };
                         if ui
                             .add_enabled(
-                                !self.scanning,
-                                Button::new(label).min_size(vec2(76.0, 30.0)),
+                                !scanning,
+                                Button::new(label).min_size(vec2(92.0, 30.0)),
                             )
                             .on_hover_text("Search for connected lighting devices")
                             .clicked()
@@ -147,9 +144,7 @@ impl LumoraApp {
                             self.errors.clear();
                             self.shared.lock().rescan();
                         }
-                        if self.scanning {
-                            ui.spinner();
-                        }
+                        ui.add_visible(self.scanning, egui::Spinner::new().size(16.0));
                     });
                 });
                 ui.add_space(6.0);
@@ -655,6 +650,9 @@ impl eframe::App for LumoraApp {
             )
             .show(ctx, |ui| {
                 self.error_banner(ui);
+                // Keep a fixed gutter clear for the overlay scrollbar in every view.
+                let scrollbar_width = ui.spacing().scroll.bar_width;
+                ui.spacing_mut().scroll.floating_allocated_width = 0.0;
                 egui::ScrollArea::vertical()
                     .id_salt(match self.view {
                         View::Lighting => "lighting",
@@ -664,6 +662,7 @@ impl eframe::App for LumoraApp {
                     .auto_shrink([false, false])
                     .drag_to_scroll(false)
                     .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - scrollbar_width).max(0.0));
                         match self.view {
                             View::Settings => return self.settings(ui, &mut cfg),
                             View::System => {

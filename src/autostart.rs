@@ -91,7 +91,7 @@ fn task_name(sid: &str) -> String {
 }
 
 /// %ProgramFiles%\Lumora: writable only by administrators.
-fn install_dir() -> Result<PathBuf> {
+pub fn install_dir() -> Result<PathBuf> {
     let pf = crate::pawnio::program_files().context("could not locate Program Files")?;
     Ok(PathBuf::from(pf).join("Lumora"))
 }

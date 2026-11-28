@@ -30,10 +30,14 @@ impl Handle {
 impl Shared {
     pub fn update(&mut self, f: impl FnOnce(&mut Config)) {
         let overlay_before = self.config.overlay;
+        let fans_before = self.config.fan_control.clone();
         f(&mut self.config);
         let _ = self.tx.send(Command::Apply(self.config.clone()));
         if self.config.overlay != overlay_before {
             crate::overlay::apply(self.config.overlay);
+        }
+        if self.config.fan_control != fans_before {
+            crate::fans::apply(self.config.fan_control.clone());
         }
         self.dirty_since.get_or_insert_with(Instant::now);
     }

@@ -44,6 +44,13 @@ struct Worker {
 impl Worker {
     fn scan(&mut self) {
         let (found, warnings) = devices::discover_all(self.state.ram_kit);
+        crate::log::line(&format!(
+            "scan (ram_kit {:?}): {} device(s) [{}]; warnings: {:?}",
+            self.state.ram_kit,
+            found.len(),
+            found.iter().map(|d| d.name()).collect::<Vec<_>>().join(", "),
+            warnings
+        ));
         self.devs = found;
         self.last = vec![None; self.devs.len()];
         self.last_error = vec![None; self.devs.len()];

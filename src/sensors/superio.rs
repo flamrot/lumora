@@ -1,7 +1,8 @@
-//! Motherboard fan speeds from the Nuvoton NCT6797D Super I/O (MSI X570
-//! boards), through PawnIO's signed LpcIO module (needs admin). READ-ONLY:
-//! the only writes are Super I/O config-mode entry/exit and the hardware
-//! monitor's bank-select register, which every monitoring tool uses.
+//! Motherboard fans on the Nuvoton NCT6797D Super I/O (MSI X570 boards),
+//! through PawnIO's signed LpcIO module (needs admin). Reading uses only
+//! config-mode entry/exit and the bank-select register. Fan *control*
+//! (crate::fans) additionally writes each fan's mode and PWM command
+//! registers, always saving the BIOS values first so they can be restored.
 //!
 //! Register facts as documented by LibreHardwareMonitor (independent code):
 //! - config mode: write 0x87 twice to port 0x2E, exit with 0xAA
@@ -22,6 +23,11 @@ const CHIP_REVISION: u8 = 0x51;
 const HWM_LDN: u8 = 0x0B;
 const FAN_COUNT: [u16; 7] = [0x4B0, 0x4B2, 0x4B4, 0x4B6, 0x4B8, 0x4BA, 0x4CC];
 const FAN_DUTY: [u16; 7] = [0x001, 0x003, 0x011, 0x013, 0x015, 0xA09, 0xB09];
+/// Per-fan control mode (0 = manual) and manual PWM command (0..255), as
+/// documented by LibreHardwareMonitor for NCT6797D.
+const FAN_MODE: [u16; 7] = [0x102, 0x202, 0x302, 0x802, 0x902, 0xA02, 0xB02];
+const FAN_COMMAND: [u16; 7] = [0x109, 0x209, 0x309, 0x809, 0x909, 0xA09, 0xB09];
+pub const FAN_HEADERS: usize = 7;
 
 #[derive(Clone, Debug)]
 pub struct Fan {
@@ -111,6 +117,56 @@ impl SuperIo {
         self.outb(data, (reg >> 8) as u8)?;
         self.outb(addr, (reg & 0xFF) as u8)?;
         self.inb(data)
+    }
+
+    /// Write a banked register; the caller holds the ISA-bus lock.
+    fn write_locked(&self, reg: u16, val: u8) -> Result<()> {
+        let (addr, data) = (self.base as u64 + 5, self.base as u64 + 6);
+        self.outb(addr, 0x4E)?;
+        self.outb(data, (reg >> 8) as u8)?;
+        self.outb(addr, (reg & 0xFF) as u8)?;
+        self.outb(data, val)
+    }
+
+    /// The fan's current BIOS settings: (mode, PWM command). Save these
+    /// before taking control so they can be written back.
+    pub fn read_control(&self, fan: usize) -> Result<(u8, u8)> {
+        if fan >= FAN_HEADERS {
+            bail!("no fan header {fan}");
+        }
+        Ok((self.read(FAN_MODE[fan])?, self.read(FAN_COMMAND[fan])?))
+    }
+
+    /// Put the fan in manual mode at `duty_pct` (callers enforce the floor).
+    /// Both writes happen under one bus lock; if the duty write fails after
+    /// the mode switch, the BIOS settings in `saved` are written back so the
+    /// fan is never left in manual mode at an unknown duty.
+    pub fn set_manual(&self, fan: usize, duty_pct: u8, saved: (u8, u8)) -> Result<()> {
+        if fan >= FAN_HEADERS {
+            bail!("no fan header {fan}");
+        }
+        let pwm = ((duty_pct.min(100) as u32 * 255 + 50) / 100) as u8;
+        let _g = self.lock.lock(500)?;
+        // Same order as LibreHardwareMonitor (mode, then duty), but under one
+        // lock and rolled back if the duty write fails.
+        self.write_locked(FAN_MODE[fan], 0)?;
+        if let Err(e) = self.write_locked(FAN_COMMAND[fan], pwm) {
+            let _ = self.write_locked(FAN_MODE[fan], saved.0);
+            let _ = self.write_locked(FAN_COMMAND[fan], saved.1);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Hand the fan back to the BIOS by restoring its saved settings. Waits
+    /// longer for the bus than readings do: a restore must not be skipped.
+    pub fn restore(&self, fan: usize, saved: (u8, u8)) -> Result<()> {
+        if fan >= FAN_HEADERS {
+            bail!("no fan header {fan}");
+        }
+        let _g = self.lock.lock(2000)?;
+        self.write_locked(FAN_MODE[fan], saved.0)?;
+        self.write_locked(FAN_COMMAND[fan], saved.1)
     }
 
     pub fn fans(&self) -> Vec<Fan> {

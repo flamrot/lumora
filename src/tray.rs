@@ -91,6 +91,18 @@ pub fn is_active() -> bool {
 /// Save settings, remove the tray icon cleanly, and exit.
 pub fn quit(shared: &Handle) -> ! {
     shared.lock().save_now();
+    // Hand any fans Lumora controls back to the BIOS. If that fails, say so
+    // rather than quietly leaving a fan at a fixed speed.
+    if !crate::fans::shutdown() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let text = wide(
+            "Lumora couldn't hand every fan back to the BIOS (another program may be using the fan controller).\n\n\
+             The affected fan keeps its current speed until Lumora starts again, which restores it automatically. \
+             Starting Lumora again now is the safest option.",
+        );
+        let title = wide("Lumora: fans");
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+    }
     // The overlay thread's trace wouldn't be dropped by exit(), and ETW
     // sessions outlive their process: shut the thread down (it drops the
     // trace), then stop the session by name as a backstop.
@@ -262,6 +274,7 @@ fn listen_for_quit(shared: Handle) {
     std::thread::spawn(move || {
         if unsafe { WaitForSingleObject(ev as HANDLE, INFINITE) } == 0 {
             shared.lock().save_now();
+            crate::fans::shutdown();
             crate::overlay::shutdown();
             crate::sensors::stop_overlay_trace();
             std::process::exit(0);

@@ -1,5 +1,6 @@
-use super::{card, section_heading, ACCENT, BORDER, MUTED, TEXT};
+use super::{card, panel, section_heading, ACCENT, BORDER, ERROR, INSET, MUTED, TEXT, WARNING};
 use crate::config::Config;
+use crate::fans::{self, FanProfile, FanSetting, TempSource, MIN_DUTY};
 use crate::sensors::Snapshot;
 use crate::shared::Handle;
 use eframe::egui::{self, pos2, vec2, Align, Layout, Mesh, RichText, Sense, Shape, Stroke, Ui};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 const HISTORY: Duration = Duration::from_secs(60);
 const DUTY_TOOLTIP: &str = "PWM duty requested by the BIOS fan curve";
+const DUTY_WIDTH: f32 = 50.0;
 const DASH: &str = "—";
 
 #[derive(Default)]
@@ -254,26 +256,74 @@ impl SystemPanel {
     }
 
     fn fans(&mut self, ui: &mut Ui, snapshot: &Snapshot, cfg: &Config, shared: &Handle) {
+        let status = fans::status();
         let mut editor = None;
         let mut next_edit = None;
         card().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.set_min_width(ui.available_width());
             section_heading(ui, "Fans");
+            if status.critical || status.error.is_some() {
+                panel(INSET, egui::Margin::symmetric(8, 6))
+                    .corner_radius(6)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if status.critical {
+                            ui.label(
+                                RichText::new("Overheat protection: all controlled fans at 100 %")
+                                    .small()
+                                    .color(WARNING)
+                                    .strong(),
+                            );
+                        }
+                        if let Some(error) = &status.error {
+                            ui.label(RichText::new(error).small().color(ERROR));
+                        }
+                    });
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Profiles follow a temperature curve and never go below {MIN_DUTY} %. Lumora hands fans back to the BIOS if temperatures can't be read, if a fan stops, and when it quits. Leave pump headers on BIOS."
+                ))
+                .small()
+                .color(MUTED),
+            );
             ui.checkbox(&mut self.show_disconnected, "Show disconnected fans");
+            let any_configured =
+                cfg.fan_control.values().any(|s| s.profile != FanProfile::Bios);
             if snapshot.fans.is_empty() {
                 ui.label(
                     RichText::new("No fan readings available.")
                         .small()
                         .color(MUTED),
                 );
-                return;
+                // Configured fans still get rows below so they can be set
+                // back to BIOS; otherwise there's nothing to show.
+                if !any_configured {
+                    return;
+                }
             }
-            let fans = snapshot
+            // A fan with a profile always stays visible (even at 0 RPM) so its
+            // profile can be switched back to BIOS.
+            let configured = |index: usize| {
+                cfg.fan_control.get(&index).is_some_and(|s| s.profile != FanProfile::Bios)
+            };
+            // (fan, reading missing). Configured headers with no reading at all
+            // still get a row, with "—" for speed, so they can be set to BIOS.
+            let mut rows: Vec<(crate::sensors::superio::Fan, bool)> = snapshot
                 .fans
                 .iter()
-                .filter(|fan| self.show_disconnected || fan.rpm > 0);
-            if fans.clone().next().is_none() {
+                .filter(|fan| self.show_disconnected || fan.rpm > 0 || configured(fan.index))
+                .map(|fan| (fan.clone(), false))
+                .collect();
+            for (&index, setting) in &cfg.fan_control {
+                if setting.profile != FanProfile::Bios && !snapshot.fans.iter().any(|f| f.index == index) {
+                    rows.push((crate::sensors::superio::Fan { index, rpm: 0, duty: None }, true));
+                }
+            }
+            rows.sort_by_key(|(f, _)| f.index);
+            let fans = rows.iter();
+            if rows.is_empty() {
                 ui.label(
                     RichText::new("All reported fans are at 0 RPM.")
                         .small()
@@ -286,12 +336,13 @@ impl SystemPanel {
             ui.horizontal(|ui| {
                 ui.weak("Fan");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    fan_cell(ui, 42.0, RichText::new("Duty").small().color(MUTED))
-                        .on_hover_text(DUTY_TOOLTIP);
+                    fan_cell(ui, DUTY_WIDTH, RichText::new("Duty").small().color(MUTED))
+                        .on_hover_text("PWM duty requested by the BIOS or applied by Lumora");
                     fan_cell(ui, 76.0, RichText::new("Speed").small().color(MUTED));
                 });
             });
-            for fan in fans {
+            for (fan, missing) in fans {
+                let missing = *missing;
                 let number = fan.index + 1;
                 ui.horizontal(|ui| {
                     ui.label(
@@ -301,13 +352,29 @@ impl SystemPanel {
                             .color(MUTED),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let duty = value(fan.duty, |v| format!("{v}%"));
-                        fan_cell(ui, 42.0, RichText::new(duty).small().monospace())
-                            .on_hover_text(DUTY_TOOLTIP);
+                        if let Some(duty) = status.controlled.get(&fan.index) {
+                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                fan_cell(
+                                    ui,
+                                    DUTY_WIDTH,
+                                    RichText::new(format!("{duty}%")).small().monospace(),
+                                );
+                                fan_cell(
+                                    ui,
+                                    DUTY_WIDTH,
+                                    RichText::new("Lumora").small().color(MUTED),
+                                );
+                            });
+                        } else {
+                            let duty = value(fan.duty, |v| format!("{v}%"));
+                            fan_cell(ui, DUTY_WIDTH, RichText::new(duty).small().monospace())
+                                .on_hover_text(DUTY_TOOLTIP);
+                        }
                         fan_cell(
                             ui,
                             76.0,
-                            RichText::new(format!("{} RPM", fan.rpm))
+                            RichText::new(if missing { "— RPM".to_string() } else { format!("{} RPM", fan.rpm) })
                                 .small()
                                 .monospace(),
                         );
@@ -344,6 +411,30 @@ impl SystemPanel {
                         });
                     });
                 });
+                if fan.rpm > 0 || configured(fan.index) {
+                    let setting = cfg.fan_control.get(&fan.index).copied().unwrap_or_default();
+                    if let Some(setting) = fan_controls(ui, fan.index, setting) {
+                        shared.lock().update(|cfg| {
+                            if setting == FanSetting::default() {
+                                cfg.fan_control.remove(&fan.index);
+                            } else {
+                                cfg.fan_control.insert(fan.index, setting);
+                            }
+                        });
+                    }
+                }
+                if let Some(reason) = status.safeguards.get(&fan.index) {
+                    let retry = if fan.rpm > 0 {
+                        "Change the profile to re-enable control."
+                    } else {
+                        "Once the fan is spinning, change the profile to re-enable control."
+                    };
+                    ui.label(
+                        RichText::new(format!("{reason}. {retry}"))
+                            .small()
+                            .color(WARNING),
+                    );
+                }
             }
         });
 
@@ -368,6 +459,38 @@ impl SystemPanel {
             ui.ctx().request_repaint();
         }
     }
+}
+
+fn fan_controls(ui: &mut Ui, index: usize, current: FanSetting) -> Option<FanSetting> {
+    let mut setting = current;
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt(("fan_profile", index))
+            .width(110.0)
+            .selected_text(RichText::new(setting.profile.label()).small())
+            .show_ui(ui, |ui| {
+                for profile in FanProfile::ALL {
+                    ui.selectable_value(&mut setting.profile, profile, profile.label());
+                }
+            })
+            .response
+            .on_hover_text("Fan profile");
+
+        if setting.profile != FanProfile::Bios {
+            egui::ComboBox::from_id_salt(("fan_temp_source", index))
+                .width(110.0)
+                .selected_text(
+                    RichText::new(format!("Follows: {}", setting.source.label())).small(),
+                )
+                .show_ui(ui, |ui| {
+                    for source in TempSource::ALL {
+                        ui.selectable_value(&mut setting.source, source, source.label());
+                    }
+                })
+                .response
+                .on_hover_text("Temperature source");
+        }
+    });
+    (setting != current).then_some(setting)
 }
 
 fn fan_name_label(ui: &mut Ui, name: &str) -> bool {

@@ -24,6 +24,8 @@ pub struct Config {
     pub lights_off_in_games: bool,
     /// User-chosen fan names (fan index -> name).
     pub fan_names: std::collections::BTreeMap<usize, String>,
+    /// Fan control profiles (fan index -> setting); missing = BIOS curve.
+    pub fan_control: crate::fans::FanSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,7 @@ impl Default for Config {
             ram_kit: RamKit::None,
             lights_off_in_games: false,
             fan_names: Default::default(),
+            fan_control: Default::default(),
         }
     }
 }
@@ -85,13 +88,22 @@ fn path() -> Option<PathBuf> {
 
 impl Config {
     pub fn load() -> Self {
-        let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        let p = path();
+        let Some(text) = p.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else {
+            crate::log::line(&format!("config: could not read {p:?}; using defaults"));
             return Self::default();
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            crate::log::line(&format!("config: {p:?} is not valid JSON; using defaults"));
             return Self::default();
         };
-        let mut cfg: Config = serde_json::from_value(value.clone()).unwrap_or_default();
+        let mut cfg: Config = match serde_json::from_value(value.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                crate::log::line(&format!("config: {p:?} didn't parse ({e}); using defaults"));
+                Config::default()
+            }
+        };
         // Configs from before effects stored the synced colour as `sync_color`.
         if value.get("effect").is_none() {
             if let Some(c) = value.get("sync_color").and_then(|v| serde_json::from_value::<Rgb>(v.clone()).ok()) {
@@ -103,7 +115,9 @@ impl Config {
 
     /// Best-effort save (UI autosave); see `try_save` to report failures.
     pub fn save(&self) {
-        let _ = self.try_save();
+        if let Err(e) = self.try_save() {
+            crate::log::line(&format!("config: save failed: {e:#}"));
+        }
     }
 
     pub fn try_save(&self) -> anyhow::Result<()> {

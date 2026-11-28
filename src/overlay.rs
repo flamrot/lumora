@@ -586,6 +586,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             });
             crate::sensors::stop_overlay_trace();
+            // And hand controlled fans back to the BIOS.
+            crate::fans::shutdown();
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

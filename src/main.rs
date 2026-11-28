@@ -7,8 +7,10 @@ mod autostart;
 mod config;
 mod devices;
 mod effects;
+mod fans;
 mod gaming;
 mod icon_art;
+mod log;
 mod overlay;
 mod pawnio;
 mod sensors;
@@ -304,6 +306,33 @@ fn main() -> anyhow::Result<()> {
             let _ = bus.select_port(0);
             return Ok(());
         }
+        Some("--fan-test") => {
+            // `lumora --fan-test <fan#> <duty%>` (admin): hold one fan at a
+            // duty for 10 s, printing RPM, then hand it back to the BIOS.
+            anyhow::ensure!(!tray::instance_running(), "Quit Lumora first (it may be controlling fans).");
+            let fan: usize = args.get(1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| (1..=7).contains(&n))
+                .ok_or_else(|| anyhow::anyhow!("usage: lumora --fan-test <fan 1-7> <duty 30-100>"))? - 1;
+            let duty: u8 = args.get(2).and_then(|s| s.parse().ok()).filter(|&d| (fans::MIN_DUTY..=100).contains(&d))
+                .ok_or_else(|| anyhow::anyhow!("duty must be {}-100", fans::MIN_DUTY))?;
+            // Ctrl+C / closing the console stops the test early; the fan is
+            // still handed back (the handler waits for that on close).
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+            }
+            // Sign-out isn't delivered to console handlers in a User32 process.
+            watch_for_session_end();
+            println!("fan{}: holding {duty}% for 10 s (BIOS settings saved to disk first)", fan + 1);
+            let result = fans::test_fan(fan, duty, |s, rpm| {
+                println!("  {s:>2}s: {} rpm", rpm.map_or("-".to_string(), |r| r.to_string()));
+                s < 10 && !CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            mark_cleaned();
+            // Only claim the hand-back when it actually succeeded.
+            if result.is_ok() {
+                println!("  handed back to the BIOS");
+            }
+            return result;
+        }
         Some("--autostart") => {
             // Elevated helper used by the "Start with Windows" toggle.
             let enable = match args.get(1).map(String::as_str) {
@@ -571,8 +600,25 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     autostart::migrate_legacy();
+    // Fans first: if an earlier run was killed while controlling fans, hand
+    // them back to the BIOS before anything else; then start the controller.
+    // A panic anywhere also hands them back before the process dies.
+    fans::recover_leftovers();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Non-blocking: the panicking thread may hold the fan lock (the fan
+        // thread then restores after unwinding; leftovers are recovered from
+        // the journal on the next start).
+        fans::shutdown_from_panic();
+        default_hook(info);
+    }));
+    log::init();
+    log::line(&format!("settings folder: {:?}", config::app_dir()));
+    let startup = config::Config::load();
+    log::line(&format!("loaded: ram_kit {:?}, overlay.enabled {}", startup.ram_kit, startup.overlay.enabled));
+    fans::spawn(startup.fan_control.clone());
     // The performance overlay runs on its own thread (Ctrl+Shift+F9 toggles it).
-    overlay::spawn(config::Config::load().overlay);
+    overlay::spawn(startup.overlay);
 
     let start_hidden = args.iter().any(|a| a == "--tray");
     let icon = eframe::egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
@@ -595,7 +641,8 @@ fn main() -> anyhow::Result<()> {
         Box::new(move |cc| Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))),
     );
     // Every exit path (also closing the window when there's no tray icon)
-    // must stop the machine-wide frame trace.
+    // must hand fans back and stop the machine-wide frame trace.
+    fans::shutdown();
     overlay::shutdown();
     sensors::stop_overlay_trace();
     result.map_err(|e| anyhow::anyhow!("UI failed: {e}"))
