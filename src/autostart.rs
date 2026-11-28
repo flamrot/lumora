@@ -23,9 +23,16 @@ pub fn migrate_legacy() {
     const LEGACY: &str = "LightSync";
     let had_legacy = reg(&["query", RUN_KEY, "/v", LEGACY]).map(|o| o.status.success()).unwrap_or(false);
     if had_legacy {
-        let _ = reg(&["delete", RUN_KEY, "/v", LEGACY, "/f"]);
+        // Create the replacement first; only drop the old entry once it exists,
+        // so a failure leaves the old entry in place to retry next launch.
         if !is_enabled() {
-            let _ = set(true);
+            if let Err(e) = set(true) {
+                eprintln!("could not migrate the startup entry: {e:#}");
+                return;
+            }
+        }
+        if is_enabled() {
+            let _ = reg(&["delete", RUN_KEY, "/v", LEGACY, "/f"]);
         }
     }
 }

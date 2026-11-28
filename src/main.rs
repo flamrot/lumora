@@ -6,6 +6,9 @@ mod config;
 mod devices;
 mod effects;
 mod icon_art;
+mod overlay;
+mod pawnio;
+mod sensors;
 mod shared;
 mod smbus;
 mod tray;
@@ -70,6 +73,32 @@ fn main() -> anyhow::Result<()> {
     //   lumora --list
     //   lumora --set ff0000
     match args.first().map(String::as_str) {
+        Some("--sensors") => {
+            // Print a few sensor snapshots (CPU temp/clocks need admin).
+            let mut s = sensors::Sampler::new();
+            for i in 0..6 {
+                std::thread::sleep(sensors::INTERVAL);
+                let snap = s.sample();
+                if i == 0 {
+                    for w in &snap.warnings {
+                        println!("warning: {w}");
+                    }
+                    continue; // first sample only primes the usage/clock deltas
+                }
+                let f = |v: Option<f32>, d: usize| v.map_or("-".to_string(), |v| format!("{v:.d$}"));
+                println!(
+                    "FPS {} (low {} high {}) | CPU {}% max core {}% {}°C {}/{} GHz | GPU {}% {}°C hotspot {}°C {} MHz {} W VRAM {}/{} GB | RAM {}/{} GB",
+                    f(snap.fps, 0), f(snap.fps_low, 0), f(snap.fps_high, 0),
+                    f(snap.cpu_usage, 0), f(snap.cpu_usage_max_core, 0), f(snap.cpu_temp, 1),
+                    f(snap.cpu_clock_avg_ghz, 2), f(snap.cpu_clock_max_ghz, 2),
+                    f(snap.gpu_usage, 0), f(snap.gpu_temp, 0), f(snap.gpu_hotspot, 0),
+                    snap.gpu_clock_mhz.map_or("-".into(), |v| v.to_string()), f(snap.gpu_power_w, 0),
+                    f(snap.vram_used_gb, 1), f(snap.vram_total_gb, 1),
+                    f(snap.ram_used_gb, 1), f(snap.ram_total_gb, 1),
+                );
+            }
+            return Ok(());
+        }
         Some("--list") => {
             let (devs, warnings) = devices::discover_all();
             for w in warnings {
@@ -287,10 +316,20 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Only one Lumora at a time: a second launch just shows the window.
+    if tray::legacy_running() {
+        // A double-clicked release build has no console, so use a dialog.
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let text = pawnio::wide("LightSync (Lumora's old version) is still running.\n\nQuit it from its tray icon, then start Lumora again.");
+        let title = pawnio::wide("Lumora");
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+        return Ok(());
+    }
     if !tray::claim_single_instance() {
         return Ok(());
     }
     autostart::migrate_legacy();
+    // The performance overlay runs on its own thread (Ctrl+Shift+F9 toggles it).
+    overlay::spawn(config::Config::load().overlay);
 
     let start_hidden = args.first().map(String::as_str) == Some("--tray");
     let icon = eframe::egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };

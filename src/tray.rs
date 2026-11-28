@@ -29,6 +29,9 @@ thread_local! {
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
 }
 
+/// Shared state for the overlay hotkey callback (a plain fn, no captures).
+static HOTKEY_SHARED: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
+
 pub fn is_active() -> bool {
     TRAY.with(|t| t.borrow().is_some())
 }
@@ -90,9 +93,20 @@ impl Window {
 /// Is a Lumora window/tray instance running? (CLI writes would be
 /// overwritten by its worker.)
 pub fn instance_running() -> bool {
+    mutex_exists(INSTANCE_MUTEX) || legacy_running()
+}
+
+/// The app's old name; a still-running LightSync drives the same hardware.
+const LEGACY_INSTANCE_MUTEX: &str = r"Local\LightSync.Instance";
+
+pub fn legacy_running() -> bool {
+    mutex_exists(LEGACY_INSTANCE_MUTEX)
+}
+
+fn mutex_exists(name: &str) -> bool {
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
     unsafe {
-        let m = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(INSTANCE_MUTEX).as_ptr());
+        let m = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(name).as_ptr());
         if m.is_null() {
             return false;
         }
@@ -168,17 +182,34 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
         effect_ids.push((item.id().clone(), kind));
         effects.append(&item)?;
     }
+    let overlay_label = if crate::overlay::hotkey_registered() {
+        format!("Performance overlay\t{}", crate::overlay::HOTKEY_LABEL)
+    } else {
+        "Performance overlay".to_string()
+    };
+    let overlay_item = MenuItem::new(overlay_label, true, None);
     let quit = MenuItem::new("Quit", true, None);
     menu.append_items(&[
         &show,
         &PredefinedMenuItem::separator(),
         &colors,
         &effects,
+        &overlay_item,
         &PredefinedMenuItem::separator(),
         &quit,
     ])?;
 
-    let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
+    // The overlay's own hotkey toggles it on its thread; save that state.
+    let _ = HOTKEY_SHARED.set(shared.clone());
+    crate::overlay::on_hotkey_toggle(|on| {
+        if let Some(h) = HOTKEY_SHARED.get() {
+            let mut s = h.lock();
+            s.update(|cfg| cfg.overlay.enabled = on);
+            s.save_now();
+        }
+    });
+
+    let (show_id, quit_id, overlay_id) = (show.id().clone(), quit.id().clone(), overlay_item.id().clone());
     {
         let ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
@@ -186,6 +217,11 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
                 window.show(&ctx);
             } else if e.id == quit_id {
                 self::quit(&shared);
+            } else if e.id == overlay_id {
+                let mut s = shared.lock();
+                s.update(|cfg| cfg.overlay.enabled = !cfg.overlay.enabled);
+                s.save_now();
+                ctx.request_repaint();
             } else if let Some(&(_, c)) = color_ids.iter().find(|(id, _)| *id == e.id) {
                 let mut s = shared.lock();
                 s.update(|cfg| {

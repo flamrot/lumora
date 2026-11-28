@@ -3,6 +3,7 @@
 
 use crate::devices::Rgb;
 use crate::effects::Effect;
+use crate::overlay::OverlayConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,11 +16,18 @@ pub struct Config {
     pub effect: Effect,
     /// device id -> colour per zone (used when sync_all is false)
     pub devices: HashMap<String, Vec<Rgb>>,
+    /// Performance overlay settings.
+    pub overlay: OverlayConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { sync_all: true, effect: Effect::default(), devices: HashMap::new() }
+        Self {
+            sync_all: true,
+            effect: Effect::default(),
+            devices: HashMap::new(),
+            overlay: OverlayConfig::default(),
+        }
     }
 }
 
@@ -30,14 +38,21 @@ pub fn app_dir() -> Option<PathBuf> {
     let dir = base.join("Lumora");
     let legacy = base.join("LightSync");
     if !dir.exists() && legacy.is_dir() {
-        if std::fs::create_dir_all(&dir).is_ok() {
-            if let Ok(entries) = std::fs::read_dir(&legacy) {
-                for e in entries.flatten() {
-                    if e.path().is_file() {
-                        let _ = std::fs::copy(e.path(), dir.join(e.file_name()));
-                    }
-                }
-            }
+        // Copy into a staging folder and only rename it into place once every
+        // file copied, so an interrupted migration is retried next time.
+        let staging = base.join("Lumora.migrating");
+        let _ = std::fs::remove_dir_all(&staging);
+        let copied = std::fs::create_dir_all(&staging).is_ok()
+            && std::fs::read_dir(&legacy).is_ok_and(|entries| {
+                entries.flatten().filter(|e| e.path().is_file()).all(|e| {
+                    std::fs::copy(e.path(), staging.join(e.file_name())).is_ok()
+                })
+            });
+        if !(copied && std::fs::rename(&staging, &dir).is_ok()) {
+            let _ = std::fs::remove_dir_all(&staging);
+            // Keep using the old folder until a migration succeeds, so normal
+            // saves don't create Lumora\ and block the retry.
+            return Some(legacy);
         }
     }
     Some(dir)

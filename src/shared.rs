@@ -29,8 +29,12 @@ impl Handle {
 
 impl Shared {
     pub fn update(&mut self, f: impl FnOnce(&mut Config)) {
+        let overlay_before = self.config.overlay;
         f(&mut self.config);
         let _ = self.tx.send(Command::Apply(self.config.clone()));
+        if self.config.overlay != overlay_before {
+            crate::overlay::apply(self.config.overlay);
+        }
         self.dirty_since.get_or_insert_with(Instant::now);
     }
 
