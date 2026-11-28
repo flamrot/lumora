@@ -6,7 +6,9 @@ use anyhow::{anyhow, bail, Result};
 use std::ffi::{c_void, CString};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 type FnOpen = unsafe extern "system" fn(*mut HANDLE) -> i32;
@@ -19,11 +21,41 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Owns a loaded DLL and frees it on drop, on every path (including when
+/// initialisation fails after the load).
+pub struct Lib(pub HMODULE);
+unsafe impl Send for Lib {}
+impl Drop for Lib {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+        }
+    }
+}
+
+/// The real Program Files folder (FOLDERID_ProgramFiles).
+fn program_files() -> Option<String> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+    unsafe {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p);
+        if hr < 0 || p.is_null() {
+            return None;
+        }
+        let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+        CoTaskMemFree(p.cast());
+        Some(s)
+    }
+}
+
 pub struct PawnIo {
-    _lib: HMODULE,
     handle: HANDLE,
     execute: FnExecute,
     close: FnClose,
+    /// Freed after Drop::drop has closed the driver handle.
+    _lib: Lib,
 }
 
 // The driver handle can be used from whichever thread owns the PawnIo.
@@ -33,15 +65,24 @@ impl PawnIo {
     /// Open the PawnIO driver and load `module`. Needs administrator rights.
     pub fn open(module: &[u8], what: &str) -> Result<Self> {
         unsafe {
-            let dir = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            // Resolve Program Files through the Known Folder API, not the
+            // (inheritable, spoofable) %ProgramFiles% variable, and only let
+            // the DLL's own dependencies come from its folder and System32:
+            // Lumora loads this while elevated.
+            let dir = program_files().ok_or_else(|| anyhow!("could not locate Program Files"))?;
             let path = format!(r"{dir}\PawnIO\PawnIOLib.dll");
-            let lib = LoadLibraryW(wide(&path).as_ptr());
-            if lib.is_null() {
+            // Owned from here on, so every early return below frees it.
+            let lib = Lib(LoadLibraryExW(
+                wide(&path).as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            ));
+            if lib.0.is_null() {
                 bail!("PawnIO is not installed (could not load {path})");
             }
             let sym = |name: &str| -> Result<*const c_void> {
                 let c = CString::new(name).unwrap();
-                GetProcAddress(lib, c.as_ptr() as *const u8)
+                GetProcAddress(lib.0, c.as_ptr() as *const u8)
                     .map(|f| f as *const c_void)
                     .ok_or_else(|| anyhow!("PawnIOLib is missing {name}"))
             };
@@ -60,7 +101,7 @@ impl PawnIo {
                 close(handle);
                 bail!("{what}: PawnIO module not supported on this system (HRESULT 0x{hr:08X})");
             }
-            Ok(Self { _lib: lib, handle, execute, close })
+            Ok(Self { handle, execute, close, _lib: lib })
         }
     }
 
@@ -79,7 +120,10 @@ impl PawnIo {
 
 impl Drop for PawnIo {
     fn drop(&mut self) {
-        unsafe { (self.close)(self.handle) };
+        unsafe {
+            (self.close)(self.handle);
+            // `_lib` (the DLL) is freed right after this, when fields drop.
+        }
     }
 }
 

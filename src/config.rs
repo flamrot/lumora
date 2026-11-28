@@ -40,7 +40,8 @@ pub fn app_dir() -> Option<PathBuf> {
     if !dir.exists() && legacy.is_dir() {
         // Copy into a staging folder and only rename it into place once every
         // file copied, so an interrupted migration is retried next time.
-        let staging = base.join("Lumora.migrating");
+        // Per-process staging folder: a concurrent CLI run can't clobber it.
+        let staging = base.join(format!("Lumora.migrating.{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&staging);
         let copied = std::fs::create_dir_all(&staging).is_ok()
             && std::fs::read_dir(&legacy).is_ok_and(|entries| {
@@ -50,6 +51,10 @@ pub fn app_dir() -> Option<PathBuf> {
             });
         if !(copied && std::fs::rename(&staging, &dir).is_ok()) {
             let _ = std::fs::remove_dir_all(&staging);
+            // Another process may have finished the migration first.
+            if dir.is_dir() {
+                return Some(dir);
+            }
             // Keep using the old folder until a migration succeeds, so normal
             // saves don't create Lumora\ and block the retry.
             return Some(legacy);

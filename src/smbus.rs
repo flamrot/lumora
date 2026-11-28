@@ -7,12 +7,8 @@
 //! the same lock used by OpenRGB, HWiNFO, LibreHardwareMonitor, etc., so we
 //! never collide with other SMBus users.
 
-use anyhow::{anyhow, bail, Context, Result};
-use std::ffi::{c_void, CString};
-use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use crate::pawnio::{GlobalMutex, MutexGuard, PawnIo};
+use anyhow::{bail, Context, Result};
 
 static PIIX4_MODULE: &[u8] = include_bytes!("../assets/pawnio/SmbusPIIX4.bin");
 
@@ -23,16 +19,6 @@ const PROTO_BYTE_DATA: u64 = 2;
 const PROTO_WORD_DATA: u64 = 3;
 const PROTO_BLOCK_DATA: u64 = 5;
 
-type FnOpen = unsafe extern "system" fn(*mut HANDLE) -> i32;
-type FnLoad = unsafe extern "system" fn(HANDLE, *const u8, usize) -> i32;
-type FnExecute =
-    unsafe extern "system" fn(HANDLE, *const i8, *const u64, usize, *mut u64, usize, *mut usize) -> i32;
-type FnClose = unsafe extern "system" fn(HANDLE) -> i32;
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// Addresses that must never be touched: SPD EEPROMs (timings!) and the
 /// SPD write-protect / page-select range.
 pub fn is_forbidden(addr: u8) -> bool {
@@ -40,94 +26,23 @@ pub fn is_forbidden(addr: u8) -> bool {
 }
 
 pub struct Smbus {
-    _lib: HMODULE,
-    handle: HANDLE,
-    execute: FnExecute,
-    close: FnClose,
-    mutex: HANDLE,
-}
-
-// The PawnIO handle may be used from the worker thread.
-unsafe impl Send for Smbus {}
-
-struct Lock(HANDLE);
-impl Drop for Lock {
-    fn drop(&mut self) {
-        unsafe { ReleaseMutex(self.0) };
-    }
+    io: PawnIo,
+    mutex: GlobalMutex,
 }
 
 impl Smbus {
     pub fn open() -> Result<Self> {
-        unsafe {
-            let dir = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-            let path = format!(r"{dir}\PawnIO\PawnIOLib.dll");
-            let lib = LoadLibraryW(wide(&path).as_ptr());
-            if lib.is_null() {
-                bail!("PawnIO is not installed (could not load {path})");
-            }
-            let sym = |name: &str| -> Result<*const c_void> {
-                let c = CString::new(name).unwrap();
-                GetProcAddress(lib, c.as_ptr() as *const u8)
-                    .map(|f| f as *const c_void)
-                    .ok_or_else(|| anyhow!("PawnIOLib is missing {name}"))
-            };
-            let open: FnOpen = std::mem::transmute(sym("pawnio_open")?);
-            let load: FnLoad = std::mem::transmute(sym("pawnio_load")?);
-            let execute: FnExecute = std::mem::transmute(sym("pawnio_execute")?);
-            let close: FnClose = std::mem::transmute(sym("pawnio_close")?);
-
-            let mut handle: HANDLE = null_mut();
-            let hr = open(&mut handle);
-            if hr < 0 {
-                bail!(
-                    "could not open the PawnIO driver (HRESULT 0x{hr:08X}). \
-                     RAM lighting needs Lumora to run as administrator."
-                );
-            }
-            let hr = load(handle, PIIX4_MODULE.as_ptr(), PIIX4_MODULE.len());
-            if hr < 0 {
-                close(handle);
-                bail!("this chipset's SMBus is not supported by SmbusPIIX4 (HRESULT 0x{hr:08X})");
-            }
-
-            let mutex = CreateMutexW(null_mut(), 0, wide(r"Global\Access_SMBUS.HTP.Method").as_ptr());
-            if mutex.is_null() {
-                close(handle);
-                bail!("could not create the SMBus mutex");
-            }
-
-            Ok(Self { _lib: lib, handle, execute, close, mutex })
-        }
+        let io = PawnIo::open(PIIX4_MODULE, "RAM lighting")?;
+        let mutex = GlobalMutex::new(r"Global\Access_SMBUS.HTP.Method")?;
+        Ok(Self { io, mutex })
     }
 
-    fn lock(&self) -> Result<Lock> {
-        let r = unsafe { WaitForSingleObject(self.mutex, 2000) };
-        if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
-            Ok(Lock(self.mutex))
-        } else {
-            bail!("timed out waiting for another program to release the SMBus")
-        }
+    fn lock(&self) -> Result<MutexGuard<'_>> {
+        self.mutex.lock(2000)
     }
 
     fn exec(&self, name: &str, input: &[u64], out: &mut [u64]) -> Result<usize> {
-        let c = CString::new(name).unwrap();
-        let mut ret = 0usize;
-        let hr = unsafe {
-            (self.execute)(
-                self.handle,
-                c.as_ptr(),
-                input.as_ptr(),
-                input.len(),
-                out.as_mut_ptr(),
-                out.len(),
-                &mut ret,
-            )
-        };
-        if hr < 0 {
-            bail!("{name} failed (HRESULT 0x{hr:08X})");
-        }
-        Ok(ret)
+        self.io.exec(name, input, out)
     }
 
     fn xfer(&self, addr: u8, rw: u64, cmd: u8, proto: u64, data: &[u64], out: &mut [u64]) -> Result<()> {
@@ -196,11 +111,4 @@ impl Smbus {
     }
 }
 
-impl Drop for Smbus {
-    fn drop(&mut self) {
-        unsafe {
-            (self.close)(self.handle);
-            CloseHandle(self.mutex);
-        }
-    }
-}
+// PawnIo and GlobalMutex close their handles in their own Drop impls.

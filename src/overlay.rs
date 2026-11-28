@@ -5,7 +5,7 @@
 //! No injection into games: it's an ordinary topmost window, so it shows
 //! over borderless/windowed games but not exclusive fullscreen.
 
-use crate::sensors::{Sampler, Snapshot};
+use crate::sensors::{FpsMode, Sampler, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -15,6 +15,7 @@ use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORN
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F9};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -55,6 +56,7 @@ impl Default for OverlayConfig {
 }
 
 const WM_APP_CONFIG: u32 = WM_APP + 1;
+const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 const HOTKEY_ID: i32 = 1;
 const TIMER_ID: usize = 1;
 const MARGIN: i32 = 8;
@@ -64,6 +66,27 @@ const PAD_Y: i32 = 5;
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_OK: AtomicBool = AtomicBool::new(false);
 static READY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static STOPPED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Stop the overlay thread and wait (up to 3 s) until it has released its
+/// sensors, including the machine-wide ETW trace. The thread handles this
+/// after any pending startup work, so a trace it was just starting is
+/// dropped too. Call before exiting the process.
+pub fn shutdown() {
+    let tid = THREAD_ID.load(Ordering::SeqCst);
+    if tid == 0 {
+        return;
+    }
+    let (lock, cv) = &STOPPED;
+    let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if *guard {
+        return;
+    }
+    if unsafe { PostThreadMessageW(tid, WM_APP_SHUTDOWN, 0, 0) } == 0 {
+        return; // thread is gone, nothing to release
+    }
+    let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(3), |stopped| !*stopped);
+}
 
 pub const HOTKEY_LABEL: &str = "Ctrl+Shift+F9";
 
@@ -111,6 +134,29 @@ struct State {
     snap: Snapshot,
     fonts: [HFONT; 3],
     pieces: Vec<Piece>,
+    /// DPI of the monitor the overlay is on (96 = 100%).
+    dpi: u32,
+}
+
+impl State {
+    /// Scale a 96-DPI pixel size to the current monitor.
+    fn px(&self, v: i32) -> i32 {
+        (v as f32 * self.dpi as f32 / 96.0).round() as i32
+    }
+
+    /// (Re)create the fonts for the current DPI.
+    fn set_fonts(&mut self) {
+        for f in self.fonts {
+            if !f.is_null() {
+                unsafe { DeleteObject(f as HGDIOBJ) };
+            }
+        }
+        self.fonts = [
+            make_font(self.px(13), FW_BOLD as i32),
+            make_font(self.px(15), FW_SEMIBOLD as i32),
+            make_font(self.px(12), FW_NORMAL as i32),
+        ];
+    }
 }
 
 thread_local! {
@@ -189,6 +235,8 @@ fn run() {
             std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
         );
         if hwnd.is_null() {
+            // No overlay: make shutdown() a no-op instead of a 3 s wait.
+            THREAD_ID.store(0, Ordering::SeqCst);
             signal_ready();
             return;
         }
@@ -206,8 +254,9 @@ fn run() {
                 visible: false,
                 sampler: None,
                 snap: Snapshot::default(),
-                fonts: [make_font(13, FW_BOLD as i32), make_font(15, FW_SEMIBOLD as i32), make_font(12, FW_NORMAL as i32)],
+                fonts: [std::ptr::null_mut(); 3],
                 pieces: Vec::new(),
+                dpi: 0, // fonts are created on the first tick, at the monitor's DPI
             })
         });
         take_pending_config();
@@ -218,6 +267,19 @@ fn run() {
             if msg.hwnd.is_null() && msg.message == WM_APP_CONFIG {
                 take_pending_config();
                 continue;
+            }
+            if msg.hwnd.is_null() && msg.message == WM_APP_SHUTDOWN {
+                // Drop the sampler (and its ETW trace) on the thread that owns it.
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        st.sampler = None;
+                        st.visible = false;
+                    }
+                });
+                let (lock, cv) = &STOPPED;
+                *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                cv.notify_all();
+                break;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -234,6 +296,10 @@ fn set_config(cfg: OverlayConfig) {
     let hwnd = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let st = s.as_mut()?;
+        // Turning the FPS widget on/off starts/stops frame tracing.
+        if st.cfg.show_fps != cfg.show_fps {
+            st.sampler = None;
+        }
         st.cfg = cfg;
         Some(st.hwnd)
     });
@@ -251,7 +317,16 @@ fn set_visible(on: bool) {
         let st = s.as_mut()?;
         st.visible = on;
         if on && st.sampler.is_none() {
-            st.sampler = Some(Sampler::new());
+            let session = crate::sensors::overlay_session();
+            let mode = if st.cfg.show_fps {
+                FpsMode::Trace { session: &session, stop_stale: true }
+            } else {
+                FpsMode::Off
+            };
+            st.sampler = Some(Sampler::new(mode));
+        } else if !on {
+            // Hidden: release the sensors, including the system-wide trace.
+            st.sampler = None;
         }
         Some(st.hwnd)
     });
@@ -350,7 +425,8 @@ fn build_pieces(cfg: &OverlayConfig, s: &Snapshot) -> Vec<Piece> {
 }
 
 /// Measure pieces with the given fonts: (widths, total width, height).
-unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], pieces: &[Piece]) -> (Vec<i32>, i32, i32) {
+unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], pieces: &[Piece], dpi: u32) -> (Vec<i32>, i32, i32) {
+    let gap = |g: i32| (g as f32 * dpi.max(96) as f32 / 96.0).round() as i32;
     let mut widths = Vec::with_capacity(pieces.len());
     let mut total = 0;
     let mut height = 0;
@@ -360,7 +436,7 @@ unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], pieces: &[Piece]) -> (Vec<i32>, 
         let mut sz = SIZE { cx: 0, cy: 0 };
         GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
         widths.push(sz.cx);
-        total += p.gap_before + sz.cx;
+        total += gap(p.gap_before) + sz.cx;
         height = height.max(sz.cy);
     }
     (widths, total, height)
@@ -368,24 +444,9 @@ unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], pieces: &[Piece]) -> (Vec<i32>, 
 
 /// Sample sensors, rebuild the text, resize/reposition, repaint.
 unsafe fn tick(hwnd: HWND) {
-    let layout = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = s.as_mut()?;
-        if !st.visible {
-            return None;
-        }
-        if let Some(sm) = st.sampler.as_mut() {
-            st.snap = sm.sample();
-        }
-        st.pieces = build_pieces(&st.cfg, &st.snap);
-        let hdc = GetDC(hwnd);
-        let (_, w, h) = measure(hdc, &st.fonts, &st.pieces);
-        ReleaseDC(hwnd, hdc);
-        Some((w + PAD_X * 2, h + PAD_Y * 2, st.cfg.corner))
-    });
-    let Some((w, h, corner)) = layout else { return };
     // Follow the monitor of the foreground window (the game), not just the
-    // primary display.
+    // primary display, and scale to that monitor's DPI (the process is
+    // per-monitor DPI aware, so Windows won't scale this GDI window for us).
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
@@ -394,11 +455,37 @@ unsafe fn tick(hwnd: HWND) {
     } else {
         RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }
     };
+    let (mut dx, mut dy) = (96u32, 96u32);
+    if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
+        dx = 96;
+    }
+
+    let layout = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let st = s.as_mut()?;
+        if !st.visible {
+            return None;
+        }
+        if st.dpi != dx {
+            st.dpi = dx;
+            st.set_fonts();
+        }
+        if let Some(sm) = st.sampler.as_mut() {
+            st.snap = sm.sample();
+        }
+        st.pieces = build_pieces(&st.cfg, &st.snap);
+        let hdc = GetDC(hwnd);
+        let (_, w, h) = measure(hdc, &st.fonts, &st.pieces, st.dpi);
+        ReleaseDC(hwnd, hdc);
+        let (px, py, m) = (st.px(PAD_X), st.px(PAD_Y), st.px(MARGIN));
+        Some((w + px * 2, h + py * 2, st.cfg.corner, m))
+    });
+    let Some((w, h, corner, margin)) = layout else { return };
     let (x, y) = match corner {
-        Corner::TopLeft => (r.left + MARGIN, r.top + MARGIN),
-        Corner::TopRight => (r.right - w - MARGIN, r.top + MARGIN),
-        Corner::BottomLeft => (r.left + MARGIN, r.bottom - h - MARGIN),
-        Corner::BottomRight => (r.right - w - MARGIN, r.bottom - h - MARGIN),
+        Corner::TopLeft => (r.left + margin, r.top + margin),
+        Corner::TopRight => (r.right - w - margin, r.top + margin),
+        Corner::BottomLeft => (r.left + margin, r.bottom - h - margin),
+        Corner::BottomRight => (r.right - w - margin, r.bottom - h - margin),
     };
     // Re-assert topmost each tick: games can push themselves above us.
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
@@ -424,16 +511,17 @@ unsafe fn paint(hwnd: HWND) {
     STATE.with(|s| {
         let s = s.borrow();
         let Some(st) = s.as_ref() else { return };
-        let (widths, _, line_h) = measure(mem, &st.fonts, &st.pieces);
-        let mut x = PAD_X;
+        let (widths, _, line_h) = measure(mem, &st.fonts, &st.pieces, st.dpi);
+        let (pad_x, pad_y) = (st.px(PAD_X), st.px(PAD_Y));
+        let mut x = pad_x;
         for (p, pw) in st.pieces.iter().zip(widths) {
-            x += p.gap_before;
+            x += st.px(p.gap_before);
             SelectObject(mem, st.fonts[p.font as usize] as HGDIOBJ);
             let mut sz = SIZE { cx: 0, cy: 0 };
             let t = wide(&p.text);
             GetTextExtentPoint32W(mem, t.as_ptr(), (t.len() - 1) as i32, &mut sz);
             // Bottom-align so small units sit on the value baseline.
-            let y = PAD_Y + (line_h - sz.cy) - if matches!(p.font, Font::Small) { 1 } else { 0 };
+            let y = pad_y + (line_h - sz.cy) - if matches!(p.font, Font::Small) { st.px(1) } else { 0 };
             SetTextColor(mem, p.color);
             TextOutW(mem, x, y, t.as_ptr(), (t.len() - 1) as i32);
             x += pw;
@@ -469,6 +557,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION if wp != 0 => {
+            // Signing out / shutting down: Windows may end the process without
+            // our normal quit path, so drop the sampler (and its machine-wide
+            // ETW trace) here on the thread that owns it.
+            STATE.with(|s| {
+                if let Ok(mut s) = s.try_borrow_mut() {
+                    if let Some(st) = s.as_mut() {
+                        st.sampler = None;
+                    }
+                }
+            });
+            crate::sensors::stop_overlay_trace();
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }

@@ -39,6 +39,11 @@ pub fn is_active() -> bool {
 /// Save settings, remove the tray icon cleanly, and exit.
 pub fn quit(shared: &Handle) -> ! {
     shared.lock().save_now();
+    // The overlay thread's trace wouldn't be dropped by exit(), and ETW
+    // sessions outlive their process: shut the thread down (it drops the
+    // trace), then stop the session by name as a backstop.
+    crate::overlay::shutdown();
+    crate::sensors::stop_overlay_trace();
     TRAY.with(|t| drop(t.borrow_mut().take()));
     std::process::exit(0)
 }

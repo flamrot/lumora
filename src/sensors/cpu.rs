@@ -48,8 +48,10 @@ fn core_times() -> Vec<(i64, i64)> {
 // ---------------------------------------------------------------- Ryzen
 
 const SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
-const MSR_MPERF: u64 = 0xE7;
-const MSR_APERF: u64 = 0xE8;
+// AMD's read-only aliases of MPERF/APERF: the only ones the PawnIO
+// AMDFamily17 module allows reading.
+const MSR_MPERF: u64 = 0xC000_00E7;
+const MSR_APERF: u64 = 0xC000_00E8;
 const MSR_PSTATE_DEF0: u64 = 0xC001_0064;
 
 struct Ryzen {

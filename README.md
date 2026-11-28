@@ -19,6 +19,8 @@ cargo build --release
 
 ## Command line
 
+`lumora.exe` is a windowed app (it never opens a console), so terminals don't wait for it. For scripts and terminals use `lumora-cli.exe`, which runs it with the same arguments, waits, and returns its exit code.
+
 ```
 lumora                 open the window
 lumora --tray          start hidden in the system tray
@@ -30,6 +32,7 @@ lumora --hid-list [VID]
 lumora --hid-probe [VID PID]   read-only HID descriptor probe
 lumora --smbus-detect [--aux]  read-only SMBus scan (admin)
 lumora --ram-scan              read-only ENE RAM scan (admin)
+lumora --sensors [PID]         print sensor readings; FPS for PID (game FPS needs admin)
 ```
 
 ## Third-party

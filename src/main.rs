@@ -1,4 +1,6 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Always a windowed app (debug builds too), so launching Lumora never opens
+// a console window. Command-line options attach to the terminal instead.
+#![windows_subsystem = "windows"]
 
 mod app;
 mod autostart;
@@ -58,12 +60,86 @@ fn parse_reports(d: &[u8]) -> Vec<(&'static str, u8, usize)> {
     totals.into_iter().map(|(k, id, bits)| (k, id, bits.div_ceil(8) as usize)).collect()
 }
 
+/// Set by Ctrl+C during `--sensors`; the sampling loop sees it, drops its
+/// sampler (stopping the ETW trace on the thread that owns it) and exits.
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by the sampling loop once its trace has been dropped.
+static CLEANED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+fn mark_cleaned() {
+    let (lock, cv) = &CLEANED;
+    *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    cv.notify_all();
+}
+
+unsafe extern "system" fn on_console_ctrl(ctrl: u32) -> windows_sys::Win32::Foundation::BOOL {
+    use windows_sys::Win32::System::Console::{CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
+    CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // For close/logoff/shutdown Windows ends the process as soon as this
+    // returns, so wait (bounded; Windows allows ~5 s) for the trace cleanup.
+    if matches!(ctrl, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
+        let (lock, cv) = &CLEANED;
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(4), |done| !*done);
+    }
+    1 // handled: don't terminate yet, let main clean up
+}
+
+/// Windows doesn't send console logoff/shutdown events to processes that use
+/// User32 (we do), so `--sensors` also watches for WM_ENDSESSION on a hidden
+/// top-level window and waits for the trace cleanup before allowing exit.
+fn watch_for_session_end() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn wndproc(
+        h: windows_sys::Win32::Foundation::HWND,
+        msg: u32,
+        wp: windows_sys::Win32::Foundation::WPARAM,
+        lp: windows_sys::Win32::Foundation::LPARAM,
+    ) -> windows_sys::Win32::Foundation::LRESULT {
+        match msg {
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION if wp != 0 => {
+                CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (lock, cv) = &CLEANED;
+                let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(4), |done| !*done);
+                0
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+    std::thread::spawn(|| unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class = pawnio::wide("LumoraCliSessionWatch");
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        // Never shown: a hidden top-level window still receives WM_ENDSESSION.
+        let hwnd = CreateWindowExW(
+            0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0,
+            std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // Release builds have no console; reuse the terminal's console so the
-    // command-line helpers can still print.
-    #[cfg(not(debug_assertions))]
+    // No console of our own; reuse the terminal's so command-line helpers
+    // can still print.
     if args.iter().any(|a| a != "--tray") {
         use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -75,9 +151,43 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("--sensors") => {
             // Print a few sensor snapshots (CPU temp/clocks need admin).
-            let mut s = sensors::Sampler::new();
+            // Own session name, so it never touches the app's overlay session.
+            // `--sensors [PID]`: measure FPS for that process; otherwise the
+            // foreground window's (which is usually this terminal).
+            let target: Option<u32> = match args.get(1) {
+                None => None,
+                Some(p) => Some(p.parse().map_err(|_| anyhow::anyhow!("invalid process id {p:?}"))?),
+            };
+            // One CLI session name per Windows session, guarded by a mutex: if
+            // we get the mutex, no other --sensors is running, so a session of
+            // that name is an orphan from a killed run and can be replaced.
+            let session = format!("{}-cli", sensors::overlay_session());
+            let cli_lock = pawnio::wide(r"Local\Lumora.SensorsCli");
+            let m = unsafe {
+                windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, cli_lock.as_ptr())
+            };
+            anyhow::ensure!(
+                !m.is_null() && unsafe { windows_sys::Win32::Foundation::GetLastError() }
+                    != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS,
+                "another `lumora --sensors` is already running"
+            );
+            // Ctrl+C must not exit before the trace is dropped: ETW sessions
+            // outlive the process. The handler only signals; we clean up here.
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+            }
+            watch_for_session_end();
+            let cancelled = || CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
+            let mut s = sensors::Sampler::new(sensors::FpsMode::Trace { session: &session, stop_stale: true });
+            s.set_target_pid(target);
             for i in 0..6 {
+                if cancelled() {
+                    break;
+                }
                 std::thread::sleep(sensors::INTERVAL);
+                if cancelled() {
+                    break;
+                }
                 let snap = s.sample();
                 if i == 0 {
                     for w in &snap.warnings {
@@ -96,6 +206,11 @@ fn main() -> anyhow::Result<()> {
                     f(snap.vram_used_gb, 1), f(snap.vram_total_gb, 1),
                     f(snap.ram_used_gb, 1), f(snap.ram_total_gb, 1),
                 );
+            }
+            drop(s); // stops the trace
+            mark_cleaned();
+            if cancelled() {
+                std::process::exit(130);
             }
             return Ok(());
         }
@@ -316,6 +431,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Only one Lumora at a time: a second launch just shows the window.
+    // DPI awareness must be set before the first window is created (the
+    // overlay's), or winit's per-monitor scaling can't take effect.
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     if tray::legacy_running() {
         // A double-clicked release build has no console, so use a dialog.
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
@@ -346,10 +467,14 @@ fn main() -> anyhow::Result<()> {
         viewport = viewport.with_position([-32000.0, -32000.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Lumora",
         options,
         Box::new(move |cc| Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))),
-    )
-    .map_err(|e| anyhow::anyhow!("UI failed: {e}"))
+    );
+    // Every exit path (also closing the window when there's no tray icon)
+    // must stop the machine-wide frame trace.
+    overlay::shutdown();
+    sensors::stop_overlay_trace();
+    result.map_err(|e| anyhow::anyhow!("UI failed: {e}"))
 }

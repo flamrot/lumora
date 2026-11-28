@@ -81,6 +81,8 @@ pub struct Adlx {
     gpu: Obj,
     perf: Obj,
     vram_total_mb: Option<u32>,
+    /// Freed after Drop::drop has terminated ADLX.
+    _lib: crate::pawnio::Lib,
 }
 
 // Owned and used by the sensor thread only.
@@ -92,11 +94,12 @@ impl Adlx {
             // Only from System32 (where the Radeon driver installs it), never
             // the default DLL search path: Lumora may run elevated.
             let name: Vec<u16> = "amdadlx64.dll\0".encode_utf16().collect();
-            let lib = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if lib.is_null() {
+            // Owned from here on, so every early return below frees it.
+            let lib = crate::pawnio::Lib(LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32));
+            if lib.0.is_null() {
                 bail!("AMD ADLX not found (amdadlx64.dll); is the Radeon driver installed?");
             }
-            let sym = |n: &[u8]| GetProcAddress(lib, n.as_ptr()).ok_or_else(|| anyhow!("ADLX export missing"));
+            let sym = |n: &[u8]| GetProcAddress(lib.0, n.as_ptr()).ok_or_else(|| anyhow!("ADLX export missing"));
             let query: unsafe extern "C" fn(*mut u64) -> i32 = std::mem::transmute(sym(b"ADLXQueryFullVersion\0")?);
             let init: unsafe extern "C" fn(u64, *mut Obj) -> i32 = std::mem::transmute(sym(b"ADLXInitialize\0")?);
             let terminate: unsafe extern "C" fn() -> i32 = std::mem::transmute(sym(b"ADLXTerminate\0")?);
@@ -162,7 +165,7 @@ impl Adlx {
             let mut mb = 0u32;
             let vram_total_mb = (total(gpu, &mut mb) == ADLX_OK).then_some(mb);
 
-            Ok(Self { terminate, gpu, perf, vram_total_mb })
+            Ok(Self { terminate, gpu, perf, vram_total_mb, _lib: lib })
         }
     }
 
@@ -197,6 +200,7 @@ impl Drop for Adlx {
             release(self.perf);
             release(self.gpu);
             (self.terminate)();
+            // `_lib` (the DLL) is freed right after this, when fields drop.
         }
     }
 }

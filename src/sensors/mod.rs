@@ -2,6 +2,7 @@
 //! `Sampler` and calls `sample()` about twice a second while it's visible.
 
 mod cpu;
+mod fps_etw;
 mod gpu_adlx;
 
 use std::collections::VecDeque;
@@ -9,6 +10,25 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 pub const INTERVAL: Duration = Duration::from_millis(500);
+
+/// ETW session name used by the app's overlay (the CLI uses its own).
+/// ETW names are machine-wide while the single-instance mutex is per logon
+/// session, so the name includes the Windows session id.
+pub fn overlay_session() -> String {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut sid = 0u32;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
+    format!("Lumora-FPS-s{sid}")
+}
+
+/// Stop the overlay's frame trace. Call before process::exit: ETW sessions
+/// outlive their process and exit() skips destructors.
+pub fn stop_overlay_trace() {
+    // First make sure no start is pending or can begin, then stop by name.
+    fps_etw::forbid_new_sessions();
+    fps_etw::stop_session(&overlay_session());
+}
+
 /// FPS low/high are computed over this window.
 const FPS_WINDOW: Duration = Duration::from_secs(10);
 
@@ -52,12 +72,26 @@ fn memory() -> Option<(f32, f32)> {
 pub struct Sampler {
     cpu: cpu::CpuSampler,
     gpu: Option<gpu_adlx::Adlx>,
+    etw: Option<fps_etw::EtwFps>,
     warnings: Vec<String>,
     fps_history: VecDeque<(Instant, f32)>,
+    /// Which game and source the history belongs to: (pid, from ETW).
+    fps_key: Option<(u32, bool)>,
+    /// Measure this process instead of the foreground window's.
+    target_pid: Option<u32>,
+}
+
+/// How the sampler should measure game FPS.
+pub enum FpsMode<'a> {
+    /// Don't trace frames (FPS widget off).
+    Off,
+    /// Trace with this ETW session name; `stop_stale` replaces a leftover
+    /// session of the same name (only the single-instance app does this).
+    Trace { session: &'a str, stop_stale: bool },
 }
 
 impl Sampler {
-    pub fn new() -> Self {
+    pub fn new(fps_mode: FpsMode<'_>) -> Self {
         let mut warnings = Vec::new();
         let (cpu, w) = cpu::CpuSampler::new();
         warnings.extend(w);
@@ -68,7 +102,23 @@ impl Sampler {
                 None
             }
         };
-        Self { cpu, gpu, warnings, fps_history: VecDeque::new() }
+        let etw = match fps_mode {
+            FpsMode::Off => None,
+            FpsMode::Trace { session, stop_stale } => match fps_etw::EtwFps::start(session, stop_stale) {
+                Ok(e) => Some(e),
+                Err(e) => {
+                    warnings.push(format!("Frame tracing unavailable, so game FPS can't be measured per game: {e:#}"));
+                    None
+                }
+            },
+        };
+        Self { cpu, gpu, etw, warnings, fps_history: VecDeque::new(), fps_key: None, target_pid: None }
+    }
+
+    /// Measure FPS for a specific process (e.g. from the CLI, where the
+    /// terminal, not the game, has focus).
+    pub fn set_target_pid(&mut self, pid: Option<u32>) {
+        self.target_pid = pid;
     }
 
     pub fn sample(&mut self) -> Snapshot {
@@ -76,14 +126,36 @@ impl Sampler {
         let g = self.gpu.as_mut().map(|g| g.sample()).unwrap_or_default();
         let mem = memory();
 
+        // Prefer frames the foreground game itself presents (matches Steam);
+        // the AMD driver's count can include generated frames (AFMF).
+        let pid = self.target_pid.or_else(fps_etw::foreground_pid).unwrap_or(0);
+        let etw_fps = self.etw.as_ref().and_then(|e| e.fps(pid));
+        // The driver's count isn't tied to a process, so never use it for an
+        // explicitly requested PID.
+        // Likewise once ETW has measured this game: if it's idle now, the
+        // driver's count would really be some other app's FPS.
+        let etw_knows_game = self.etw.as_ref().is_some_and(|e| e.measured(pid));
+        let fps = if self.target_pid.is_some() || etw_knows_game {
+            etw_fps
+        } else {
+            etw_fps.or(g.fps.map(|f| f as f32))
+        };
+
+        // Low/high must not mix games or sources (ETW vs driver count).
+        let key = fps.map(|_| (pid, etw_fps.is_some()));
+        if key != self.fps_key {
+            self.fps_history.clear();
+            self.fps_key = key;
+        }
+
         let now = Instant::now();
-        if let Some(f) = g.fps {
-            self.fps_history.push_back((now, f as f32));
+        if let Some(f) = fps {
+            self.fps_history.push_back((now, f));
         }
         while self.fps_history.front().is_some_and(|(t, _)| now - *t > FPS_WINDOW) {
             self.fps_history.pop_front();
         }
-        let (low, high) = if g.fps.is_some() && !self.fps_history.is_empty() {
+        let (low, high) = if fps.is_some() && !self.fps_history.is_empty() {
             let it = self.fps_history.iter().map(|(_, f)| *f);
             (Some(it.clone().fold(f32::MAX, f32::min)), Some(it.fold(0.0, f32::max)))
         } else {
@@ -92,7 +164,7 @@ impl Sampler {
         };
 
         Snapshot {
-            fps: g.fps.map(|f| f as f32),
+            fps,
             fps_low: low,
             fps_high: high,
             cpu_usage: Some(c.usage),
