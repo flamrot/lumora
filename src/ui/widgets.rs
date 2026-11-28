@@ -265,7 +265,8 @@ pub fn color_tile(
     if editable {
         button_surface(ui, &response, rect, open);
     } else {
-        ui.painter().rect_filled(rect, 6, INSET);
+        ui.painter()
+            .rect_filled(rect, ui.style().noninteractive().corner_radius, INSET);
     }
     let chip = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0));
     paint_swatch(ui, chip, color, 4);
@@ -346,7 +347,7 @@ fn button_surface(ui: &Ui, response: &Response, rect: Rect, selected: bool) {
     let width: f32 = if focused { 2.0 } else { 1.0 };
     ui.painter().rect(
         rect,
-        6,
+        ui.style().interact(response).corner_radius,
         fill,
         Stroke::new(width, stroke),
         StrokeKind::Inside,

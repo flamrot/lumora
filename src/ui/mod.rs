@@ -15,6 +15,8 @@ pub const SELECTED: Color32 = Color32::from_rgb(36, 62, 55);
 pub const ERROR: Color32 = Color32::from_rgb(255, 160, 147);
 pub const WARNING: Color32 = Color32::from_rgb(242, 204, 135);
 
+const BUTTON_CORNER_RADIUS: egui::CornerRadius = egui::CornerRadius::same(6);
+
 pub fn install(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.style()).clone();
@@ -23,6 +25,7 @@ pub fn install(ctx: &egui::Context) {
     visuals.window_fill = SURFACE;
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.window_corner_radius = 10.into();
+    visuals.menu_corner_radius = BUTTON_CORNER_RADIUS;
     visuals.extreme_bg_color = INSET;
     visuals.faint_bg_color = SURFACE;
     visuals.override_text_color = Some(TEXT);
@@ -31,6 +34,7 @@ pub fn install(ctx: &egui::Context) {
     visuals.slider_trailing_fill = true;
 
     let widgets = &mut visuals.widgets;
+    widgets.noninteractive.corner_radius = BUTTON_CORNER_RADIUS;
     widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     widgets.noninteractive.fg_stroke.color = MUTED;
     for (widget, fill, border, ink) in [
@@ -48,7 +52,7 @@ pub fn install(ctx: &egui::Context) {
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0_f32, border);
         widget.fg_stroke.color = ink;
-        widget.corner_radius = 6.into();
+        widget.corner_radius = BUTTON_CORNER_RADIUS;
         widget.expansion = 0.0;
     }
     style.visuals = visuals;
@@ -68,6 +72,13 @@ pub fn install(ctx: &egui::Context) {
         .text_styles
         .insert(TextStyle::Small, FontId::proportional(12.0));
     ctx.set_style(style);
+}
+
+pub fn selectable_button(label: &str, selected: bool) -> egui::Button<'_> {
+    // egui 0.31's selected Button ignores the theme radius without an explicit override.
+    egui::Button::new(label)
+        .selected(selected)
+        .corner_radius(BUTTON_CORNER_RADIUS)
 }
 
 pub fn panel(fill: Color32, margin: Margin) -> egui::Frame {

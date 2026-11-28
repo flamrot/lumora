@@ -161,11 +161,7 @@ impl LumoraApp {
 
     fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str) {
         if ui
-            .add(
-                Button::new(label)
-                    .selected(self.view == view)
-                    .min_size(vec2(76.0, 28.0)),
-            )
+            .add(ui::selectable_button(label, self.view == view).min_size(vec2(76.0, 28.0)))
             .clicked()
             && self.view != view
         {
@@ -302,16 +298,10 @@ impl LumoraApp {
             ui.label(RichText::new("Lighting").size(19.0).color(TEXT).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let per_zone = ui.add(
-                    Button::new("Per zone")
-                        .selected(!sync)
-                        .min_size(vec2(82.0, 30.0)),
-                );
-                let sync_all = ui.add(
-                    Button::new("Sync all")
-                        .selected(sync)
-                        .min_size(vec2(82.0, 30.0)),
-                );
+                let per_zone =
+                    ui.add(ui::selectable_button("Per zone", !sync).min_size(vec2(82.0, 30.0)));
+                let sync_all =
+                    ui.add(ui::selectable_button("Sync all", sync).min_size(vec2(82.0, 30.0)));
                 if per_zone.clicked() {
                     sync = false;
                 }
