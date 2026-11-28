@@ -4,6 +4,7 @@
 pub mod ene_ram;
 pub mod logitech;
 pub mod msi;
+pub mod patriot_viper_steel;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,16 @@ pub fn discover_all() -> (Vec<Box<dyn RgbDevice>>, Vec<String>) {
             }
         }
         Err(e) => warnings.push(format!("HID init failed: {e:#}")),
+    }
+
+    // RAM lighting is brand-specific and written blind (the controllers don't
+    // identify themselves), so it's only used when the kit is set explicitly.
+    match crate::config::Config::load().ram_kit {
+        crate::config::RamKit::None => {}
+        crate::config::RamKit::PatriotViperSteel => match patriot_viper_steel::ViperSteel::open() {
+            Ok(d) => devices.push(Box::new(d)),
+            Err(e) => warnings.push(format!("RAM: {e:#}")),
+        },
     }
 
     (devices, warnings)

@@ -18,6 +18,15 @@ pub struct Config {
     pub devices: HashMap<String, Vec<Rgb>>,
     /// Performance overlay settings.
     pub overlay: OverlayConfig,
+    /// Which RAM lighting controller is installed (must be chosen explicitly).
+    pub ram_kit: RamKit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RamKit {
+    #[default]
+    None,
+    PatriotViperSteel,
 }
 
 impl Default for Config {
@@ -27,6 +36,7 @@ impl Default for Config {
             effect: Effect::default(),
             devices: HashMap::new(),
             overlay: OverlayConfig::default(),
+            ram_kit: RamKit::None,
         }
     }
 }
@@ -85,14 +95,18 @@ impl Config {
         cfg
     }
 
+    /// Best-effort save (UI autosave); see `try_save` to report failures.
     pub fn save(&self) {
-        let Some(p) = path() else { return };
+        let _ = self.try_save();
+    }
+
+    pub fn try_save(&self) -> anyhow::Result<()> {
+        let p = path().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
         if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(p, s);
-        }
+        std::fs::write(&p, serde_json::to_string_pretty(self)?)
+            .map_err(|e| anyhow::anyhow!("could not save {}: {e}", p.display()))
     }
 
     /// Colour of one zone when not syncing.

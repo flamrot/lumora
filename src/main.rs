@@ -214,6 +214,38 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        Some("--viper-probe") => {
+            // Diagnostics for the Viper Steel controller at 0x77 (admin).
+            // Only with the kit chosen: an ACK at 0x77 doesn't identify it.
+            anyhow::ensure!(
+                config::Config::load().ram_kit == config::RamKit::PatriotViperSteel,
+                "set the RAM kit first: lumora --ram-kit viper-steel"
+            );
+            let bus = smbus::Smbus::open()?;
+            anyhow::ensure!(bus.probe(0x77), "quick write to 0x77: no ack");
+            println!("quick write: ack");
+            // No read: reading 0x77 hangs the bus on Viper Steel kits.
+            devices::patriot_viper_steel::write_led(&bus, 0, Rgb::new(255, 0, 0))?;
+            println!("LED 1 set to red");
+            return Ok(());
+        }
+        Some("--ram-kit") => {
+            // `lumora --ram-kit viper-steel|none`: which RAM lighting to drive.
+            let kit = match args.get(1).map(String::as_str) {
+                Some("viper-steel") => config::RamKit::PatriotViperSteel,
+                Some("none") => config::RamKit::None,
+                _ => anyhow::bail!("usage: lumora --ram-kit viper-steel|none"),
+            };
+            anyhow::ensure!(
+                !tray::instance_running(),
+                "Quit Lumora from the tray first, then run this again."
+            );
+            let mut cfg = config::Config::load();
+            cfg.ram_kit = kit;
+            cfg.try_save()?;
+            println!("RAM kit set to {kit:?}");
+            return Ok(());
+        }
         Some("--list") => {
             let (devs, warnings) = devices::discover_all();
             for w in warnings {
@@ -294,7 +326,7 @@ fn main() -> anyhow::Result<()> {
             println!("{ctrl} @ 0x{base:04X} (current port, no switching)");
             let mut errors: std::collections::BTreeMap<String, Vec<String>> = Default::default();
             let mut hits = Vec::new();
-            for a in (0x08..=0x77u8).filter(|&a| !smbus::is_forbidden(a)) {
+            for a in (0x08..0x77u8).filter(|&a| !smbus::is_forbidden(a)) {
                 match bus.read_byte_data(a, 0x00) {
                     Ok(v) => hits.push(format!("0x{a:02X}={v:02x}")),
                     Err(e) => {
@@ -312,7 +344,7 @@ fn main() -> anyhow::Result<()> {
                 match bus.select_port(1) {
                     Ok(old) => {
                         println!("switched to aux port (was {old})");
-                        let hits: Vec<String> = (0x08..=0x77u8)
+                        let hits: Vec<String> = (0x08..0x77u8)
                             .filter(|&a| !smbus::is_forbidden(a))
                             .filter(|&a| bus.read_byte_data(a, 0x00).is_ok())
                             .map(|a| format!("0x{a:02X}"))
@@ -331,7 +363,7 @@ fn main() -> anyhow::Result<()> {
             let (ctrl, base) = bus.identity()?;
             println!("SMBus controller: {ctrl} at I/O 0x{base:04X}");
             let mut found = 0;
-            for addr in ene_ram::SCAN_RANGE {
+            for addr in ene_ram::SCAN_RANGE.filter(|&a| a != smbus::NO_READ_ADDR) {
                 let Some((is_ene, raw)) = ene_ram::signature(&bus, addr) else { continue };
                 let hex: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
                 println!("0x{addr:02X}: responds, A0..AF = {}  {}", hex.join(" "),

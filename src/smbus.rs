@@ -19,6 +19,12 @@ const PROTO_BYTE_DATA: u64 = 2;
 const PROTO_WORD_DATA: u64 = 3;
 const PROTO_BLOCK_DATA: u64 = 5;
 
+/// Never READ from this address: write-only RAM lighting controllers (e.g.
+/// Patriot Viper Steel RGB) live here, and a read makes them hold the bus
+/// clock low, hanging the whole SMBus until the PC restarts. (Seen on this
+/// project's own hardware.) Writes and quick-writes are fine.
+pub const NO_READ_ADDR: u8 = 0x77;
+
 /// Addresses that must never be touched: SPD EEPROMs (timings!) and the
 /// SPD write-protect / page-select range.
 pub fn is_forbidden(addr: u8) -> bool {
@@ -46,15 +52,29 @@ impl Smbus {
     }
 
     fn xfer(&self, addr: u8, rw: u64, cmd: u8, proto: u64, data: &[u64], out: &mut [u64]) -> Result<()> {
+        let _g = self.lock()?;
+        self.xfer_locked(addr, rw, cmd, proto, data, out)
+    }
+
+    /// One transfer; the caller must hold the SMBus lock.
+    fn xfer_locked(&self, addr: u8, rw: u64, cmd: u8, proto: u64, data: &[u64], out: &mut [u64]) -> Result<()> {
         if is_forbidden(addr) {
             bail!("refusing to access protected SMBus address 0x{addr:02X}");
         }
         let mut input = vec![addr as u64, rw, cmd as u64, proto];
         input.extend_from_slice(data);
-        let _g = self.lock()?;
         self.exec("ioctl_smbus_xfer", &input, out)
             .with_context(|| format!("SMBus 0x{addr:02X} cmd 0x{cmd:02X}"))?;
         Ok(())
+    }
+
+    /// Two byte-data writes back to back under one lock, so no other SMBus
+    /// user can slip in between (some controllers take one update as a pair).
+    /// The second write is only sent if the first succeeded.
+    pub fn write_byte_data_pair(&self, addr: u8, first: (u8, u8), second: (u8, u8)) -> Result<()> {
+        let _g = self.lock()?;
+        self.xfer_locked(addr, SMBUS_WRITE, first.0, PROTO_BYTE_DATA, &[first.1 as u64], &mut [])?;
+        self.xfer_locked(addr, SMBUS_WRITE, second.0, PROTO_BYTE_DATA, &[second.1 as u64], &mut [])
     }
 
     /// Returns (controller name, I/O base).
@@ -78,12 +98,14 @@ impl Smbus {
     }
 
     /// SMBus quick command (write direction): does a device ACK this address?
-    #[allow(dead_code)]
     pub fn probe(&self, addr: u8) -> bool {
         self.xfer(addr, SMBUS_WRITE, 0, PROTO_QUICK, &[], &mut []).is_ok()
     }
 
     pub fn read_byte_data(&self, addr: u8, cmd: u8) -> Result<u8> {
+        if addr == NO_READ_ADDR {
+            bail!("refusing to read SMBus 0x{addr:02X}: write-only RAM lighting controllers there hang the bus on reads");
+        }
         let mut out = [0u64; 1];
         self.xfer(addr, SMBUS_READ, cmd, PROTO_BYTE_DATA, &[], &mut out)?;
         Ok(out[0] as u8)
