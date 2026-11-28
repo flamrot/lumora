@@ -229,6 +229,69 @@ fn main() -> anyhow::Result<()> {
             println!("LED 1 set to red");
             return Ok(());
         }
+        Some("--viper-experiment") => {
+            // Write-only experiment on the Viper controller at 0x77 (admin):
+            // A) direct-mode sequence + RED via Viper Steel regs 0x17..0x1B
+            // B) direct-mode sequence + BLUE via original Viper regs 0x30..0x34 + apply
+            anyhow::ensure!(
+                config::Config::load().ram_kit == config::RamKit::PatriotViperSteel,
+                "set the RAM kit first: lumora --ram-kit viper-steel"
+            );
+            let bus = smbus::Smbus::open()?;
+            anyhow::ensure!(bus.probe(0x77), "quick write to 0x77: no ack");
+            // Viper register write: (reg, v0) then (v2, v1), as one locked pair.
+            let w = |reg: u8, v0: u8, v1: u8, v2: u8| bus.write_byte_data_pair(0x77, (reg, v0), (v2, v1));
+            let direct_mode = || -> anyhow::Result<()> {
+                w(0xFF, 0xFF, 0xFF, 0xFF)?; // start frame
+                w(0x01, 0x04, 0x00, 0x00)?; // static
+                w(0x03, 0x07, 0x00, 0x00) // mode = direct
+            };
+            println!("A: direct mode + red via 0x17..0x1B");
+            direct_mode()?;
+            for led in 0..5u8 {
+                w(0x17 + led, 0xFF, 0x00, 0x00)?; // R=ff, B=00, G=00
+            }
+            println!("A done; waiting 8 s");
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            println!("B: direct mode + blue via 0x30..0x34 + apply");
+            direct_mode()?;
+            for led in 0..5u8 {
+                w(0x30 + led, 0x00, 0xFF, 0x00)?; // R=00, B=ff, G=00
+            }
+            w(0x35, 0x01, 0x00, 0x00)?; // apply
+            println!("B done");
+            return Ok(());
+        }
+        Some("--smbus-map") => {
+            // Read-only map of both chipset SMBus ports (admin). Never reads
+            // 0x77; SPD (0x50..0x53) is read with one memory-type byte only.
+            let bus = smbus::Smbus::open()?;
+            for port in [0u8, 1] {
+                match bus.select_port(port) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        println!("port {port}: could not select ({e:#})");
+                        continue;
+                    }
+                }
+                let (ctrl, base) = bus.identity()?;
+                println!("== port {port} ({ctrl} @ 0x{base:04X})");
+                for a in 0x50..=0x53u8 {
+                    match bus.read_spd_byte(a, 2) {
+                        Ok(t) => println!("   SPD 0x{a:02X}: memory type 0x{t:02X}{}", if t == 0x0C { " (DDR4) <- RAM stick" } else { "" }),
+                        Err(_) => println!("   SPD 0x{a:02X}: -"),
+                    }
+                }
+                let hits: Vec<String> = (0x08..0x77u8)
+                    .filter(|&a| !smbus::is_forbidden(a))
+                    .filter_map(|a| bus.read_byte_data(a, 0x00).ok().map(|v| format!("0x{a:02X}={v:02x}")))
+                    .collect();
+                println!("   other devices (read): {}", if hits.is_empty() { "none".into() } else { hits.join(" ") });
+                println!("   0x77 quick-write ack: {}", bus.probe(0x77));
+            }
+            let _ = bus.select_port(0);
+            return Ok(());
+        }
         Some("--ram-kit") => {
             // `lumora --ram-kit viper-steel|none`: which RAM lighting to drive.
             let kit = match args.get(1).map(String::as_str) {

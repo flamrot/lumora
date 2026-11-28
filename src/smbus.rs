@@ -102,6 +102,21 @@ impl Smbus {
         self.xfer(addr, SMBUS_WRITE, 0, PROTO_QUICK, &[], &mut []).is_ok()
     }
 
+    /// Read one byte of a RAM stick's SPD EEPROM (0x50..=0x57). Read-only:
+    /// SPD reads are harmless (CPU-Z does them); only writes there, or to the
+    /// page-select addresses 0x36/0x37, are dangerous, and those stay blocked.
+    pub fn read_spd_byte(&self, addr: u8, offset: u8) -> Result<u8> {
+        if !(0x50..=0x57).contains(&addr) {
+            bail!("0x{addr:02X} is not an SPD address");
+        }
+        let input = [addr as u64, SMBUS_READ, offset as u64, PROTO_BYTE_DATA];
+        let mut out = [0u64; 1];
+        let _g = self.lock()?;
+        self.exec("ioctl_smbus_xfer", &input, &mut out)
+            .with_context(|| format!("SPD 0x{addr:02X} byte {offset}"))?;
+        Ok(out[0] as u8)
+    }
+
     pub fn read_byte_data(&self, addr: u8, cmd: u8) -> Result<u8> {
         if addr == NO_READ_ADDR {
             bail!("refusing to read SMBus 0x{addr:02X}: write-only RAM lighting controllers there hang the bus on reads");
