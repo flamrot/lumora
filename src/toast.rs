@@ -184,9 +184,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let old = SelectObject(hdc, font as HGDIOBJ);
                 SetBkMode(hdc, TRANSPARENT as i32);
                 SetTextColor(hdc, TEXT);
-                let mut wtext: Vec<u16> = text.encode_utf16().collect();
+                // Always a real, NUL-terminated buffer: an empty Vec's pointer
+                // is dangling, and DrawTextW reads it even for a count of 0.
+                let mut wtext = wide(text);
                 let mut trc = RECT { left: rc.left + px(5), ..rc };
-                DrawTextW(hdc, wtext.as_mut_ptr(), wtext.len() as i32, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if wtext.len() > 1 {
+                    DrawTextW(hdc, wtext.as_mut_ptr(), -1, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
                 SelectObject(hdc, old);
                 DeleteObject(font as HGDIOBJ);
             });

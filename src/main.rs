@@ -702,6 +702,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     log::init();
+    log::install_crash_handler();
     autostart::migrate_legacy();
     // Fans first: if an earlier run was killed while controlling fans, hand
     // them back to the BIOS before anything else; then start the controller.
@@ -720,13 +721,18 @@ fn main() -> anyhow::Result<()> {
     let startup = config::Config::load();
     log::line(&format!("loaded: ram_kit {:?}, overlay.enabled {}", startup.ram_kit, startup.overlay.enabled));
     fans::spawn(startup.fan_control.clone());
+    log::line("startup: fans ok");
     // The performance overlay runs on its own thread (Ctrl+Shift+F9 toggles it).
     overlay::spawn(startup.overlay);
+    log::line("startup: overlay ok");
     audio::spawn();
+    log::line("startup: audio ok");
     power::recover();
     power::set_game_switch(startup.performance_while_gaming);
     // Mic hotkey (Ctrl+Shift+F10) and its on-screen "Mic muted" notice.
+    log::line("startup: power ok");
     toast::spawn();
+    log::line("startup: toast ok");
     audio::on_mic_toggled(|muted, all_ok| match (muted, all_ok) {
         (true, true) => toast::show("Mic muted", (255, 107, 107)),
         (false, true) => toast::show("Mic on", (6, 214, 160)),
