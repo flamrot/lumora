@@ -1,0 +1,23 @@
+[package]
+name = "lightsync"
+version = "0.1.0"
+edition = "2021"
+description = "One app to control ARGB, Logitech and RAM lighting on Windows"
+
+[dependencies]
+anyhow = "1"
+eframe = "0.31"
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = true
+strip = true

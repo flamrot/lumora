@@ -1,0 +1,67 @@
+//! Device abstraction. Every lighting backend (Logitech, MSI board, RAM, ...)
+//! implements [`RgbDevice`] and is discovered through [`discover_all`].
+
+pub mod ene_ram;
+pub mod logitech;
+pub mod msi;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Zone {
+    pub name: String,
+}
+
+pub trait RgbDevice: Send {
+    /// Stable identifier used to store settings (e.g. "logitech:046d:c08b").
+    fn id(&self) -> String;
+    /// Human-friendly name shown in the UI.
+    fn name(&self) -> String;
+    fn zones(&self) -> &[Zone];
+    fn set_zone_color(&mut self, zone: usize, color: Rgb) -> Result<()>;
+
+    fn set_all(&mut self, color: Rgb) -> Result<()> {
+        for z in 0..self.zones().len() {
+            self.set_zone_color(z, color)?;
+        }
+        Ok(())
+    }
+}
+
+/// Probe every backend and return the devices that answered.
+/// Errors from individual backends are collected as warnings so one broken
+/// backend never hides the others.
+pub fn discover_all() -> (Vec<Box<dyn RgbDevice>>, Vec<String>) {
+    let mut devices: Vec<Box<dyn RgbDevice>> = Vec::new();
+    let mut warnings = Vec::new();
+
+    match hidapi::HidApi::new() {
+        Ok(api) => {
+            match msi::discover(&api) {
+                Ok(found) => devices.extend(found),
+                Err(e) => warnings.push(format!("MSI: {e:#}")),
+            }
+            match logitech::discover(&api) {
+                Ok(found) => devices.extend(found),
+                Err(e) => warnings.push(format!("Logitech: {e:#}")),
+            }
+        }
+        Err(e) => warnings.push(format!("HID init failed: {e:#}")),
+    }
+
+    (devices, warnings)
+}
