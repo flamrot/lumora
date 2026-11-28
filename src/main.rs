@@ -9,6 +9,7 @@ mod icon_art;
 mod shared;
 mod smbus;
 mod tray;
+mod ui;
 mod worker;
 
 use devices::Rgb;

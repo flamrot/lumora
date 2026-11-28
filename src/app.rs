@@ -1,38 +1,21 @@
 use crate::autostart;
 use crate::config::Config;
-use crate::devices::Rgb;
-use crate::effects::EffectKind;
 use crate::shared::Handle;
 use crate::tray::{self, Window};
+use crate::ui::{self, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE, TEXT, WARNING};
 use crate::worker::{self, DeviceMeta, Event};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, vec2, Align, Button, Frame, Layout, Margin, RichText, Ui};
+use std::borrow::Cow;
+use std::ops::RangeInclusive;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
-
-const PRESETS: &[(&str, Rgb)] = &[
-    ("Red", Rgb::new(255, 0, 0)),
-    ("Orange", Rgb::new(255, 100, 0)),
-    ("Yellow", Rgb::new(255, 220, 0)),
-    ("Green", Rgb::new(0, 255, 40)),
-    ("Cyan", Rgb::new(0, 220, 255)),
-    ("Blue", Rgb::new(0, 60, 255)),
-    ("Purple", Rgb::new(150, 0, 255)),
-    ("Pink", Rgb::new(255, 0, 140)),
-    ("White", Rgb::new(255, 255, 255)),
-    ("Off", Rgb::new(0, 0, 0)),
-];
-
-fn to_c32(c: Rgb) -> Color32 {
-    Color32::from_rgb(c.r, c.g, c.b)
-}
-fn from_c32(c: Color32) -> Rgb {
-    Rgb::new(c.r(), c.g(), c.b())
-}
+use std::time::{Duration, Instant};
 
 pub struct LightSyncApp {
     shared: Handle,
     rx: Receiver<Event>,
     window: Window,
+    icon: egui::TextureHandle,
+    epoch: Instant,
     /// Started with --tray: hide once eframe has shown the first frame.
     hide_pending: bool,
     devices: Vec<DeviceMeta>,
@@ -44,9 +27,19 @@ pub struct LightSyncApp {
 
 impl LightSyncApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        ui::install(&cc.egui_ctx);
+        const ICON_SIZE: usize = 64;
+        let icon = cc.egui_ctx.load_texture(
+            "LightSync icon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [ICON_SIZE; 2],
+                &crate::icon_art::icon_rgba(ICON_SIZE as u32),
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let config = Config::load();
-        let (tx, rx) = worker::spawn(config.clone());
+        let epoch = Instant::now();
+        let (tx, rx) = worker::spawn(config.clone(), epoch);
         let shared = Handle::new(config, tx);
         let window = Window::from_cc(cc);
 
@@ -59,6 +52,8 @@ impl LightSyncApp {
             shared,
             rx,
             window,
+            icon,
+            epoch,
             hide_pending: start_hidden && tray::is_active(),
             devices: Vec::new(),
             scanning: true,
@@ -81,106 +76,400 @@ impl LightSyncApp {
         }
     }
 
-    fn preset_row(ui: &mut egui::Ui) -> Option<Rgb> {
-        let mut picked = None;
-        ui.horizontal_wrapped(|ui| {
-            for &(name, c) in PRESETS {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-                ui.painter().rect_filled(rect, 6.0, to_c32(c));
-                ui.painter().rect_stroke(
-                    rect,
-                    6.0,
-                    egui::Stroke::new(1.0_f32, Color32::from_gray(90)),
-                    egui::StrokeKind::Inside,
-                );
-                if resp.on_hover_text(name).clicked() {
-                    picked = Some(c);
-                }
-            }
-        });
-        picked
-    }
-
-    fn sync_controls(&mut self, ui: &mut egui::Ui) {
-        let mut cfg = self.shared.lock().config.clone();
-        let before = cfg.clone();
-
-        ui.horizontal_wrapped(|ui| {
-            for kind in EffectKind::ALL {
-                ui.selectable_value(&mut cfg.effect.kind, kind, kind.label());
-            }
-        });
-        ui.add_space(8.0);
-
-        if cfg.effect.kind.uses_color() {
-            let mut c = to_c32(cfg.effect.color);
-            if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
-                cfg.effect.color = from_c32(c);
-            }
-            ui.add_space(8.0);
-            if let Some(p) = Self::preset_row(ui) {
-                cfg.effect.color = p;
-            }
-            ui.add_space(8.0);
-        }
-
-        egui::Grid::new("effect_sliders").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            if cfg.effect.is_animated() {
-                ui.label("Speed");
-                ui.add(egui::Slider::new(&mut cfg.effect.speed, 0.2..=3.0).show_value(false));
-                ui.end_row();
-            }
-            ui.label("Brightness");
-            ui.add(egui::Slider::new(&mut cfg.effect.brightness, 0.05..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-            ui.end_row();
-        });
-
-        if cfg.effect != before.effect {
-            self.shared.lock().update(|c| c.effect = cfg.effect);
-        }
-
-        ui.add_space(12.0);
-        for d in &self.devices {
-            ui.label(format!("• {}  ({} zone(s))", d.name, d.zones.len()));
-        }
-    }
-
-    fn per_zone_controls(&mut self, ui: &mut egui::Ui) {
-        for meta in self.devices.clone() {
-            egui::CollapsingHeader::new(RichText::new(&meta.name).strong())
-                .default_open(true)
-                .show(ui, |ui| {
-                    let mut colors: Vec<Rgb> = {
-                        let s = self.shared.lock();
-                        (0..meta.zones.len()).map(|z| s.config.zone_color(&meta.id, z)).collect()
-                    };
-                    let mut changed = false;
-                    for (z, zname) in meta.zones.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let mut rgb = [colors[z].r, colors[z].g, colors[z].b];
-                            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
-                                colors[z] = Rgb::new(rgb[0], rgb[1], rgb[2]);
-                                changed = true;
-                            }
-                            ui.label(zname);
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.weak("All zones:");
-                        if let Some(p) = Self::preset_row(ui) {
-                            colors.iter_mut().for_each(|c| *c = p);
-                            changed = true;
+    fn header(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header")
+            .frame(ui::panel(SURFACE, Margin::symmetric(20, 12)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.image((self.icon.id(), vec2(40.0, 40.0)));
+                    ui.add_space(3.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new("LightSync").size(24.0).strong());
+                        let count = self.devices.len();
+                        let device = if count == 1 { "device" } else { "devices" };
+                        ui.label(
+                            RichText::new(format!("{count} {device} connected"))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if self.scanning {
+                            "Scanning…"
+                        } else {
+                            "Rescan"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.scanning,
+                                Button::new(label).min_size(vec2(76.0, 30.0)),
+                            )
+                            .on_hover_text("Search for connected lighting devices")
+                            .clicked()
+                        {
+                            self.scanning = true;
+                            self.last_error = None;
+                            self.shared.lock().rescan();
+                        }
+                        if self.scanning {
+                            ui.spinner();
                         }
                     });
-                    if changed {
-                        self.shared.lock().update(|c| {
-                            c.devices.insert(meta.id.clone(), colors);
-                        });
+                });
+            });
+    }
+
+    fn footer(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("settings")
+            .frame(ui::panel(SURFACE, Margin::symmetric(20, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.autostart,
+                            RichText::new("Start with Windows").color(TEXT),
+                        )
+                        .changed()
+                    {
+                        if let Err(e) = autostart::set(self.autostart) {
+                            self.last_error = Some(format!("Start with Windows: {e:#}"));
+                            self.autostart = autostart::is_enabled();
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Button::new("Quit").min_size(vec2(54.0, 28.0)))
+                            .clicked()
+                        {
+                            tray::quit(&self.shared);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn messages(&mut self, ui: &mut Ui) {
+        if let Some(error) = &self.last_error {
+            let dismissed = ui::card()
+                .show(ui, |ui| {
+                    let dismissed = ui
+                        .horizontal(|ui| {
+                            ui.label(RichText::new("Error").color(ERROR).strong());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.small_button("Dismiss").clicked()
+                            })
+                            .inner
+                        })
+                        .inner;
+                    ui.add(egui::Label::new(error).wrap());
+                    dismissed
+                })
+                .inner;
+            if dismissed {
+                self.last_error = None;
+            }
+            ui.add_space(6.0);
+        }
+
+        if !self.warnings.is_empty() {
+            ui::card().show(ui, |ui| {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Device warnings ({})", self.warnings.len()))
+                        .color(WARNING),
+                )
+                .default_open(self.devices.is_empty())
+                .show(ui, |ui| {
+                    for warning in &self.warnings {
+                        ui.add(egui::Label::new(warning).wrap());
                     }
                 });
+            });
             ui.add_space(6.0);
         }
     }
+
+    fn lighting_mode(&self, ui: &mut Ui, cfg: &mut Config) {
+        let mut sync = cfg.sync_all;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Lighting").size(19.0).color(TEXT).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let per_zone = ui.add(
+                    Button::new("Per zone")
+                        .selected(!sync)
+                        .min_size(vec2(82.0, 30.0)),
+                );
+                let sync_all = ui.add(
+                    Button::new("Sync all")
+                        .selected(sync)
+                        .min_size(vec2(82.0, 30.0)),
+                );
+                if per_zone.clicked() {
+                    sync = false;
+                }
+                if sync_all.clicked() {
+                    sync = true;
+                }
+            });
+        });
+        if sync != cfg.sync_all {
+            ui.memory_mut(|memory| memory.close_popup());
+            self.shared.lock().update(|c| c.sync_all = sync);
+            cfg.sync_all = sync;
+        }
+    }
+
+    fn sync_controls(&self, ui: &mut Ui, cfg: &mut Config, total: usize, time: f32, animate: bool) {
+        let before = cfg.effect;
+        let effect = &mut cfg.effect;
+        ui::card().show(ui, |ui| {
+            // Paint the preview after the controls have handled input.
+            let title = ui.allocate_space(vec2(ui.available_width(), 20.0)).1;
+            let slots = widgets::preview_slots(ui, self.devices.len());
+            ui.add_space(4.0);
+
+            effect.kind = widgets::effect_picker(ui, effect.kind);
+            ui.add_space(4.0);
+
+            if effect.kind.uses_color() {
+                if let Some(color) = widgets::color_controls(ui, effect.color) {
+                    effect.color = color;
+                }
+                ui.add_space(2.0);
+            }
+
+            if effect.is_animated() {
+                slider(ui, "Speed", &mut effect.speed, 0.2..=3.0, None, |v| {
+                    format!("{v:.1}×")
+                });
+            }
+            slider(
+                ui,
+                "Brightness",
+                &mut effect.brightness,
+                0.05..=1.0,
+                Some(parse_percent),
+                |v| format!("{:.0}%", v * 100.0),
+            );
+
+            let painter = ui.painter();
+            painter.text(
+                title.left_center(),
+                egui::Align2::LEFT_CENTER,
+                effect.kind.label(),
+                egui::FontId::proportional(15.0),
+                ui::TEXT,
+            );
+            painter.text(
+                title.right_center(),
+                egui::Align2::RIGHT_CENTER,
+                "Live preview",
+                egui::FontId::proportional(12.0),
+                MUTED,
+            );
+            widgets::preview(
+                ui,
+                slots.into_iter().zip(&self.devices),
+                *effect,
+                time,
+                total,
+                animate,
+            );
+        });
+        if *effect != before {
+            self.shared.lock().update(|c| {
+                if effect.kind != before.kind {
+                    c.effect.kind = effect.kind;
+                }
+                if effect.color != before.color {
+                    c.effect.color = effect.color;
+                }
+                if effect.speed != before.speed {
+                    c.effect.speed = effect.speed;
+                }
+                if effect.brightness != before.brightness {
+                    c.effect.brightness = effect.brightness;
+                }
+            });
+        }
+    }
+
+    fn device_cards(&self, ui: &mut Ui, cfg: &Config, total: usize, time: f32, animate: bool) {
+        let mut offset = 0;
+        for device in &self.devices {
+            let count = device.zones.len();
+            let preview_visible = ui
+                .push_id(&device.id, |ui| {
+                    ui::card()
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(zone_count(count)).size(12.0).color(MUTED),
+                                    );
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&device.name)
+                                                    .size(15.0)
+                                                    .color(TEXT)
+                                                    .strong(),
+                                            )
+                                            .wrap(),
+                                        )
+                                        .on_hover_text(&device.name);
+                                    });
+                                });
+                            });
+
+                            let tiles = ui.scope(|ui| {
+                                let labels: Vec<_> = device
+                                    .zones
+                                    .iter()
+                                    .map(|name| compact_zone_name(name))
+                                    .collect();
+                                let min_width =
+                                    widgets::label_width(ui, labels.iter().map(AsRef::as_ref))
+                                        + widgets::COLOR_TILE_INSET
+                                        + 2.0;
+                                let columns = widgets::fit_columns(ui, min_width, count);
+                                let width = widgets::column_width(ui, columns);
+                                for (row, labels) in labels.chunks(columns).enumerate() {
+                                    ui.horizontal(|ui| {
+                                        for (column, label) in labels.iter().enumerate() {
+                                            let zone = row * columns + column;
+                                            let color = if cfg.sync_all {
+                                                cfg.effect.color_at(
+                                                    time,
+                                                    (offset + zone) as f32 / total.max(1) as f32,
+                                                )
+                                            } else {
+                                                cfg.zone_color(&device.id, zone)
+                                            };
+                                            let size =
+                                                vec2(width, if cfg.sync_all { 28.0 } else { 34.0 });
+                                            let choice = ui.push_id(zone, |ui| {
+                                                widgets::color_tile(
+                                                    ui,
+                                                    size,
+                                                    label,
+                                                    &device.zones[zone],
+                                                    color,
+                                                    !cfg.sync_all,
+                                                )
+                                            });
+                                            if let Some(picked) =
+                                                choice.inner.filter(|picked| *picked != color)
+                                            {
+                                                self.shared.lock().update(|c| {
+                                                    let mut colors: Vec<_> = (0..count)
+                                                        .map(|z| c.zone_color(&device.id, z))
+                                                        .collect();
+                                                    colors[zone] = picked;
+                                                    c.devices.insert(device.id.clone(), colors);
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            if !cfg.sync_all && count > 0 {
+                                ui.add_space(3.0);
+                                ui.label(RichText::new("Set all zones").size(12.0).color(MUTED));
+                                let first = cfg.zone_color(&device.id, 0);
+                                let uniform = (1..count)
+                                    .all(|zone| cfg.zone_color(&device.id, zone) == first);
+                                if let Some(color) = widgets::presets(ui, uniform.then_some(first))
+                                    .filter(|p| !uniform || *p != first)
+                                {
+                                    self.shared.lock().update(|c| {
+                                        c.devices.insert(device.id.clone(), vec![color; count]);
+                                    });
+                                }
+                            }
+                            count > 0 && ui.is_rect_visible(tiles.response.rect)
+                        })
+                        .inner
+                })
+                .inner;
+            if animate && cfg.sync_all && cfg.effect.is_animated() && preview_visible {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+            offset += count;
+            ui.add_space(3.0);
+        }
+    }
+}
+
+fn zone_count(count: usize) -> String {
+    if count == 1 {
+        "1 zone".to_owned()
+    } else {
+        format!("{count} zones")
+    }
+}
+
+fn compact_zone_name(name: &str) -> Cow<'_, str> {
+    if name == "Onboard LEDs" {
+        return "Onboard".into();
+    }
+    match name.split_once(" (") {
+        Some((header, "12V RGB header)")) => format!("{header} · 12V").into(),
+        Some((header, "5V ARGB header)")) => format!("{header} · ARGB").into(),
+        _ => name.into(),
+    }
+}
+
+fn parse_percent(text: &str) -> Option<f64> {
+    let percent = text
+        .trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    percent.is_finite().then_some(percent / 100.0)
+}
+
+fn slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    parse: Option<fn(&str) -> Option<f64>>,
+    format: impl Fn(f64) -> String,
+) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(82.0, 23.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(label);
+            },
+        );
+        let readout_width = if parse.is_some() { 60.0 } else { 45.0 };
+        let width = ui.available_width() - readout_width - ui.spacing().item_spacing.x;
+        ui.spacing_mut().slider_width = width.max(24.0);
+        ui.visuals_mut().selection.bg_fill = ACCENT;
+        let mut slider = egui::Slider::new(value, range).show_value(parse.is_some());
+        if let Some(parse) = parse {
+            slider = slider
+                .custom_formatter(|v, _| format(v))
+                .custom_parser(parse);
+        }
+        let response = ui.add(slider);
+        response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), *value as f64, label));
+        if parse.is_none() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format(f64::from(*value)))
+                        .monospace()
+                        .size(12.0)
+                        .color(ACCENT),
+                );
+            });
+        }
+    });
 }
 
 impl eframe::App for LightSyncApp {
@@ -196,7 +485,9 @@ impl eframe::App for LightSyncApp {
                 // Through winit, so its own visibility state stays in sync.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 // Bring it back from off-screen (see main.rs) for later shows.
-                let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
+                let monitor = ctx
+                    .input(|i| i.viewport().monitor_size)
+                    .unwrap_or(egui::vec2(1920.0, 1080.0));
                 let pos = ((monitor - egui::vec2(520.0, 680.0)) / 2.0).max(egui::Vec2::ZERO);
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
                 self.hide_pending = false;
@@ -211,74 +502,60 @@ impl eframe::App for LightSyncApp {
             self.window.hide();
         }
 
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut self.autostart, "Start with Windows").changed() {
-                    if let Err(e) = autostart::set(self.autostart) {
-                        self.last_error = Some(format!("Start with Windows: {e:#}"));
-                        self.autostart = autostart::is_enabled();
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Quit").clicked() {
-                        tray::quit(&self.shared);
-                    }
-                });
+        let mut cfg = self.shared.lock().config.clone();
+        let time = self.epoch.elapsed().as_secs_f32();
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let animate = !minimized && !self.hide_pending && self.window.is_visible();
+
+        self.header(ctx);
+        self.footer(ctx);
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(ui::BACKGROUND)
+                    .inner_margin(Margin::symmetric(20, 12)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .drag_to_scroll(false)
+                    .show(ui, |ui| {
+                        self.messages(ui);
+                        if self.devices.is_empty() {
+                            ui::card().fill(INSET).show(ui, |ui| {
+                                ui.add_space(12.0);
+                                ui.vertical_centered(|ui| {
+                                    let title = if self.scanning {
+                                        "Looking for devices…"
+                                    } else {
+                                        "No lighting devices found"
+                                    };
+                                    ui.label(RichText::new(title).size(18.0).strong());
+                                    if !self.scanning {
+                                        ui.weak("Connect a lighting device, then select Rescan.");
+                                    }
+                                });
+                                ui.add_space(12.0);
+                            });
+                            return;
+                        }
+
+                        let total = self.devices.iter().map(|device| device.zones.len()).sum();
+                        self.lighting_mode(ui, &mut cfg);
+                        ui.add_space(4.0);
+                        if cfg.sync_all {
+                            self.sync_controls(ui, &mut cfg, total, time, animate);
+                            ui.add_space(10.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Devices").size(16.0).color(TEXT).strong());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(zone_count(total)).size(12.0).color(MUTED));
+                            });
+                        });
+                        self.device_cards(ui, &cfg, total, time, animate);
+                    });
             });
-            if let Some(e) = &self.last_error {
-                ui.colored_label(Color32::from_rgb(255, 120, 100), e);
-            }
-            for w in &self.warnings {
-                ui.colored_label(Color32::from_rgb(240, 190, 80), w);
-            }
-            if self.last_error.is_none() && self.warnings.is_empty() {
-                ui.weak(format!(
-                    "{} device(s) connected · closing the window keeps LightSync running in the tray",
-                    self.devices.len()
-                ));
-            }
-            ui.add_space(4.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("LightSync").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!self.scanning, egui::Button::new("Rescan")).clicked() {
-                        self.scanning = true;
-                        self.last_error = None;
-                        self.shared.lock().rescan();
-                    }
-                    if self.scanning {
-                        ui.spinner();
-                    }
-                });
-            });
-            ui.separator();
-
-            if self.devices.is_empty() {
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(if self.scanning { "Looking for devices…" } else { "No lighting devices found." });
-                });
-                return;
-            }
-
-            let mut sync = self.shared.lock().config.sync_all;
-            if ui.checkbox(&mut sync, "Sync all devices").changed() {
-                self.shared.lock().update(|c| c.sync_all = sync);
-            }
-            ui.add_space(8.0);
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if sync {
-                    self.sync_controls(ui);
-                } else {
-                    self.per_zone_controls(ui);
-                }
-            });
-        });
 
         ctx.request_repaint_after(Duration::from_millis(250));
     }

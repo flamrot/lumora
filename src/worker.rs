@@ -34,8 +34,8 @@ struct Worker {
     /// Settings key per device (unique even for identical devices).
     ids: Vec<String>,
     last: Vec<Option<Vec<Rgb>>>,
-    start: Instant,
-    last_error: String,
+    epoch: Instant,
+    last_error: Vec<Option<String>>,
     events: Sender<Event>,
 }
 
@@ -44,6 +44,7 @@ impl Worker {
         let (found, warnings) = devices::discover_all();
         self.devs = found;
         self.last = vec![None; self.devs.len()];
+        self.last_error = vec![None; self.devs.len()];
         // Identical devices (same VID:PID) get "#2", "#3"... so their
         // per-zone settings stay separate.
         self.ids.clear();
@@ -66,7 +67,7 @@ impl Worker {
     }
 
     fn render(&mut self) {
-        let t = self.start.elapsed().as_secs_f32();
+        let t = self.epoch.elapsed().as_secs_f32();
         let total = self.devs.iter().map(|d| d.zones().len()).sum::<usize>().max(1);
         let mut idx = 0;
         for (i, d) in self.devs.iter_mut().enumerate() {
@@ -86,15 +87,18 @@ impl Worker {
                 continue;
             }
             match d.set_zones(&colors) {
-                Ok(()) => self.last[i] = Some(colors),
+                Ok(()) => {
+                    self.last[i] = Some(colors);
+                    self.last_error[i] = None;
+                }
                 Err(e) => {
                     // A partial write leaves the device in an unknown state:
                     // forget the cache so the next frame rewrites everything.
                     self.last[i] = None;
                     let msg = format!("{}: {e:#}", d.name());
-                    if msg != self.last_error {
+                    if self.last_error[i].as_ref() != Some(&msg) {
                         let _ = self.events.send(Event::Error(msg.clone()));
-                        self.last_error = msg;
+                        self.last_error[i] = Some(msg);
                     }
                 }
             }
@@ -102,7 +106,7 @@ impl Worker {
     }
 }
 
-pub fn spawn(initial: Config) -> (Sender<Command>, Receiver<Event>) {
+pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Event>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     let (evt_tx, evt_rx) = mpsc::channel::<Event>();
 
@@ -114,8 +118,8 @@ pub fn spawn(initial: Config) -> (Sender<Command>, Receiver<Event>) {
                 devs: Vec::new(),
                 ids: Vec::new(),
                 last: Vec::new(),
-                start: Instant::now(),
-                last_error: String::new(),
+                epoch,
+                last_error: Vec::new(),
                 events: evt_tx,
             };
             w.scan();
@@ -144,7 +148,6 @@ pub fn spawn(initial: Config) -> (Sender<Command>, Receiver<Event>) {
                     }
                 }
                 if rescan {
-                    w.last_error.clear();
                     w.scan();
                 }
             }
