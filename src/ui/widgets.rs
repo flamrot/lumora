@@ -53,22 +53,7 @@ pub fn scene_chip(ui: &mut Ui, label: &str, selected: bool, colors: &[Rgb]) -> R
         button_surface(ui, &response, rect, selected);
         let swatch =
             Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(26.0, 12.0));
-        if let [color] = colors {
-            paint_swatch(ui, swatch, *color, 3);
-        } else {
-            let mut mesh = egui::Mesh::default();
-            for (index, color) in colors.iter().enumerate() {
-                let x = swatch.left() + swatch.width() * index as f32 / (colors.len() - 1) as f32;
-                mesh.colored_vertex(pos2(x, swatch.top()), color32(*color));
-                mesh.colored_vertex(pos2(x, swatch.bottom()), color32(*color));
-                if index > 0 {
-                    let i = (index * 2) as u32;
-                    mesh.add_triangle(i - 2, i - 1, i);
-                    mesh.add_triangle(i, i - 1, i + 1);
-                }
-            }
-            ui.painter().add(egui::Shape::mesh(mesh));
-        }
+        scene_swatch(ui, swatch, colors, 3);
         let text_rect = Rect::from_min_max(
             pos2(swatch.right() + 7.0, rect.top()),
             rect.right_bottom() - vec2(8.0, 0.0),
@@ -76,6 +61,56 @@ pub fn scene_chip(ui: &mut Ui, label: &str, selected: bool, colors: &[Rgb]) -> R
         paint_label(ui, text_rect, label, TEXT, Align2::LEFT_CENTER);
     }
     response.on_hover_text(label)
+}
+
+pub fn scene_tile(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    selected: bool,
+    colors: &[Rgb],
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 102.0), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, label)
+    });
+    if ui.is_rect_visible(rect) {
+        button_surface(ui, &response, rect, selected);
+        let swatch = Rect::from_min_max(rect.min + vec2(8.0, 8.0), rect.max - vec2(8.0, 34.0));
+        scene_swatch(ui, swatch, colors, 4);
+        let label_rect = Rect::from_min_max(
+            pos2(rect.left() + 12.0, swatch.bottom()),
+            rect.max - vec2(12.0, 0.0),
+        );
+        paint_label_sized(
+            ui,
+            label_rect,
+            label,
+            if selected { ACCENT } else { TEXT },
+            Align2::LEFT_CENTER,
+            16.0,
+        );
+    }
+    response.on_hover_text(label)
+}
+
+fn scene_swatch(ui: &Ui, swatch: Rect, colors: &[Rgb], radius: u8) {
+    if let [color] = colors {
+        paint_swatch(ui, swatch, *color, radius);
+    } else {
+        let mut mesh = egui::Mesh::default();
+        for (index, color) in colors.iter().enumerate() {
+            let x = swatch.left() + swatch.width() * index as f32 / (colors.len() - 1) as f32;
+            mesh.colored_vertex(pos2(x, swatch.top()), color32(*color));
+            mesh.colored_vertex(pos2(x, swatch.bottom()), color32(*color));
+            if index > 0 {
+                let i = (index * 2) as u32;
+                mesh.add_triangle(i - 2, i - 1, i);
+                mesh.add_triangle(i, i - 1, i + 1);
+            }
+        }
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
 }
 
 pub fn preview_slots(ui: &mut Ui, count: usize) -> Vec<Rect> {
@@ -354,12 +389,16 @@ pub fn label_width<'a>(ui: &Ui, labels: impl IntoIterator<Item = &'a str>) -> f3
 }
 
 fn paint_label(ui: &Ui, rect: Rect, label: &str, color: Color32, align: Align2) {
+    paint_label_sized(ui, rect, label, color, align, 12.0);
+}
+
+fn paint_label_sized(ui: &Ui, rect: Rect, label: &str, color: Color32, align: Align2, size: f32) {
     if rect.width() <= 0.0 {
         return;
     }
     let mut job = egui::text::LayoutJob::simple_singleline(
         label.to_owned(),
-        FontId::proportional(12.0),
+        FontId::proportional(size),
         color,
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());

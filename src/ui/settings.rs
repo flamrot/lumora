@@ -4,13 +4,11 @@ use crate::overlay::{self, Corner, OverlayConfig};
 use crate::shared::Handle;
 use eframe::egui::{self, RichText, Ui};
 
-pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle, in_setup: bool) {
+pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
     let mut overlay = before;
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        if !in_setup {
-            section_heading(ui, "Performance overlay");
-        }
+        section_heading(ui, "Performance overlay");
         ui.checkbox(&mut overlay.enabled, "Show performance overlay");
         if overlay::hotkey_registered() {
             ui.label(
@@ -41,22 +39,10 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle, in_setup: bo
 
         ui.label(RichText::new("Stats to show").small().color(MUTED));
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut overlay.show_fps,
-                if in_setup { "Frame rate" } else { "FPS" },
-            );
-            ui.checkbox(
-                &mut overlay.show_cpu,
-                if in_setup { "Processor" } else { "CPU" },
-            );
-            ui.checkbox(
-                &mut overlay.show_gpu,
-                if in_setup { "Graphics" } else { "GPU" },
-            );
-            ui.checkbox(
-                &mut overlay.show_ram,
-                if in_setup { "Memory" } else { "RAM" },
-            );
+            ui.checkbox(&mut overlay.show_fps, "FPS");
+            ui.checkbox(&mut overlay.show_cpu, "CPU");
+            ui.checkbox(&mut overlay.show_gpu, "GPU");
+            ui.checkbox(&mut overlay.show_ram, "RAM");
         });
 
         ui.horizontal(|ui| {
@@ -94,27 +80,34 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle, in_setup: bo
 }
 
 pub fn ram_lighting(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
+    card()
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            section_heading(ui, "RAM lighting");
+            ui.weak("If your memory sticks have lights, choose your kit to help Lumora find them.");
+            let kit = ram_kit(ui, current);
+            ui.label(
+                RichText::new("RAM lighting needs administrator permission.")
+                    .small()
+                    .color(MUTED),
+            );
+            kit
+        })
+        .inner
+}
+
+pub fn ram_kit(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
     let mut kit = current;
-    card().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        section_heading(ui, "RAM lighting");
-        ui.weak("If your memory sticks have lights, choose your kit to help Lumora find them.");
-        let label = ui.label("RAM kit");
-        egui::ComboBox::from_id_salt("ram_kit")
-            .selected_text(kit_label(kit))
-            .show_ui(ui, |ui| {
-                for option in [RamKit::None, RamKit::PatriotViperSteel] {
-                    ui.selectable_value(&mut kit, option, kit_label(option));
-                }
-            })
-            .response
-            .labelled_by(label.id);
-        ui.label(
-            RichText::new("RAM lighting needs administrator permission.")
-                .small()
-                .color(MUTED),
-        );
-    });
+    let label = ui.label("RAM kit");
+    egui::ComboBox::from_id_salt("ram_kit")
+        .selected_text(kit_label(kit))
+        .show_ui(ui, |ui| {
+            for option in [RamKit::None, RamKit::PatriotViperSteel] {
+                ui.selectable_value(&mut kit, option, kit_label(option));
+            }
+        })
+        .response
+        .labelled_by(label.id);
     (kit != current).then_some(kit)
 }
 

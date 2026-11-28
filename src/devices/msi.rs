@@ -138,6 +138,11 @@ impl RgbDevice for MsiBoard {
         }
         self.write()
     }
+    /// Each write is a whole 185-byte state report; at 30 per second the
+    /// controller can drop off USB, so animations run at ~15 per second.
+    fn min_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(66)
+    }
 }
 
 /// Find the Mystic Light HID interface (the one that answers report 0x52).

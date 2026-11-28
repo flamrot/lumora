@@ -185,13 +185,21 @@ impl LumoraApp {
         ui::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui::section_heading(ui, "General");
-            self.autostart_control(ui, true);
+            if ui
+                .checkbox(
+                    &mut self.autostart,
+                    RichText::new("Start with Windows").color(TEXT),
+                )
+                .changed()
+            {
+                self.update_autostart(true);
+            }
             if ui.button("Run setup again").clicked() {
-                self.setup_step = Some(setup::Step::Welcome);
+                self.setup_step = Some(setup::Step::Gear);
                 ui.ctx().request_repaint();
             }
         });
-        settings::overlay(ui, cfg.overlay, &self.shared, false);
+        settings::overlay(ui, cfg.overlay, &self.shared);
         self.ram_lighting(ui, cfg);
     }
 
@@ -211,31 +219,22 @@ impl LumoraApp {
         shared.rescan();
     }
 
-    fn autostart_control(&mut self, ui: &mut Ui, activate_now: bool) {
-        if ui
-            .checkbox(
-                &mut self.autostart,
-                RichText::new("Start with Windows").color(TEXT),
-            )
-            .changed()
-        {
-            match autostart::set(self.autostart) {
-                Ok(()) => {
-                    // Switch to the elevated copy right away; it
-                    // takes over from this instance.
-                    if activate_now && self.autostart && !autostart::is_elevated() {
-                        if let Err(e) = autostart::run_task_now() {
-                            self.report_error(
-                                ErrorSource::Autostart,
-                                format!("Start with Windows: {e:#}"),
-                            );
-                        }
+    fn update_autostart(&mut self, activate_now: bool) {
+        match autostart::set(self.autostart) {
+            Ok(()) => {
+                // Switch to the elevated copy right away when changed from Settings.
+                if activate_now && self.autostart && !autostart::is_elevated() {
+                    if let Err(e) = autostart::run_task_now() {
+                        self.report_error(
+                            ErrorSource::Autostart,
+                            format!("Start with Windows: {e:#}"),
+                        );
                     }
                 }
-                Err(e) => {
-                    self.report_error(ErrorSource::Autostart, format!("Start with Windows: {e:#}"));
-                    self.autostart = autostart::any_enabled();
-                }
+            }
+            Err(e) => {
+                self.report_error(ErrorSource::Autostart, format!("Start with Windows: {e:#}"));
+                self.autostart = autostart::any_enabled();
             }
         }
     }
@@ -247,50 +246,53 @@ impl LumoraApp {
         cfg: &mut Config,
         snapshot: Option<&Snapshot>,
     ) {
-        let outcome = step.show(ctx, |ui| {
-            self.error_banner(ui);
-            match step {
-                setup::Step::Welcome => {
-                    ui.label("Lumora brings your lighting, performance overlay and fan controls together in one place.");
+        let outcome = step.show(ctx, |ui| match step {
+            setup::Step::Gear => {
+                let needs_attention = !self.warnings.is_empty()
+                    || self
+                        .errors
+                        .iter()
+                        .any(|(source, _)| matches!(source, ErrorSource::Device(_)));
+                let (rescan, kit) = setup::gear(
+                    ui,
+                    &self.devices,
+                    self.scanning,
+                    snapshot,
+                    cfg.ram_kit,
+                    needs_attention,
+                );
+                if rescan || kit.is_some() {
+                    self.rescan(kit);
                 }
-                setup::Step::Hardware => {
-                    if let Some(snapshot) = snapshot {
-                        let mut rescan = false;
-                        setup::hardware(ui, &self.devices, self.scanning, snapshot, cfg, |ui| {
-                            rescan = rescan_button(ui, self.scanning);
-                        });
-                        if rescan {
-                            self.rescan(None);
-                        }
-                    }
-                    self.ram_lighting(ui, cfg);
-                    self.device_warnings(ui);
+            }
+            setup::Step::Look => scenes::pick(ui, cfg, &self.shared, &self.devices),
+            setup::Step::Extras => {
+                let mut overlay = cfg.overlay.enabled;
+                if setup::toggle(ui, "In-game stats", "FPS and temperatures", &mut overlay) {
+                    self.shared
+                        .lock()
+                        .update(|cfg| cfg.overlay.enabled = overlay);
                 }
-                setup::Step::Lighting => {
-                    ui.label("Choose a scene to try it on your lights.");
-                    ui::card().show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        scenes::pick(ui, cfg, &self.shared, &self.devices);
-                    });
+                if setup::toggle(
+                    ui,
+                    "Start with Windows",
+                    "Unlocks RAM lighting, fans and CPU temp",
+                    &mut self.autostart,
+                ) {
+                    self.errors
+                        .retain(|(source, _)| *source != ErrorSource::Autostart);
+                    self.update_autostart(false);
                 }
-                setup::Step::Overlay => {
-                    ui.label("See how your PC is doing while you play.");
-                    settings::overlay(ui, cfg.overlay, &self.shared, true);
-                }
-                setup::Step::Startup => {
-                    ui.label("Lumora can start quietly in the Windows tray when you sign in.");
-                    ui.label("Windows asks once for administrator permission. This lets Lumora control RAM lighting and fans and read your processor temperature if your hardware supports it.");
-                    if !autostart::is_elevated() {
-                        ui.weak("Lumora will use that permission the next time you sign in.");
-                    }
-                    self.autostart_control(ui, false);
-                }
-                setup::Step::Done => {
-                    let look = cfg.current_scene().unwrap_or("Custom lighting");
-                    ui.add(egui::Label::new(format!("Lighting look: {look}")).wrap());
-                    ui.label(if cfg.overlay.enabled { "Performance overlay is on." } else { "Performance overlay is off." });
-                    ui.label(if self.autostart { "Lumora will start with Windows." } else { "You’ll open Lumora yourself." });
-                    ui.weak("Your fans keep their current settings. You can find fan controls in System.");
+                if self
+                    .errors
+                    .iter()
+                    .any(|(source, _)| *source == ErrorSource::Autostart)
+                {
+                    ui.label(
+                        RichText::new("Couldn’t change startup. See Settings after setup.")
+                            .small()
+                            .color(MUTED),
+                    );
                 }
             }
         });
@@ -300,9 +302,9 @@ impl LumoraApp {
                 self.setup_step = Some(next);
                 ctx.request_repaint();
             }
-            setup::Outcome::Skip | setup::Outcome::Open => {
+            setup::Outcome::Skip | setup::Outcome::Finish => {
                 self.setup_step = None;
-                if matches!(outcome, setup::Outcome::Open) {
+                if matches!(outcome, setup::Outcome::Finish) {
                     self.view = View::Lighting;
                 }
                 let mut state = self.shared.lock();
@@ -721,7 +723,7 @@ impl eframe::App for LumoraApp {
         // in the same frame. A queued startup hide has yet to reach the OS.
         let system_active =
             !needs_setup && self.view == View::System && animate && !hiding_on_start;
-        let sensors_active = system_active || setup_step == Some(setup::Step::Hardware);
+        let sensors_active = system_active || setup_step == Some(setup::Step::Gear);
         let snapshot = if sensors_active {
             self.sensors.start();
             let snapshot = self.sensors.latest();

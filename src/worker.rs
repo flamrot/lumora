@@ -41,29 +41,55 @@ struct Worker {
     events: Sender<Event>,
     /// A fullscreen app was in front at the last render.
     gaming: bool,
+    last_write: Vec<Option<Instant>>,
+    /// A device write was skipped (too soon); render again shortly.
+    catch_up: bool,
+    /// A device write failed: rescan at this time to reopen it.
+    reconnect_at: Option<Instant>,
+    /// Delay before the next reconnect attempt (doubles up to a minute,
+    /// back to the minimum once every device writes fine again).
+    reconnect_delay: Duration,
+    /// Devices (by id) whose last write failed or that went missing after
+    /// failing; retried until found again and writing.
+    failed: std::collections::HashSet<String>,
 }
 
+const RECONNECT_MIN: Duration = Duration::from_secs(3);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
+
 impl Worker {
-    fn scan(&mut self) {
+    /// Rediscover every device. `auto`: a reconnect attempt, so devices that
+    /// were there before but aren't found now are retried later too.
+    fn scan(&mut self, auto: bool) {
         let (found, warnings) = devices::discover_all(self.state.ram_kit);
         crate::log::line(&format!(
-            "scan (ram_kit {:?}): {} device(s) [{}]; warnings: {:?}",
+            "scan (ram_kit {:?}{}): {} device(s) [{}]; warnings: {:?}",
             self.state.ram_kit,
+            if auto { ", reconnect" } else { "" },
             found.len(),
             found.iter().map(|d| d.name()).collect::<Vec<_>>().join(", "),
             warnings
         ));
+        let previous = std::mem::take(&mut self.ids);
         self.devs = found;
         self.last = vec![None; self.devs.len()];
         self.last_error = vec![None; self.devs.len()];
+        self.last_write = vec![None; self.devs.len()];
         // Identical devices (same VID:PID) get "#2", "#3"... so their
         // per-zone settings stay separate.
-        self.ids.clear();
         for d in &self.devs {
             let base = d.id();
             let n = self.ids.iter().filter(|i| **i == base || i.starts_with(&format!("{base}#"))).count();
             self.ids.push(if n == 0 { base } else { format!("{base}#{}", n + 1) });
         }
+        if auto {
+            self.failed.extend(previous.into_iter().filter(|p| !self.ids.contains(p)));
+        }
+        // Failed devices found again get a fresh chance (and are added back
+        // if they fail again); ones still absent keep the retries going.
+        let ids = &self.ids;
+        self.failed.retain(|f| !ids.contains(f));
+        self.reconnect_at = (!self.failed.is_empty()).then(|| Instant::now() + self.reconnect_delay);
         let meta = self
             .devs
             .iter()
@@ -75,9 +101,18 @@ impl Worker {
             })
             .collect();
         let _ = self.events.send(Event::Devices { devices: meta, warnings });
+        // The Devices event clears error banners; keep one up for each failed
+        // device that is still missing while it's being retried.
+        for id in &self.failed {
+            let _ = self.events.send(Event::Error {
+                device_id: id.clone(),
+                message: "A lighting device stopped responding; Lumora keeps trying to reconnect it.".into(),
+            });
+        }
     }
 
     fn render(&mut self) {
+        self.catch_up = false;
         let t = self.epoch.elapsed().as_secs_f32();
         let total = self.devs.iter().map(|d| d.zones().len()).sum::<usize>().max(1);
         // While a fullscreen app is in front: "lights off while gaming" makes
@@ -112,15 +147,28 @@ impl Worker {
             if self.last[i].as_ref() == Some(&colors) {
                 continue;
             }
+            // Slow controllers: skip this frame if the last write was too
+            // recent; `catch_up` makes the loop come back for it.
+            let now = Instant::now();
+            if self.last_write[i].is_some_and(|w| now.duration_since(w) < d.min_interval()) {
+                self.catch_up = true;
+                continue;
+            }
+            self.last_write[i] = Some(now);
             match d.set_zones(&colors) {
                 Ok(()) => {
                     self.last[i] = Some(colors);
                     self.last_error[i] = None;
+                    self.failed.remove(id);
                 }
                 Err(e) => {
                     // A partial write leaves the device in an unknown state:
                     // forget the cache so the next frame rewrites everything.
                     self.last[i] = None;
+                    // The device may have dropped off USB and come back
+                    // (stale handle): rescan after a growing delay.
+                    self.failed.insert(id.clone());
+                    self.reconnect_at.get_or_insert(now + self.reconnect_delay);
                     let msg = format!("{}: {e:#}", d.name());
                     if self.last_error[i].as_ref() != Some(&msg) {
                         let _ = self.events.send(Event::Error {
@@ -131,6 +179,10 @@ impl Worker {
                     }
                 }
             }
+        }
+        // Everything recovered on its own: no rescan needed.
+        if self.failed.is_empty() {
+            self.reconnect_at = None;
         }
     }
 }
@@ -151,8 +203,13 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 last_error: Vec::new(),
                 events: evt_tx,
                 gaming: false,
+                last_write: Vec::new(),
+                catch_up: false,
+                reconnect_at: None,
+                reconnect_delay: RECONNECT_MIN,
+                failed: Default::default(),
             };
-            w.scan();
+            w.scan(false);
             loop {
                 w.render();
 
@@ -165,13 +222,27 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 let animated = look.0 && look.1.is_animated();
                 // Animations need frames; the gaming options need a regular
                 // check of what's in front; otherwise just wait.
-                let wait = if animated {
+                let mut wait = if animated || w.catch_up {
                     Some(FRAME)
                 } else if w.state.lights_off_in_games || w.state.game_scene().is_some() {
                     Some(GAME_CHECK)
                 } else {
                     None
                 };
+                // Every device wrote fine: reset the reconnect back-off.
+                if w.failed.is_empty() {
+                    w.reconnect_delay = RECONNECT_MIN;
+                }
+                if let Some(at) = w.reconnect_at {
+                    let left = at.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        crate::log::line("a device stopped responding; rescanning to reconnect");
+                        w.reconnect_delay = (w.reconnect_delay * 2).min(RECONNECT_MAX);
+                        w.scan(true);
+                        continue;
+                    }
+                    wait = Some(wait.map_or(left, |x| x.min(left)));
+                }
                 let first = if let Some(wait) = wait {
                     match cmd_rx.recv_timeout(wait) {
                         Ok(c) => Some(c),
@@ -193,7 +264,11 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                     }
                 }
                 if rescan {
-                    w.scan();
+                    // A manual rescan starts over (e.g. a RAM kit change may
+                    // remove a device on purpose).
+                    w.failed.clear();
+                    w.reconnect_delay = RECONNECT_MIN;
+                    w.scan(false);
                 }
             }
         })

@@ -56,6 +56,12 @@ pub trait RgbDevice: Send {
     /// Ask the device to also store colours in its own memory, where it
     /// supports that (used by one-shot CLI changes, not by the app).
     fn set_persistent(&mut self, _persist: bool) {}
+
+    /// Shortest time between writes the device copes with (animations are
+    /// thinned out for slow controllers). Zero = every frame.
+    fn min_interval(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
 }
 
 /// Probe every backend and return the devices that answered.
