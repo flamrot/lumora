@@ -1,4 +1,4 @@
-# LightSync
+# Lumora
 
 One native Rust app for all the PC's RGB lighting on Windows, instead of separate vendor apps.
 
@@ -20,16 +20,16 @@ cargo build --release
 ## Command line
 
 ```
-lightsync                 open the window
-lightsync --tray          start hidden in the system tray
-lightsync --list          list detected devices
-lightsync --set RRGGBB    set every device to one colour
-lightsync --msi-dump      print the board's Mystic Light state
-lightsync --msi-restore   restore the board's original lighting backup
-lightsync --hid-list [VID]
-lightsync --hid-probe [VID PID]   read-only HID descriptor probe
-lightsync --smbus-detect [--aux]  read-only SMBus scan (admin)
-lightsync --ram-scan              read-only ENE RAM scan (admin)
+lumora                 open the window
+lumora --tray          start hidden in the system tray
+lumora --list          list detected devices
+lumora --set RRGGBB    set every device to one colour
+lumora --msi-dump      print the board's Mystic Light state
+lumora --msi-restore   restore the board's original lighting backup
+lumora --hid-list [VID]
+lumora --hid-probe [VID PID]   read-only HID descriptor probe
+lumora --smbus-detect [--aux]  read-only SMBus scan (admin)
+lumora --ram-scan              read-only ENE RAM scan (admin)
 ```
 
 ## Third-party

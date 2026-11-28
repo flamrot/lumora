@@ -69,7 +69,7 @@ pub fn read_packet(dev: &HidDevice) -> Result<[u8; PACKET_LEN]> {
 }
 
 pub fn backup_dir() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("LightSync"))
+    crate::config::app_dir()
 }
 
 pub struct MsiBoard {
@@ -159,7 +159,7 @@ pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
     let state = read_packet(&dev)?;
 
     // Keep a copy of the board's original state the first time we see it,
-    // so it can always be restored (`lightsync --msi-restore`).
+    // so it can always be restored (`lumora --msi-restore`).
     if let Some(dir) = backup_dir() {
         let path = dir.join(format!("msi-{pid:04x}-original.bin"));
         if !path.exists() {

@@ -67,8 +67,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Headless helpers, handy for testing and scripting:
-    //   lightsync --list
-    //   lightsync --set ff0000
+    //   lumora --list
+    //   lumora --set ff0000
     match args.first().map(String::as_str) {
         Some("--list") => {
             let (devs, warnings) = devices::discover_all();
@@ -240,7 +240,7 @@ fn main() -> anyhow::Result<()> {
         Some("--msi-restore") => {
             anyhow::ensure!(
                 !tray::instance_running(),
-                "LightSync is running and would overwrite the restore. Quit it from the tray first."
+                "Lumora is running and would overwrite the restore. Quit it from the tray first."
             );
             let api = hidapi::HidApi::new()?;
             let Some((dev, pid, _)) = devices::msi::open_raw(&api)? else {
@@ -259,10 +259,10 @@ fn main() -> anyhow::Result<()> {
             let color = args
                 .get(1)
                 .and_then(|s| parse_hex(s))
-                .ok_or_else(|| anyhow::anyhow!("usage: lightsync --set RRGGBB"))?;
+                .ok_or_else(|| anyhow::anyhow!("usage: lumora --set RRGGBB"))?;
             anyhow::ensure!(
                 !tray::instance_running(),
-                "LightSync is running and would overwrite this. Change the colour in the app, or quit it from the tray first."
+                "Lumora is running and would overwrite this. Change the colour in the app, or quit it from the tray first."
             );
             let (mut devs, warnings) = devices::discover_all();
             for w in warnings {
@@ -286,15 +286,16 @@ fn main() -> anyhow::Result<()> {
         Some(other) => anyhow::bail!("unknown option {other}"),
     }
 
-    // Only one LightSync at a time: a second launch just shows the window.
+    // Only one Lumora at a time: a second launch just shows the window.
     if !tray::claim_single_instance() {
         return Ok(());
     }
+    autostart::migrate_legacy();
 
     let start_hidden = args.first().map(String::as_str) == Some("--tray");
     let icon = eframe::egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("LightSync")
+        .with_title("Lumora")
         .with_icon(icon)
         .with_visible(!start_hidden)
         .with_inner_size([520.0, 680.0])
@@ -307,9 +308,9 @@ fn main() -> anyhow::Result<()> {
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
-        "LightSync",
+        "Lumora",
         options,
-        Box::new(move |cc| Ok(Box::new(app::LightSyncApp::new(cc, start_hidden)))),
+        Box::new(move |cc| Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))),
     )
     .map_err(|e| anyhow::anyhow!("UI failed: {e}"))
 }

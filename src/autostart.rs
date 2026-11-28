@@ -1,12 +1,12 @@
 //! "Start with Windows" via the per-user Run key (no admin needed).
-//! Starts LightSync hidden in the tray with `--tray`.
+//! Starts Lumora hidden in the tray with `--tray`.
 
 use anyhow::{bail, Result};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE: &str = "LightSync";
+const VALUE: &str = "Lumora";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -15,6 +15,19 @@ fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
 
 pub fn is_enabled() -> bool {
     reg(&["query", RUN_KEY, "/v", VALUE]).map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// The app used to be called LightSync. If its startup entry exists, remove
+/// it (it points at the old lightsync.exe) and register Lumora instead.
+pub fn migrate_legacy() {
+    const LEGACY: &str = "LightSync";
+    let had_legacy = reg(&["query", RUN_KEY, "/v", LEGACY]).map(|o| o.status.success()).unwrap_or(false);
+    if had_legacy {
+        let _ = reg(&["delete", RUN_KEY, "/v", LEGACY, "/f"]);
+        if !is_enabled() {
+            let _ = set(true);
+        }
+    }
 }
 
 pub fn set(enable: bool) -> Result<()> {

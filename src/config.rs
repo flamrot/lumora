@@ -1,4 +1,4 @@
-//! The desired lighting state. Saved at %APPDATA%\LightSync\config.json,
+//! The desired lighting state. Saved at %APPDATA%\Lumora\config.json,
 //! and also what the UI/tray send to the worker to apply.
 
 use crate::devices::Rgb;
@@ -23,8 +23,28 @@ impl Default for Config {
     }
 }
 
+/// %APPDATA%\Lumora. On first use, copies settings over from the app's old
+/// name (%APPDATA%\LightSync) so colours and the MSI backup carry over.
+pub fn app_dir() -> Option<PathBuf> {
+    let base = dirs::config_dir()?;
+    let dir = base.join("Lumora");
+    let legacy = base.join("LightSync");
+    if !dir.exists() && legacy.is_dir() {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(entries) = std::fs::read_dir(&legacy) {
+                for e in entries.flatten() {
+                    if e.path().is_file() {
+                        let _ = std::fs::copy(e.path(), dir.join(e.file_name()));
+                    }
+                }
+            }
+        }
+    }
+    Some(dir)
+}
+
 fn path() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("LightSync").join("config.json"))
+    Some(app_dir()?.join("config.json"))
 }
 
 impl Config {

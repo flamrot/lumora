@@ -20,8 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
 };
 
-const SHOW_EVENT: &str = r"Local\LightSync.ShowWindow";
-const INSTANCE_MUTEX: &str = r"Local\LightSync.Instance";
+const SHOW_EVENT: &str = r"Local\Lumora.ShowWindow";
+const INSTANCE_MUTEX: &str = r"Local\Lumora.Instance";
 
 thread_local! {
     /// The tray icon lives on the main (UI) thread; menu callbacks run there
@@ -87,7 +87,7 @@ impl Window {
     }
 }
 
-/// Is a LightSync window/tray instance running? (CLI writes would be
+/// Is a Lumora window/tray instance running? (CLI writes would be
 /// overwritten by its worker.)
 pub fn instance_running() -> bool {
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
@@ -102,7 +102,7 @@ pub fn instance_running() -> bool {
 }
 
 /// Atomically claim the single-instance slot. Returns false if another
-/// LightSync already owns it; in that case its window is asked to show.
+/// Lumora already owns it; in that case its window is asked to show.
 /// The mutex handle is intentionally leaked: it must live for the process.
 pub fn claim_single_instance() -> bool {
     unsafe {
@@ -153,7 +153,7 @@ const PRESETS: &[(&str, Rgb)] = &[
 /// Create the tray icon (kept in main-thread storage, see `TRAY`).
 pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> {
     let menu = Menu::new();
-    let show = MenuItem::new("Show LightSync", true, None);
+    let show = MenuItem::new("Show Lumora", true, None);
     let colors = Submenu::new("Colour", true);
     let mut color_ids: Vec<(MenuId, Rgb)> = Vec::new();
     for &(name, c) in PRESETS {
@@ -219,7 +219,7 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
         .with_menu(Box::new(menu))
         // Left click opens the window; the menu is on right click.
         .with_menu_on_left_click(false)
-        .with_tooltip("LightSync")
+        .with_tooltip("Lumora")
         .with_icon(icon)
         .build()?;
     TRAY.with(|t| *t.borrow_mut() = Some(tray));

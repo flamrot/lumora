@@ -82,7 +82,7 @@ impl Smbus {
             if hr < 0 {
                 bail!(
                     "could not open the PawnIO driver (HRESULT 0x{hr:08X}). \
-                     RAM lighting needs LightSync to run as administrator."
+                     RAM lighting needs Lumora to run as administrator."
                 );
             }
             let hr = load(handle, PIIX4_MODULE.as_ptr(), PIIX4_MODULE.len());

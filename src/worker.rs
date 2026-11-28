@@ -114,7 +114,7 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
     let (evt_tx, evt_rx) = mpsc::channel::<Event>();
 
     thread::Builder::new()
-        .name("lightsync-worker".into())
+        .name("lumora-worker".into())
         .spawn(move || {
             let mut w = Worker {
                 state: initial,

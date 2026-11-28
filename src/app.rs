@@ -16,7 +16,7 @@ enum ErrorSource {
     Autostart,
 }
 
-pub struct LightSyncApp {
+pub struct LumoraApp {
     shared: Handle,
     rx: Receiver<Event>,
     window: Window,
@@ -32,12 +32,12 @@ pub struct LightSyncApp {
     autostart: bool,
 }
 
-impl LightSyncApp {
+impl LumoraApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
         ui::install(&cc.egui_ctx);
         const ICON_SIZE: usize = 64;
         let icon = cc.egui_ctx.load_texture(
-            "LightSync icon",
+            "Lumora icon",
             egui::ColorImage::from_rgba_unmultiplied(
                 [ICON_SIZE; 2],
                 &crate::icon_art::icon_rgba(ICON_SIZE as u32),
@@ -103,7 +103,7 @@ impl LightSyncApp {
                     ui.add_space(3.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new("LightSync").size(24.0).strong());
+                        ui.label(RichText::new("Lumora").size(24.0).strong());
                         let count = self.devices.len();
                         let device = if count == 1 { "device" } else { "devices" };
                         ui.label(
@@ -519,7 +519,7 @@ fn slider(
     });
 }
 
-impl eframe::App for LightSyncApp {
+impl eframe::App for LumoraApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.shared.lock().save_if_due();

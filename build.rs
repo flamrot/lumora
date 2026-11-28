@@ -54,12 +54,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("lightsync.ico");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("lumora.ico");
     std::fs::write(&out, ico_bytes(&[16, 24, 32, 48, 64, 256])).unwrap();
     let mut res = winresource::WindowsResource::new();
     res.set_icon(out.to_str().unwrap());
-    res.set("ProductName", "LightSync");
-    res.set("FileDescription", "LightSync RGB control");
+    res.set("ProductName", "Lumora");
+    res.set("FileDescription", "Lumora RGB control");
     if let Err(e) = res.compile() {
         println!("cargo:warning=could not embed exe icon: {e}");
     }

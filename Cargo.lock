@@ -2088,22 +2088,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lightsync"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dirs 5.0.1",
- "eframe",
- "hidapi",
- "raw-window-handle",
- "serde",
- "serde_json",
- "tray-icon",
- "windows-sys 0.59.0",
- "winresource",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2141,6 +2125,22 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lumora"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs 5.0.1",
+ "eframe",
+ "hidapi",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "windows-sys 0.59.0",
+ "winresource",
+]
 
 [[package]]
 name = "malloc_buf"

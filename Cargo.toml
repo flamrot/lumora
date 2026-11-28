@@ -1,5 +1,5 @@
 [package]
-name = "lightsync"
+name = "lumora"
 version = "0.1.0"
 edition = "2021"
 description = "One app to control ARGB, Logitech and RAM lighting on Windows"
