@@ -7,6 +7,7 @@ mod autostart;
 mod config;
 mod devices;
 mod effects;
+mod gaming;
 mod icon_art;
 mod overlay;
 mod pawnio;
@@ -178,7 +179,7 @@ fn main() -> anyhow::Result<()> {
             }
             watch_for_session_end();
             let cancelled = || CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
-            let mut s = sensors::Sampler::new(sensors::FpsMode::Trace { session: &session, stop_stale: true });
+            let mut s = sensors::Sampler::new(sensors::FpsMode::Trace { session: &session, stop_stale: true }, true);
             s.set_target_pid(target);
             for i in 0..6 {
                 if cancelled() {
@@ -206,6 +207,17 @@ fn main() -> anyhow::Result<()> {
                     f(snap.vram_used_gb, 1), f(snap.vram_total_gb, 1),
                     f(snap.ram_used_gb, 1), f(snap.ram_total_gb, 1),
                 );
+                if !snap.fans.is_empty() {
+                    let fans: Vec<String> = snap
+                        .fans
+                        .iter()
+                        .map(|fan| match fan.duty {
+                            Some(d) => format!("fan{} {} rpm ({d}%)", fan.index + 1, fan.rpm),
+                            None => format!("fan{} {} rpm", fan.index + 1, fan.rpm),
+                        })
+                        .collect();
+                    println!("    {}", fans.join(" | "));
+                }
             }
             drop(s); // stops the trace
             mark_cleaned();
@@ -290,6 +302,19 @@ fn main() -> anyhow::Result<()> {
                 println!("   0x77 quick-write ack: {}", bus.probe(0x77));
             }
             let _ = bus.select_port(0);
+            return Ok(());
+        }
+        Some("--autostart") => {
+            // Elevated helper used by the "Start with Windows" toggle.
+            let enable = match args.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => anyhow::bail!("usage: lumora --autostart on|off <user SID>"),
+            };
+            // The SID of the account that asked (UAC may be approved by a
+            // different admin account; the task must be for the requester).
+            let sid = args.get(2).ok_or_else(|| anyhow::anyhow!("usage: lumora --autostart on|off <user SID>"))?;
+            autostart::apply_elevated(enable, sid)?;
             return Ok(());
         }
         Some("--ram-kit") => {
@@ -520,10 +545,12 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    match args.first().map(String::as_str) {
-        None | Some("--tray") => {}
-        Some(other) => anyhow::bail!("unknown option {other}"),
+    // GUI options: --tray (start hidden), --takeover (replace a running
+    // instance, used when switching to the elevated scheduled task).
+    if let Some(other) = args.iter().find(|a| !matches!(a.as_str(), "--tray" | "--takeover")) {
+        anyhow::bail!("unknown option {other}");
     }
+    let takeover = args.iter().any(|a| a == "--takeover");
 
     // Only one Lumora at a time: a second launch just shows the window.
     // DPI awareness must be set before the first window is created (the
@@ -540,14 +567,14 @@ fn main() -> anyhow::Result<()> {
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
         return Ok(());
     }
-    if !tray::claim_single_instance() {
+    if !tray::claim_single_instance(takeover) {
         return Ok(());
     }
     autostart::migrate_legacy();
     // The performance overlay runs on its own thread (Ctrl+Shift+F9 toggles it).
     overlay::spawn(config::Config::load().overlay);
 
-    let start_hidden = args.first().map(String::as_str) == Some("--tray");
+    let start_hidden = args.iter().any(|a| a == "--tray");
     let icon = eframe::egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Lumora")

@@ -124,6 +124,10 @@ struct Piece {
     color: COLORREF,
     font: Font,
     gap_before: i32,
+    /// Widest text this slot shows (e.g. "000" for FPS). The slot is at
+    /// least this wide and the value is right-aligned in it, so the bar
+    /// doesn't change width as the numbers change.
+    template: Option<&'static str>,
 }
 
 struct State {
@@ -323,7 +327,7 @@ fn set_visible(on: bool) {
             } else {
                 FpsMode::Off
             };
-            st.sampler = Some(Sampler::new(mode));
+            st.sampler = Some(Sampler::new(mode, false)); // the overlay doesn't show fans
         } else if !on {
             // Hidden: release the sensors, including the system-wide trace.
             st.sampler = None;
@@ -349,82 +353,91 @@ fn fmt(v: f32, decimals: usize) -> String {
 
 fn build_pieces(cfg: &OverlayConfig, s: &Snapshot) -> Vec<Piece> {
     let mut p: Vec<Piece> = Vec::new();
-    let group = |p: &mut Vec<Piece>, label: &str, color: COLORREF, items: Vec<(String, Font, COLORREF)>| {
+    type Item = (String, Font, COLORREF, Option<&'static str>);
+    let group = |p: &mut Vec<Piece>, label: &str, color: COLORREF, items: Vec<Item>| {
         if items.is_empty() {
             return;
         }
         if !p.is_empty() {
-            p.push(Piece { text: "|".into(), color: SEP, font: Font::Value, gap_before: 10 });
+            p.push(Piece { text: "|".into(), color: SEP, font: Font::Value, gap_before: 10, template: None });
         }
-        p.push(Piece { text: label.into(), color, font: Font::Label, gap_before: if p.is_empty() { 0 } else { 10 } });
+        let gap = if p.is_empty() { 0 } else { 10 };
+        p.push(Piece { text: label.into(), color, font: Font::Label, gap_before: gap, template: None });
         let mut first = true;
-        for (text, font, c) in items {
+        for (text, font, c, template) in items {
             let gap = match (first, font) {
                 (true, _) => 6,
                 (false, Font::Small) => 1,
                 (false, _) => 6,
             };
-            p.push(Piece { text, color: c, font, gap_before: gap });
+            p.push(Piece { text, color: c, font, gap_before: gap, template });
             first = false;
         }
     };
+    // Shown in a slot when a value isn't available yet, keeping the layout.
+    let dash = || "–".to_string();
 
     if cfg.show_fps {
-        let mut v = Vec::new();
-        if let Some(f) = s.fps {
-            v.push((fmt(f, 0), Font::Value, VALUE));
-            if let (Some(lo), Some(hi)) = (s.fps_low, s.fps_high) {
-                v.push((format!("↓{}", fmt(lo, 0)), Font::Small, UNIT));
-                v.push((format!("↑{}", fmt(hi, 0)), Font::Small, UNIT));
-            }
-        } else {
-            v.push(("–".into(), Font::Value, UNIT));
-        }
+        // FPS slots are always present (dashes until a game is measured), so
+        // the bar doesn't jump when a game starts or stops.
+        let v: Vec<Item> = vec![
+            (s.fps.map_or_else(dash, |f| fmt(f, 0)), Font::Value, if s.fps.is_some() { VALUE } else { UNIT }, Some("000")),
+            (format!("↓{}", s.fps_low.map_or_else(dash, |f| fmt(f, 0))), Font::Small, UNIT, Some("↓000")),
+            (format!("↑{}", s.fps_high.map_or_else(dash, |f| fmt(f, 0))), Font::Small, UNIT, Some("↑000")),
+        ];
         group(&mut p, "FPS", C_FPS, v);
     }
     if cfg.show_cpu {
-        let mut v = Vec::new();
+        let mut v: Vec<Item> = Vec::new();
         if let Some(u) = s.cpu_usage {
-            v.push((format!("{}%", fmt(u, 0)), Font::Value, VALUE));
+            v.push((format!("{}%", fmt(u, 0)), Font::Value, VALUE, Some("100%")));
         }
         if let Some(m) = s.cpu_usage_max_core {
-            v.push((format!("↑{}%", fmt(m, 0)), Font::Small, UNIT));
+            v.push((format!("↑{}%", fmt(m, 0)), Font::Small, UNIT, Some("↑100%")));
         }
         if let Some(t) = s.cpu_temp {
-            v.push((format!("{}°C", fmt(t, 0)), Font::Value, VALUE));
+            v.push((format!("{}°C", fmt(t, 0)), Font::Value, VALUE, Some("100°C")));
         }
         if let (Some(a), Some(m)) = (s.cpu_clock_avg_ghz, s.cpu_clock_max_ghz) {
-            v.push((format!("{}/{}", fmt(a, 2), fmt(m, 2)), Font::Value, VALUE));
-            v.push(("GHz".into(), Font::Small, UNIT));
+            v.push((format!("{}/{}", fmt(a, 2), fmt(m, 2)), Font::Value, VALUE, Some("0.00/0.00")));
+            v.push(("GHz".into(), Font::Small, UNIT, None));
         }
         group(&mut p, "CPU", C_CPU, v);
     }
     if cfg.show_gpu {
-        let mut v = Vec::new();
+        let mut v: Vec<Item> = Vec::new();
         if let Some(u) = s.gpu_usage {
-            v.push((format!("{}%", fmt(u, 0)), Font::Value, VALUE));
+            v.push((format!("{}%", fmt(u, 0)), Font::Value, VALUE, Some("100%")));
         }
         if let Some(t) = s.gpu_temp {
-            v.push((format!("{}°C", fmt(t, 0)), Font::Value, VALUE));
+            v.push((format!("{}°C", fmt(t, 0)), Font::Value, VALUE, Some("100°C")));
         }
         if let (Some(u), Some(t)) = (s.vram_used_gb, s.vram_total_gb) {
-            v.push((format!("{}/{}", fmt(u, 1), fmt(t, 1)), Font::Value, VALUE));
-            v.push(("GB".into(), Font::Small, UNIT));
+            v.push((format!("{}/{}", fmt(u, 1), fmt(t, 1)), Font::Value, VALUE, Some("00.0/00.0")));
+            v.push(("GB".into(), Font::Small, UNIT, None));
         }
         group(&mut p, "GPU", C_GPU, v);
     }
     if cfg.show_ram {
-        let mut v = Vec::new();
+        let mut v: Vec<Item> = Vec::new();
         if let (Some(u), Some(t)) = (s.ram_used_gb, s.ram_total_gb) {
-            v.push((format!("{}/{}", fmt(u, 1), fmt(t, 1)), Font::Value, VALUE));
-            v.push(("GB".into(), Font::Small, UNIT));
+            v.push((format!("{}/{}", fmt(u, 1), fmt(t, 1)), Font::Value, VALUE, Some("00.0/00.0")));
+            v.push(("GB".into(), Font::Small, UNIT, None));
         }
         group(&mut p, "RAM", C_RAM, v);
     }
     p
 }
 
-/// Measure pieces with the given fonts: (widths, total width, height).
+unsafe fn text_size(hdc: HDC, s: &str) -> SIZE {
+    let w = wide(s);
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
+    sz
+}
+
+/// Measure pieces with the given fonts: (slot widths, total width, height).
+/// A slot is as wide as its template (or its text, if wider).
 unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], pieces: &[Piece], dpi: u32) -> (Vec<i32>, i32, i32) {
     let gap = |g: i32| (g as f32 * dpi.max(96) as f32 / 96.0).round() as i32;
     let mut widths = Vec::with_capacity(pieces.len());
@@ -432,11 +445,10 @@ unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], pieces: &[Piece], dpi: u32) -> (
     let mut height = 0;
     for p in pieces {
         SelectObject(hdc, fonts[p.font as usize] as HGDIOBJ);
-        let w = wide(&p.text);
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
-        widths.push(sz.cx);
-        total += gap(p.gap_before) + sz.cx;
+        let sz = text_size(hdc, &p.text);
+        let slot = p.template.map_or(sz.cx, |t| text_size(hdc, t).cx.max(sz.cx));
+        widths.push(slot);
+        total += gap(p.gap_before) + slot;
         height = height.max(sz.cy);
     }
     (widths, total, height)
@@ -523,7 +535,8 @@ unsafe fn paint(hwnd: HWND) {
             // Bottom-align so small units sit on the value baseline.
             let y = pad_y + (line_h - sz.cy) - if matches!(p.font, Font::Small) { st.px(1) } else { 0 };
             SetTextColor(mem, p.color);
-            TextOutW(mem, x, y, t.as_ptr(), (t.len() - 1) as i32);
+            // Right-align inside the fixed-width slot.
+            TextOutW(mem, x + (pw - sz.cx).max(0), y, t.as_ptr(), (t.len() - 1) as i32);
             x += pw;
         }
     });

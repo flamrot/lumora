@@ -20,6 +20,8 @@ pub struct Config {
     pub overlay: OverlayConfig,
     /// Which RAM lighting controller is installed (must be chosen explicitly).
     pub ram_kit: RamKit,
+    /// Turn all lights off while a fullscreen game (or app) is in front.
+    pub lights_off_in_games: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,7 @@ impl Default for Config {
             devices: HashMap::new(),
             overlay: OverlayConfig::default(),
             ram_kit: RamKit::None,
+            lights_off_in_games: false,
         }
     }
 }

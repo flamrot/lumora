@@ -9,7 +9,7 @@ use crate::effects::EffectKind;
 use crate::shared::Handle;
 use anyhow::Result;
 use eframe::egui;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
@@ -21,7 +21,42 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const SHOW_EVENT: &str = r"Local\Lumora.ShowWindow";
+/// Signalled by a `--takeover` launch (the elevated task) to make this
+/// instance save and exit.
+const QUIT_EVENT: &str = r"Local\Lumora.Quit";
 const INSTANCE_MUTEX: &str = r"Local\Lumora.Instance";
+
+/// Security attributes for the instance mutex and the show/quit events: full
+/// access for this user (and SYSTEM) with a *medium* integrity label. By
+/// default an object made by the elevated copy is labelled high, which
+/// stops a normal launch from opening it, so it couldn't tell an elevated
+/// Lumora is already running. Built once and kept for the process.
+fn shared_object_attributes() -> *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    struct Sa(SECURITY_ATTRIBUTES);
+    unsafe impl Send for Sa {}
+    unsafe impl Sync for Sa {}
+    static SA: OnceLock<Option<Sa>> = OnceLock::new();
+    SA.get_or_init(|| {
+        let sid = crate::autostart::current_user_sid().ok()?;
+        let sddl = wide(&format!("D:(A;;GA;;;{sid})(A;;GA;;;SY)S:(ML;;NW;;;ME)"));
+        let mut sd = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut())
+        } != 0;
+        ok.then(|| {
+            Sa(SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            })
+        })
+    })
+    .as_ref()
+    .map_or(std::ptr::null(), |s| &s.0 as *const _)
+}
 
 thread_local! {
     /// The tray icon lives on the main (UI) thread; menu callbacks run there
@@ -123,11 +158,40 @@ fn mutex_exists(name: &str) -> bool {
 /// Atomically claim the single-instance slot. Returns false if another
 /// Lumora already owns it; in that case its window is asked to show.
 /// The mutex handle is intentionally leaked: it must live for the process.
-pub fn claim_single_instance() -> bool {
+pub fn claim_single_instance(takeover: bool) -> bool {
     unsafe {
-        let m = CreateMutexW(std::ptr::null(), 0, wide(INSTANCE_MUTEX).as_ptr());
-        if m.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
-            return true;
+        let m = CreateMutexW(shared_object_attributes(), 0, wide(INSTANCE_MUTEX).as_ptr());
+        let err = GetLastError();
+        if !m.is_null() && err != ERROR_ALREADY_EXISTS {
+            return true; // we own the slot
+        }
+        if m.is_null() && err != windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+            // Couldn't create or open it for an unknown reason: fail closed
+            // rather than risk two copies driving the same hardware.
+            return false;
+        }
+        if takeover {
+            // Ask the running instance to quit, then wait (up to 10 s) for its
+            // mutex to disappear and take the slot.
+            if !m.is_null() {
+                windows_sys::Win32::Foundation::CloseHandle(m);
+            }
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(QUIT_EVENT).as_ptr());
+            if !ev.is_null() {
+                SetEvent(ev);
+                windows_sys::Win32::Foundation::CloseHandle(ev);
+            }
+            for _ in 0..100 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let m = CreateMutexW(shared_object_attributes(), 0, wide(INSTANCE_MUTEX).as_ptr());
+                if !m.is_null() && GetLastError() != ERROR_ALREADY_EXISTS {
+                    return true;
+                }
+                if !m.is_null() {
+                    windows_sys::Win32::Foundation::CloseHandle(m);
+                }
+            }
+            return false;
         }
         // The other instance may still be starting up; give it a moment to
         // create its show event.
@@ -146,7 +210,7 @@ pub fn claim_single_instance() -> bool {
 
 /// Listen for "show window" requests from later launches.
 pub fn listen_for_other_instances(window: Window, ctx: egui::Context) {
-    let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr()) };
+    let ev = unsafe { CreateEventW(shared_object_attributes(), 0, 0, wide(SHOW_EVENT).as_ptr()) };
     if ev.is_null() {
         return;
     }
@@ -169,8 +233,28 @@ const PRESETS: &[(&str, Rgb)] = &[
     ("Off", Rgb::new(0, 0, 0)),
 ];
 
+/// Quit when a `--takeover` launch asks us to (switching to the elevated
+/// task). Runs off the UI thread, so it can't remove the tray icon itself;
+/// it saves, releases the overlay's trace and exits.
+fn listen_for_quit(shared: Handle) {
+    let ev = unsafe { CreateEventW(shared_object_attributes(), 0, 0, wide(QUIT_EVENT).as_ptr()) };
+    if ev.is_null() {
+        return;
+    }
+    let ev = ev as isize;
+    std::thread::spawn(move || {
+        if unsafe { WaitForSingleObject(ev as HANDLE, INFINITE) } == 0 {
+            shared.lock().save_now();
+            crate::overlay::shutdown();
+            crate::sensors::stop_overlay_trace();
+            std::process::exit(0);
+        }
+    });
+}
+
 /// Create the tray icon (kept in main-thread storage, see `TRAY`).
 pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> {
+    listen_for_quit(shared.clone());
     let menu = Menu::new();
     let show = MenuItem::new("Show Lumora", true, None);
     let colors = Submenu::new("Colour", true);
@@ -193,6 +277,9 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
         "Performance overlay".to_string()
     };
     let overlay_item = MenuItem::new(overlay_label, true, None);
+    // muda flips the check mark itself on click; we just mirror it in config.
+    let lights_off_initial = shared.lock().config.lights_off_in_games;
+    let lights_off_item = CheckMenuItem::new("Lights off while gaming", true, lights_off_initial, None);
     let quit = MenuItem::new("Quit", true, None);
     menu.append_items(&[
         &show,
@@ -200,6 +287,7 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
         &colors,
         &effects,
         &overlay_item,
+        &lights_off_item,
         &PredefinedMenuItem::separator(),
         &quit,
     ])?;
@@ -215,6 +303,7 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
     });
 
     let (show_id, quit_id, overlay_id) = (show.id().clone(), quit.id().clone(), overlay_item.id().clone());
+    let lights_off_id = lights_off_item.id().clone();
     {
         let ctx = ctx.clone();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
@@ -222,6 +311,11 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
                 window.show(&ctx);
             } else if e.id == quit_id {
                 self::quit(&shared);
+            } else if e.id == lights_off_id {
+                let mut s = shared.lock();
+                s.update(|cfg| cfg.lights_off_in_games = !cfg.lights_off_in_games);
+                s.save_now();
+                ctx.request_repaint();
             } else if e.id == overlay_id {
                 let mut s = shared.lock();
                 s.update(|cfg| cfg.overlay.enabled = !cfg.overlay.enabled);

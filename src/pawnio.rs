@@ -34,7 +34,7 @@ impl Drop for Lib {
 }
 
 /// The real Program Files folder (FOLDERID_ProgramFiles).
-fn program_files() -> Option<String> {
+pub fn program_files() -> Option<String> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
     unsafe {

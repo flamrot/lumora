@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(33);
+/// How often "lights off while gaming" checks the foreground window.
+const GAME_CHECK: Duration = Duration::from_millis(750);
 
 #[derive(Clone, Debug)]
 pub struct DeviceMeta {
@@ -69,13 +71,18 @@ impl Worker {
     fn render(&mut self) {
         let t = self.epoch.elapsed().as_secs_f32();
         let total = self.devs.iter().map(|d| d.zones().len()).sum::<usize>().max(1);
+        // "Lights off while gaming": everything dark while a fullscreen app
+        // is in front; the normal colours come back when it isn't.
+        let dark = self.state.lights_off_in_games && crate::gaming::fullscreen_app_in_front();
         let mut idx = 0;
         for (i, d) in self.devs.iter_mut().enumerate() {
             let id = &self.ids[i];
             let n = d.zones().len();
             let colors: Vec<Rgb> = (0..n)
                 .map(|z| {
-                    if self.state.sync_all {
+                    if dark {
+                        Rgb::new(0, 0, 0)
+                    } else if self.state.sync_all {
                         self.state.effect.color_at(t, (idx + z) as f32 / total as f32)
                     } else {
                         self.state.zone_color(id, z)
@@ -130,8 +137,17 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 w.render();
 
                 let animated = w.state.sync_all && w.state.effect.is_animated();
-                let first = if animated {
-                    match cmd_rx.recv_timeout(FRAME) {
+                // Animations need frames; "lights off while gaming" needs a
+                // regular check of what's in front; otherwise just wait.
+                let wait = if animated {
+                    Some(FRAME)
+                } else if w.state.lights_off_in_games {
+                    Some(GAME_CHECK)
+                } else {
+                    None
+                };
+                let first = if let Some(wait) = wait {
+                    match cmd_rx.recv_timeout(wait) {
                         Ok(c) => Some(c),
                         Err(RecvTimeoutError::Timeout) => None,
                         Err(RecvTimeoutError::Disconnected) => break,

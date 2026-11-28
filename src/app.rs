@@ -67,7 +67,7 @@ impl LumoraApp {
             warnings: Vec::new(),
             errors: Vec::new(),
             new_error: false,
-            autostart: autostart::is_enabled(),
+            autostart: autostart::any_enabled(),
         }
     }
 
@@ -150,12 +150,26 @@ impl LumoraApp {
                         )
                         .changed()
                     {
-                        if let Err(e) = autostart::set(self.autostart) {
-                            self.report_error(
-                                ErrorSource::Autostart,
-                                format!("Start with Windows: {e:#}"),
-                            );
-                            self.autostart = autostart::is_enabled();
+                        match autostart::set(self.autostart) {
+                            Ok(()) => {
+                                // Switch to the elevated copy right away; it
+                                // takes over from this instance.
+                                if self.autostart && !autostart::is_elevated() {
+                                    if let Err(e) = autostart::run_task_now() {
+                                        self.report_error(
+                                            ErrorSource::Autostart,
+                                            format!("Start with Windows: {e:#}"),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                self.report_error(
+                                    ErrorSource::Autostart,
+                                    format!("Start with Windows: {e:#}"),
+                                );
+                                self.autostart = autostart::any_enabled();
+                            }
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

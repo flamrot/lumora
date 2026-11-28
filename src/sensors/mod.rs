@@ -4,6 +4,7 @@
 mod cpu;
 mod fps_etw;
 mod gpu_adlx;
+pub mod superio;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -55,6 +56,9 @@ pub struct Snapshot {
     pub ram_used_gb: Option<f32>,
     pub ram_total_gb: Option<f32>,
 
+    /// Motherboard fans (Super I/O), empty if unavailable.
+    pub fans: Vec<superio::Fan>,
+
     /// Why some values are missing (e.g. not running as administrator).
     pub warnings: Vec<String>,
 }
@@ -73,6 +77,7 @@ pub struct Sampler {
     cpu: cpu::CpuSampler,
     gpu: Option<gpu_adlx::Adlx>,
     etw: Option<fps_etw::EtwFps>,
+    superio: Option<superio::SuperIo>,
     warnings: Vec<String>,
     fps_history: VecDeque<(Instant, f32)>,
     /// Which game and source the history belongs to: (pid, from ETW).
@@ -91,7 +96,10 @@ pub enum FpsMode<'a> {
 }
 
 impl Sampler {
-    pub fn new(fps_mode: FpsMode<'_>) -> Self {
+    /// `with_fans`: poll the motherboard fans too. Only for consumers that
+    /// show them (the app's System view, the CLI); not the overlay, whose
+    /// window thread mustn't wait on the shared ISA-bus lock.
+    pub fn new(fps_mode: FpsMode<'_>, with_fans: bool) -> Self {
         let mut warnings = Vec::new();
         let (cpu, w) = cpu::CpuSampler::new();
         warnings.extend(w);
@@ -100,6 +108,17 @@ impl Sampler {
             Err(e) => {
                 warnings.push(format!("GPU sensors unavailable: {e:#}"));
                 None
+            }
+        };
+        let superio = if !with_fans {
+            None
+        } else {
+            match superio::SuperIo::open() {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    warnings.push(format!("Fan sensors unavailable: {e:#}"));
+                    None
+                }
             }
         };
         let etw = match fps_mode {
@@ -112,7 +131,7 @@ impl Sampler {
                 }
             },
         };
-        Self { cpu, gpu, etw, warnings, fps_history: VecDeque::new(), fps_key: None, target_pid: None }
+        Self { cpu, gpu, etw, superio, warnings, fps_history: VecDeque::new(), fps_key: None, target_pid: None }
     }
 
     /// Measure FPS for a specific process (e.g. from the CLI, where the
@@ -181,6 +200,7 @@ impl Sampler {
             vram_total_gb: g.vram_total_mb.map(|v| v as f32 / 1024.0),
             ram_used_gb: mem.map(|m| m.0),
             ram_total_gb: mem.map(|m| m.1),
+            fans: self.superio.as_ref().map(|s| s.fans()).unwrap_or_default(),
             warnings: self.warnings.clone(),
         }
     }

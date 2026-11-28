@@ -1,52 +1,291 @@
-//! "Start with Windows" via the per-user Run key (no admin needed).
-//! Starts Lumora hidden in the tray with `--tray`.
+//! "Start with Windows" as an elevated scheduled task.
+//!
+//! RAM lighting, CPU temperature/clocks, fans and game FPS need admin
+//! rights. A task with "run with highest privileges" starts Lumora elevated
+//! at logon without a UAC prompt. Security rules this follows:
+//! - The task never runs a user-writable exe: the elevated helper installs a
+//!   copy to %ProgramFiles%\Lumora (admin-only) and the task points there.
+//! - System tools are run by absolute System32 path, and the task XML is
+//!   written inside the protected install folder, never a writable temp dir.
+//! - One task per Windows account (named by SID), configured for the account
+//!   that asked, even if a different admin approved the UAC prompt; per-user
+//!   registry changes are made by the caller, not the elevated helper.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE: &str = "Lumora";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("reg.exe").args(args).creation_flags(CREATE_NO_WINDOW).output()
+/// Absolute path of a tool in System32.
+fn system_tool(name: &str) -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".into() };
+    PathBuf::from(dir).join(name)
 }
 
+fn hidden(tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new(system_tool(tool)).args(args).creation_flags(CREATE_NO_WINDOW).output()
+}
+
+/// Is this process running elevated (as administrator)?
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        ) != 0;
+        CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+/// The current user's SID as a string (e.g. "S-1-5-21-...").
+pub fn current_user_sid() -> Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            bail!("could not open the process token");
+        }
+        let mut buf = vec![0u8; 256];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len) != 0;
+        CloseHandle(token);
+        if !ok {
+            bail!("could not read the user SID");
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
+            bail!("could not convert the user SID");
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s.cast());
+        Ok(sid)
+    }
+}
+
+fn task_name(sid: &str) -> String {
+    format!("Lumora-{sid}")
+}
+
+/// %ProgramFiles%\Lumora: writable only by administrators.
+fn install_dir() -> Result<PathBuf> {
+    let pf = crate::pawnio::program_files().context("could not locate Program Files")?;
+    Ok(PathBuf::from(pf).join("Lumora"))
+}
+
+fn task_exists(sid: &str) -> bool {
+    hidden("schtasks.exe", &["/Query", "/TN", &task_name(sid)]).map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Is the elevated startup task set up for this account?
 pub fn is_enabled() -> bool {
-    reg(&["query", RUN_KEY, "/v", VALUE]).map(|o| o.status.success()).unwrap_or(false)
+    current_user_sid().map(|sid| task_exists(&sid)).unwrap_or(false)
 }
 
-/// The app used to be called LightSync. If its startup entry exists, remove
-/// it (it points at the old lightsync.exe) and register Lumora instead.
+fn run_entry(value: &str) -> bool {
+    hidden("reg.exe", &["query", RUN_KEY, "/v", value]).map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Is "Start with Windows" on in any form (task, or the older Run entry)?
+pub fn any_enabled() -> bool {
+    is_enabled() || run_entry("Lumora")
+}
+
+/// Startup entries from older versions. The app's old name ("LightSync")
+/// points at an exe that no longer exists; carry the user's choice over to a
+/// per-user "Lumora" entry (no elevation needed) before removing it.
 pub fn migrate_legacy() {
-    const LEGACY: &str = "LightSync";
-    let had_legacy = reg(&["query", RUN_KEY, "/v", LEGACY]).map(|o| o.status.success()).unwrap_or(false);
-    if had_legacy {
-        // Create the replacement first; only drop the old entry once it exists,
-        // so a failure leaves the old entry in place to retry next launch.
-        if !is_enabled() {
-            if let Err(e) = set(true) {
-                eprintln!("could not migrate the startup entry: {e:#}");
-                return;
+    if !run_entry("LightSync") {
+        return;
+    }
+    if !any_enabled() {
+        if let Ok(exe) = std::env::current_exe() {
+            let cmd = format!("\"{}\" --tray", exe.display());
+            if hidden("reg.exe", &["add", RUN_KEY, "/v", "Lumora", "/t", "REG_SZ", "/d", &cmd, "/f"])
+                .map(|o| !o.status.success())
+                .unwrap_or(true)
+            {
+                return; // keep the old entry so we can retry next time
             }
         }
-        if is_enabled() {
-            let _ = reg(&["delete", RUN_KEY, "/v", LEGACY, "/f"]);
+    }
+    let _ = hidden("reg.exe", &["delete", RUN_KEY, "/v", "LightSync", "/f"]);
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn task_xml(exe: &str, sid: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts Lumora (RGB lighting and performance overlay) at logon.</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <Enabled>true</Enabled>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{exe}</Command><Arguments>--tray --takeover</Arguments></Exec>
+  </Actions>
+</Task>
+"#,
+        exe = xml_escape(exe),
+        sid = xml_escape(sid),
+    )
+}
+
+/// Copy this exe (and lumora-cli.exe, if present) into the protected
+/// install folder. Must run elevated.
+fn install_copy() -> Result<PathBuf> {
+    let dir = install_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join("lumora.exe");
+    let me = std::env::current_exe()?;
+    if !same_file(&me, &target) {
+        std::fs::copy(&me, &target).with_context(|| {
+            format!("could not install to {} (quit the running Lumora first)", target.display())
+        })?;
+        let cli = me.with_file_name("lumora-cli.exe");
+        if cli.exists() {
+            let _ = std::fs::copy(&cli, dir.join("lumora-cli.exe"));
         }
+    }
+    Ok(target)
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
     }
 }
 
-pub fn set(enable: bool) -> Result<()> {
-    let out = if enable {
-        let exe = std::env::current_exe()?;
-        let cmd = format!("\"{}\" --tray", exe.display());
-        reg(&["add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &cmd, "/f"])?
-    } else {
-        reg(&["delete", RUN_KEY, "/v", VALUE, "/f"])?
-    };
-    if !out.status.success() {
-        bail!("reg.exe failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+/// Create or delete the task for `sid`. Must run elevated (see `set`).
+pub fn apply_elevated(enable: bool, sid: &str) -> Result<()> {
+    if !sid.starts_with("S-1-") {
+        bail!("invalid user SID");
+    }
+    let name = task_name(sid);
+    if enable {
+        let exe = install_copy()?;
+        // schtasks wants UTF-16 with a BOM. The file lives in the admin-only
+        // install folder, so nothing unelevated can swap it before reading.
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in task_xml(&exe.display().to_string(), sid).encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let xml = install_dir()?.join("task.xml");
+        std::fs::write(&xml, bytes)?;
+        let out = hidden("schtasks.exe", &["/Create", "/TN", &name, "/XML", &xml.display().to_string(), "/F"]);
+        let _ = std::fs::remove_file(&xml);
+        let out = out?;
+        if !out.status.success() {
+            bail!("schtasks /Create failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+    } else if task_exists(sid) {
+        let out = hidden("schtasks.exe", &["/Delete", "/TN", &name, "/F"])?;
+        if !out.status.success() {
+            bail!("schtasks /Delete failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
     }
     Ok(())
+}
+
+/// Turn "Start with Windows" on or off for the current account. The task
+/// part runs elevated (one UAC prompt if this process isn't elevated); the
+/// per-user Run entry is handled here, as the current user.
+pub fn set(enable: bool) -> Result<()> {
+    let sid = current_user_sid()?;
+    if is_elevated() {
+        apply_elevated(enable, &sid)?;
+    } else {
+        let code = run_self_elevated(&["--autostart", if enable { "on" } else { "off" }, &sid])?;
+        if code != 0 {
+            bail!("the elevated helper failed (exit code {code})");
+        }
+    }
+    // The task replaces the older per-user entry; when turning off, remove both.
+    if run_entry("Lumora") {
+        let _ = hidden("reg.exe", &["delete", RUN_KEY, "/v", "Lumora", "/f"]);
+    }
+    Ok(())
+}
+
+/// Start the task now: launches the installed, elevated Lumora (no UAC
+/// prompt), which takes over from this instance.
+pub fn run_task_now() -> Result<()> {
+    let out = hidden("schtasks.exe", &["/Run", "/TN", &task_name(&current_user_sid()?)])?;
+    if !out.status.success() {
+        bail!("schtasks /Run failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Run this exe with `args` via the "runas" verb and wait for it.
+fn run_self_elevated(args: &[&str]) -> Result<u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let exe = w(&std::env::current_exe()?.display().to_string());
+    // Every argument quoted (none of ours contain quotes).
+    let params = w(&args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" "));
+    let verb = w("runas");
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = exe.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = 0; // SW_HIDE
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            bail!("administrator permission was not granted");
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        Ok(code)
+    }
 }
