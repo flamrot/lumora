@@ -1,5 +1,7 @@
-use eframe::egui::{self, Color32, FontId, Margin, Stroke, TextStyle};
+use eframe::egui::{self, Color32, FontId, Margin, RichText, Stroke, TextStyle, Ui};
 
+pub mod settings;
+pub mod system;
 pub mod widgets;
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(16, 20, 22);
@@ -76,4 +78,8 @@ pub fn card() -> egui::Frame {
     panel(SURFACE, Margin::same(12))
         .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(10)
+}
+
+pub fn section_heading(ui: &mut Ui, title: &str) {
+    ui.label(RichText::new(title).size(16.0).strong());
 }

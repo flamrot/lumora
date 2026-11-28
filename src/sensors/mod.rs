@@ -62,6 +62,10 @@ pub struct Snapshot {
 
     /// Why some values are missing (e.g. not running as administrator).
     pub warnings: Vec<String>,
+
+    /// When this snapshot was taken (None for an empty default). Lets
+    /// consumers record each reading once, at the time it was measured.
+    pub taken_at: Option<Instant>,
 }
 
 fn memory() -> Option<(f32, f32)> {
@@ -203,6 +207,7 @@ impl Sampler {
             ram_total_gb: mem.map(|m| m.1),
             fans: self.superio.as_ref().map(|s| s.fans()).unwrap_or_default(),
             warnings: self.warnings.clone(),
+            taken_at: Some(Instant::now()),
         }
     }
 }

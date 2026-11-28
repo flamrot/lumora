@@ -43,7 +43,7 @@ struct Worker {
 
 impl Worker {
     fn scan(&mut self) {
-        let (found, warnings) = devices::discover_all();
+        let (found, warnings) = devices::discover_all(self.state.ram_kit);
         self.devs = found;
         self.last = vec![None; self.devs.len()];
         self.last_error = vec![None; self.devs.len()];

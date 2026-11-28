@@ -61,7 +61,9 @@ pub trait RgbDevice: Send {
 /// Probe every backend and return the devices that answered.
 /// Errors from individual backends are collected as warnings so one broken
 /// backend never hides the others.
-pub fn discover_all() -> (Vec<Box<dyn RgbDevice>>, Vec<String>) {
+/// `ram_kit`: which RAM lighting to drive (from the caller's current config,
+/// not the file on disk, which may not be saved yet).
+pub fn discover_all(ram_kit: crate::config::RamKit) -> (Vec<Box<dyn RgbDevice>>, Vec<String>) {
     let mut devices: Vec<Box<dyn RgbDevice>> = Vec::new();
     let mut warnings = Vec::new();
 
@@ -81,7 +83,7 @@ pub fn discover_all() -> (Vec<Box<dyn RgbDevice>>, Vec<String>) {
 
     // RAM lighting is brand-specific and written blind (the controllers don't
     // identify themselves), so it's only used when the kit is set explicitly.
-    match crate::config::Config::load().ram_kit {
+    match ram_kit {
         crate::config::RamKit::None => {}
         crate::config::RamKit::PatriotViperSteel => match patriot_viper_steel::ViperSteel::open() {
             Ok(d) => devices.push(Box::new(d)),

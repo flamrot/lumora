@@ -76,7 +76,7 @@ pub struct GpuReading {
     pub fps: Option<i32>,
 }
 
-pub struct Adlx {
+struct AdlxSession {
     terminate: unsafe extern "C" fn() -> i32,
     gpu: Obj,
     perf: Obj,
@@ -86,9 +86,9 @@ pub struct Adlx {
 }
 
 // Owned and used by the sensor thread only.
-unsafe impl Send for Adlx {}
+unsafe impl Send for AdlxSession {}
 
-impl Adlx {
+impl AdlxSession {
     pub fn open() -> Result<Self> {
         unsafe {
             // Only from System32 (where the Radeon driver installs it), never
@@ -194,7 +194,7 @@ impl Adlx {
     }
 }
 
-impl Drop for Adlx {
+impl Drop for AdlxSession {
     fn drop(&mut self) {
         unsafe {
             release(self.perf);
@@ -202,5 +202,38 @@ impl Drop for Adlx {
             (self.terminate)();
             // `_lib` (the DLL) is freed right after this, when fields drop.
         }
+    }
+}
+
+/// ADLX may only be initialised once per process, but several consumers
+/// sample the GPU (the overlay and the app's System view). They share one
+/// session, which terminates when the last one is dropped.
+static SHARED: std::sync::Mutex<std::sync::Weak<std::sync::Mutex<AdlxSession>>> =
+    std::sync::Mutex::new(std::sync::Weak::new());
+
+pub struct Adlx(Option<std::sync::Arc<std::sync::Mutex<AdlxSession>>>);
+
+impl Adlx {
+    pub fn open() -> Result<Self> {
+        let mut slot = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = slot.upgrade() {
+            return Ok(Self(Some(existing)));
+        }
+        let session = std::sync::Arc::new(std::sync::Mutex::new(AdlxSession::open()?));
+        *slot = std::sync::Arc::downgrade(&session);
+        Ok(Self(Some(session)))
+    }
+
+    pub fn sample(&mut self) -> GpuReading {
+        self.0.as_ref().and_then(|s| s.lock().ok().map(|mut s| s.sample())).unwrap_or_default()
+    }
+}
+
+impl Drop for Adlx {
+    fn drop(&mut self) {
+        // Release under the same lock `open` uses, so if this is the last
+        // handle, ADLXTerminate finishes before anyone can initialise again.
+        let _slot = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+        drop(self.0.take());
     }
 }

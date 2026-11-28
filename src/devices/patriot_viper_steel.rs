@@ -36,7 +36,15 @@ impl ViperSteel {
     pub fn open() -> Result<Self> {
         let bus = Smbus::open()?;
         // The controller acknowledges its address (it doesn't answer reads).
-        if !bus.probe(ADDR) {
+        // Retry a few times: another program may briefly hold the bus at
+        // startup, and one failed probe shouldn't hide the RAM until rescan.
+        let found = (0..5).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            bus.probe(ADDR)
+        });
+        if !found {
             bail!("no Viper Steel lighting controller answered at SMBus 0x{ADDR:02X}");
         }
         let zones = (1..=LEDS).map(|i| Zone { name: format!("LED {i}") }).collect();

@@ -335,7 +335,7 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("--list") => {
-            let (devs, warnings) = devices::discover_all();
+            let (devs, warnings) = devices::discover_all(config::Config::load().ram_kit);
             for w in warnings {
                 eprintln!("warning: {w}");
             }
@@ -528,7 +528,7 @@ fn main() -> anyhow::Result<()> {
                 !tray::instance_running(),
                 "Lumora is running and would overwrite this. Change the colour in the app, or quit it from the tray first."
             );
-            let (mut devs, warnings) = devices::discover_all();
+            let (mut devs, warnings) = devices::discover_all(config::Config::load().ram_kit);
             for w in warnings {
                 eprintln!("warning: {w}");
             }

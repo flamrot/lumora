@@ -312,7 +312,10 @@ fn set_config(cfg: OverlayConfig) {
         let alpha = (cfg.opacity.clamp(0.3, 1.0) * 255.0) as u8;
         SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
     }
-    set_visible(cfg.enabled);
+    // With every stat turned off there's nothing to show: hide the bar and
+    // stop sampling rather than draw an empty box.
+    let any_stat = cfg.show_fps || cfg.show_cpu || cfg.show_gpu || cfg.show_ram;
+    set_visible(cfg.enabled && any_stat);
 }
 
 fn set_visible(on: bool) {

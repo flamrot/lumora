@@ -1,8 +1,12 @@
 use crate::autostart;
 use crate::config::Config;
+use crate::sensors::live::LiveSensors;
+use crate::sensors::INTERVAL;
 use crate::shared::Handle;
 use crate::tray::{self, Window};
-use crate::ui::{self, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE, TEXT, WARNING};
+use crate::ui::{
+    self, settings, system, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE, TEXT, WARNING,
+};
 use crate::worker::{self, DeviceMeta, Event};
 use eframe::egui::{self, vec2, Align, Button, Frame, Layout, Margin, RichText, Ui};
 use std::borrow::Cow;
@@ -14,6 +18,13 @@ use std::time::{Duration, Instant};
 enum ErrorSource {
     Device(String),
     Autostart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Lighting,
+    System,
+    Settings,
 }
 
 pub struct LumoraApp {
@@ -30,6 +41,9 @@ pub struct LumoraApp {
     errors: Vec<(ErrorSource, String)>,
     new_error: bool,
     autostart: bool,
+    view: View,
+    sensors: LiveSensors,
+    system: system::SystemPanel,
 }
 
 impl LumoraApp {
@@ -68,6 +82,9 @@ impl LumoraApp {
             errors: Vec::new(),
             new_error: false,
             autostart: autostart::any_enabled(),
+            view: View::Lighting,
+            sensors: LiveSensors::new(),
+            system: system::SystemPanel::default(),
         }
     }
 
@@ -135,53 +152,95 @@ impl LumoraApp {
                         }
                     });
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for (view, label) in [(View::Lighting, "Lighting"), (View::System, "System")] {
+                        self.nav_button(ui, view, label);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.nav_button(ui, View::Settings, "Settings");
+                    });
+                });
             });
     }
 
+    fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str) {
+        if ui
+            .add(
+                Button::new(label)
+                    .selected(self.view == view)
+                    .min_size(vec2(76.0, 28.0)),
+            )
+            .clicked()
+            && self.view != view
+        {
+            self.system.finish_fan_name(ui.ctx(), &self.shared);
+            self.view = view;
+        }
+    }
+
     fn footer(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("settings")
+        egui::TopBottomPanel::bottom("footer")
             .frame(ui::panel(SURFACE, Margin::symmetric(20, 8)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.autostart,
-                            RichText::new("Start with Windows").color(TEXT),
-                        )
-                        .changed()
-                    {
-                        match autostart::set(self.autostart) {
-                            Ok(()) => {
-                                // Switch to the elevated copy right away; it
-                                // takes over from this instance.
-                                if self.autostart && !autostart::is_elevated() {
-                                    if let Err(e) = autostart::run_task_now() {
-                                        self.report_error(
-                                            ErrorSource::Autostart,
-                                            format!("Start with Windows: {e:#}"),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                self.report_error(
-                                    ErrorSource::Autostart,
-                                    format!("Start with Windows: {e:#}"),
-                                );
-                                self.autostart = autostart::any_enabled();
-                            }
-                        }
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(Button::new("Quit").min_size(vec2(54.0, 28.0)))
                             .clicked()
                         {
+                            self.system.finish_fan_name(ctx, &self.shared);
                             tray::quit(&self.shared);
                         }
                     });
                 });
             });
+    }
+
+    fn settings(&mut self, ui: &mut Ui, cfg: &mut Config) {
+        ui::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui::section_heading(ui, "General");
+            self.autostart_control(ui);
+            settings::gaming(ui, &mut cfg.lights_off_in_games, &self.shared);
+        });
+        settings::overlay(ui, cfg.overlay, &self.shared);
+        if let Some(kit) = settings::ram_lighting(ui, cfg.ram_kit) {
+            self.scanning = true;
+            self.errors.clear();
+            let mut shared = self.shared.lock();
+            shared.update(|cfg| cfg.ram_kit = kit);
+            shared.rescan();
+        }
+    }
+
+    fn autostart_control(&mut self, ui: &mut Ui) {
+        if ui
+            .checkbox(
+                &mut self.autostart,
+                RichText::new("Start with Windows").color(TEXT),
+            )
+            .changed()
+        {
+            match autostart::set(self.autostart) {
+                Ok(()) => {
+                    // Switch to the elevated copy right away; it
+                    // takes over from this instance.
+                    if self.autostart && !autostart::is_elevated() {
+                        if let Err(e) = autostart::run_task_now() {
+                            self.report_error(
+                                ErrorSource::Autostart,
+                                format!("Start with Windows: {e:#}"),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.report_error(ErrorSource::Autostart, format!("Start with Windows: {e:#}"));
+                    self.autostart = autostart::any_enabled();
+                }
+            }
+        }
     }
 
     fn error_banner(&mut self, ui: &mut Ui) {
@@ -541,6 +600,7 @@ impl eframe::App for LumoraApp {
         // eframe forces the window visible after painting its first frame
         // (egui may run several passes before that), so a --tray start
         // hides it as soon as Windows reports it visible.
+        let hiding_on_start = self.hide_pending;
         if self.hide_pending {
             if self.window.is_visible() {
                 // Through winit, so its own visibility state stays in sync.
@@ -559,7 +619,9 @@ impl eframe::App for LumoraApp {
 
         // Closing the window hides it to the tray; Quit is in the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) && tray::is_active() {
+            self.system.finish_fan_name(ctx, &self.shared);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.sensors.stop();
             self.window.hide();
         }
 
@@ -570,6 +632,21 @@ impl eframe::App for LumoraApp {
 
         self.header(ctx);
         self.footer(ctx);
+
+        // Read the selected view after navigation, so leaving System stops sampling
+        // in the same frame. A queued startup hide has yet to reach the OS.
+        let system_active = self.view == View::System && animate && !hiding_on_start;
+        let snapshot = if system_active {
+            self.sensors.start();
+            let snapshot = self.sensors.latest();
+            self.system.record_temperatures(&snapshot);
+            Some(snapshot)
+        } else {
+            self.sensors.stop();
+            self.system.pause_history();
+            None
+        };
+
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -579,9 +656,24 @@ impl eframe::App for LumoraApp {
             .show(ctx, |ui| {
                 self.error_banner(ui);
                 egui::ScrollArea::vertical()
+                    .id_salt(match self.view {
+                        View::Lighting => "lighting",
+                        View::System => "system",
+                        View::Settings => "settings",
+                    })
                     .auto_shrink([false, false])
                     .drag_to_scroll(false)
                     .show(ui, |ui| {
+                        match self.view {
+                            View::Settings => return self.settings(ui, &mut cfg),
+                            View::System => {
+                                if let Some(snapshot) = &snapshot {
+                                    self.system.show(ui, snapshot, &cfg, &self.shared);
+                                }
+                                return;
+                            }
+                            View::Lighting => {}
+                        }
                         self.device_warnings(ui);
                         if self.devices.is_empty() {
                             ui::card().fill(INSET).show(ui, |ui| {
@@ -619,6 +711,11 @@ impl eframe::App for LumoraApp {
                     });
             });
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        crate::tray::sync_lights_off(cfg.lights_off_in_games);
+        ctx.request_repaint_after(if system_active {
+            INTERVAL
+        } else {
+            Duration::from_millis(250)
+        });
     }
 }

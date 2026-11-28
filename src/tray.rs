@@ -67,6 +67,23 @@ thread_local! {
 /// Shared state for the overlay hotkey callback (a plain fn, no captures).
 static HOTKEY_SHARED: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
 
+thread_local! {
+    /// The tray's "Lights off while gaming" item (main thread only).
+    static LIGHTS_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+}
+
+/// Keep the tray check mark in step with the setting (call from the UI
+/// thread, e.g. each frame; cheap when nothing changed).
+pub fn sync_lights_off(on: bool) {
+    LIGHTS_ITEM.with(|i| {
+        if let Some(item) = i.borrow().as_ref() {
+            if item.is_checked() != on {
+                item.set_checked(on);
+            }
+        }
+    });
+}
+
 pub fn is_active() -> bool {
     TRAY.with(|t| t.borrow().is_some())
 }
@@ -277,9 +294,11 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
         "Performance overlay".to_string()
     };
     let overlay_item = MenuItem::new(overlay_label, true, None);
-    // muda flips the check mark itself on click; we just mirror it in config.
+    // muda flips the check mark itself on click; the handler copies that state
+    // into the config, and `sync_lights_off` follows changes made in Settings.
     let lights_off_initial = shared.lock().config.lights_off_in_games;
     let lights_off_item = CheckMenuItem::new("Lights off while gaming", true, lights_off_initial, None);
+    LIGHTS_ITEM.with(|i| *i.borrow_mut() = Some(lights_off_item.clone()));
     let quit = MenuItem::new("Quit", true, None);
     menu.append_items(&[
         &show,
@@ -312,6 +331,10 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
             } else if e.id == quit_id {
                 self::quit(&shared);
             } else if e.id == lights_off_id {
+                // Don't touch the menu item here: muda holds it borrowed while
+                // this callback runs. It has already flipped its own check
+                // mark, so flip the setting to match; `sync_lights_off` (run
+                // from the UI each frame) corrects any drift afterwards.
                 let mut s = shared.lock();
                 s.update(|cfg| cfg.lights_off_in_games = !cfg.lights_off_in_games);
                 s.save_now();

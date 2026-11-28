@@ -27,8 +27,13 @@ impl LiveSensors {
             let mut sampler = Sampler::new(FpsMode::Off, true);
             while run.load(Ordering::SeqCst) {
                 let snap = sampler.sample();
+                // Not after stop(): it cleared the feed and must stay clear.
+                // The flag is checked while holding the lock stop() takes to
+                // clear, so a stopped worker can never publish after the reset.
                 if let Ok(mut l) = latest.lock() {
-                    *l = snap;
+                    if run.load(Ordering::SeqCst) {
+                        *l = snap;
+                    }
                 }
                 std::thread::sleep(INTERVAL);
             }
@@ -42,6 +47,10 @@ impl LiveSensors {
     pub fn stop(&mut self) {
         if let Some(flag) = self.running.take() {
             flag.store(false, Ordering::SeqCst);
+        }
+        // Don't serve a stale reading when started again.
+        if let Ok(mut l) = self.latest.lock() {
+            *l = Snapshot::default();
         }
     }
 
