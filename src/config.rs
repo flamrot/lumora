@@ -22,6 +22,8 @@ pub struct Config {
     pub ram_kit: RamKit,
     /// Turn all lights off while a fullscreen game (or app) is in front.
     pub lights_off_in_games: bool,
+    /// User-chosen fan names (fan index -> name).
+    pub fan_names: std::collections::BTreeMap<usize, String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,7 @@ impl Default for Config {
             overlay: OverlayConfig::default(),
             ram_kit: RamKit::None,
             lights_off_in_games: false,
+            fan_names: Default::default(),
         }
     }
 }

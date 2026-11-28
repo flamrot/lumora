@@ -4,6 +4,7 @@
 mod cpu;
 mod fps_etw;
 mod gpu_adlx;
+pub mod live;
 pub mod superio;
 
 use std::collections::VecDeque;
