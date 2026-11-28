@@ -39,6 +39,8 @@ struct Worker {
     epoch: Instant,
     last_error: Vec<Option<String>>,
     events: Sender<Event>,
+    /// A fullscreen app was in front at the last render.
+    gaming: bool,
 }
 
 impl Worker {
@@ -78,9 +80,17 @@ impl Worker {
     fn render(&mut self) {
         let t = self.epoch.elapsed().as_secs_f32();
         let total = self.devs.iter().map(|d| d.zones().len()).sum::<usize>().max(1);
-        // "Lights off while gaming": everything dark while a fullscreen app
-        // is in front; the normal colours come back when it isn't.
-        let dark = self.state.lights_off_in_games && crate::gaming::fullscreen_app_in_front();
+        // While a fullscreen app is in front: "lights off while gaming" makes
+        // everything dark, otherwise the chosen game scene is shown. The
+        // normal colours come back when it isn't in front.
+        let watch = self.state.lights_off_in_games || self.state.game_scene().is_some();
+        self.gaming = watch && crate::gaming::fullscreen_app_in_front();
+        let dark = self.gaming && self.state.lights_off_in_games;
+        let scene = if self.gaming && !dark { self.state.game_scene() } else { None };
+        let (sync_all, effect) = match scene {
+            Some(s) => (s.sync_all, s.effect),
+            None => (self.state.sync_all, self.state.effect),
+        };
         let mut idx = 0;
         for (i, d) in self.devs.iter_mut().enumerate() {
             let id = &self.ids[i];
@@ -89,8 +99,10 @@ impl Worker {
                 .map(|z| {
                     if dark {
                         Rgb::new(0, 0, 0)
-                    } else if self.state.sync_all {
-                        self.state.effect.color_at(t, (idx + z) as f32 / total as f32)
+                    } else if sync_all {
+                        effect.color_at(t, (idx + z) as f32 / total as f32)
+                    } else if let Some(s) = scene {
+                        s.zone_color(id, z)
                     } else {
                         self.state.zone_color(id, z)
                     }
@@ -138,17 +150,24 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 epoch,
                 last_error: Vec::new(),
                 events: evt_tx,
+                gaming: false,
             };
             w.scan();
             loop {
                 w.render();
 
-                let animated = w.state.sync_all && w.state.effect.is_animated();
-                // Animations need frames; "lights off while gaming" needs a
-                // regular check of what's in front; otherwise just wait.
+                // The look on screen right now (the game scene while gaming).
+                let look = match w.state.game_scene() {
+                    Some(s) if w.gaming && !w.state.lights_off_in_games => (s.sync_all, s.effect),
+                    _ if w.gaming && w.state.lights_off_in_games => (true, crate::effects::Effect::default()),
+                    _ => (w.state.sync_all, w.state.effect),
+                };
+                let animated = look.0 && look.1.is_animated();
+                // Animations need frames; the gaming options need a regular
+                // check of what's in front; otherwise just wait.
                 let wait = if animated {
                     Some(FRAME)
-                } else if w.state.lights_off_in_games {
+                } else if w.state.lights_off_in_games || w.state.game_scene().is_some() {
                     Some(GAME_CHECK)
                 } else {
                     None

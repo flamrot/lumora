@@ -4,24 +4,13 @@ use crate::overlay::{self, Corner, OverlayConfig};
 use crate::shared::Handle;
 use eframe::egui::{self, RichText, Ui};
 
-pub fn gaming(ui: &mut Ui, lights_off: &mut bool, shared: &Handle) {
-    if ui.checkbox(lights_off, "Lights off while gaming").changed() {
-        shared
-            .lock()
-            .update(|cfg| cfg.lights_off_in_games = *lights_off);
-    }
-    ui.label(
-        RichText::new("Turns all lights off while a fullscreen game or video is in front.")
-            .small()
-            .color(MUTED),
-    );
-}
-
-pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
+pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle, in_setup: bool) {
     let mut overlay = before;
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        section_heading(ui, "Performance overlay");
+        if !in_setup {
+            section_heading(ui, "Performance overlay");
+        }
         ui.checkbox(&mut overlay.enabled, "Show performance overlay");
         if overlay::hotkey_registered() {
             ui.label(
@@ -52,10 +41,22 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
 
         ui.label(RichText::new("Stats to show").small().color(MUTED));
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut overlay.show_fps, "FPS");
-            ui.checkbox(&mut overlay.show_cpu, "CPU");
-            ui.checkbox(&mut overlay.show_gpu, "GPU");
-            ui.checkbox(&mut overlay.show_ram, "RAM");
+            ui.checkbox(
+                &mut overlay.show_fps,
+                if in_setup { "Frame rate" } else { "FPS" },
+            );
+            ui.checkbox(
+                &mut overlay.show_cpu,
+                if in_setup { "Processor" } else { "CPU" },
+            );
+            ui.checkbox(
+                &mut overlay.show_gpu,
+                if in_setup { "Graphics" } else { "GPU" },
+            );
+            ui.checkbox(
+                &mut overlay.show_ram,
+                if in_setup { "Memory" } else { "RAM" },
+            );
         });
 
         ui.horizontal(|ui| {
@@ -97,6 +98,7 @@ pub fn ram_lighting(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         section_heading(ui, "RAM lighting");
+        ui.weak("If your memory sticks have lights, choose your kit to help Lumora find them.");
         let label = ui.label("RAM kit");
         egui::ComboBox::from_id_salt("ram_kit")
             .selected_text(kit_label(kit))
@@ -108,11 +110,9 @@ pub fn ram_lighting(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
             .response
             .labelled_by(label.id);
         ui.label(
-            RichText::new(
-                "RAM lighting requires administrator rights. Changing the kit rescans devices.",
-            )
-            .small()
-            .color(MUTED),
+            RichText::new("RAM lighting needs administrator permission.")
+                .small()
+                .color(MUTED),
         );
     });
     (kit != current).then_some(kit)

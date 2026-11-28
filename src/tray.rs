@@ -70,6 +70,38 @@ static HOTKEY_SHARED: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
 thread_local! {
     /// The tray's "Lights off while gaming" item (main thread only).
     static LIGHTS_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+    /// The tray's "Scenes" submenu and its items, one per scene, in order.
+    /// Plain items (no check marks): eframe doesn't run the UI while the
+    /// window is hidden, so marks couldn't be kept right from the tray.
+    static SCENES: RefCell<Option<(Submenu, Vec<(String, MenuItem)>)>> = const { RefCell::new(None) };
+}
+
+/// Menu ids of scene items are "scene:<name>", so the click handler doesn't
+/// need a lookup table that changes with the scene list.
+const SCENE_ID_PREFIX: &str = "scene:";
+
+/// Keep the tray's Scenes submenu in step with the saved scenes (call from
+/// the UI thread, e.g. each frame; cheap when nothing changed). Scenes are
+/// only added, renamed or deleted from the window, so this keeps up.
+pub fn sync_scenes(names: &[&str]) {
+    SCENES.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some((menu, items)) = s.as_mut() else { return };
+        if items.iter().map(|(n, _)| n.as_str()).eq(names.iter().copied()) {
+            return;
+        }
+        for (_, item) in items.drain(..) {
+            let _ = menu.remove(&item);
+        }
+        for &name in names {
+            // Escape '&' so Windows doesn't treat it as an accelerator marker.
+            let item = MenuItem::with_id(format!("{SCENE_ID_PREFIX}{name}"), name.replace('&', "&&"), true, None);
+            if menu.append(&item).is_ok() {
+                items.push((name.to_string(), item));
+            }
+        }
+        menu.set_enabled(!items.is_empty());
+    });
 }
 
 /// Keep the tray check mark in step with the setting (call from the UI
@@ -287,6 +319,13 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
     listen_for_quit(shared.clone());
     let menu = Menu::new();
     let show = MenuItem::new("Show Lumora", true, None);
+    let scenes = Submenu::new("Scenes", true);
+    SCENES.with(|s| *s.borrow_mut() = Some((scenes.clone(), Vec::new())));
+    {
+        let s = shared.lock();
+        let names: Vec<&str> = s.config.scenes.iter().map(|sc| sc.name.as_str()).collect();
+        sync_scenes(&names);
+    }
     let colors = Submenu::new("Colour", true);
     let mut color_ids: Vec<(MenuId, Rgb)> = Vec::new();
     for &(name, c) in PRESETS {
@@ -316,6 +355,7 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
     menu.append_items(&[
         &show,
         &PredefinedMenuItem::separator(),
+        &scenes,
         &colors,
         &effects,
         &overlay_item,
@@ -355,6 +395,13 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
             } else if e.id == overlay_id {
                 let mut s = shared.lock();
                 s.update(|cfg| cfg.overlay.enabled = !cfg.overlay.enabled);
+                s.save_now();
+                ctx.request_repaint();
+            } else if let Some(name) = e.id.0.strip_prefix(SCENE_ID_PREFIX) {
+                let mut s = shared.lock();
+                s.update(|cfg| {
+                    cfg.apply_scene(name);
+                });
                 s.save_now();
                 ctx.request_repaint();
             } else if let Some(&(_, c)) = color_ids.iter().find(|(id, _)| *id == e.id) {

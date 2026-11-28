@@ -2,7 +2,7 @@
 //! and also what the UI/tray send to the worker to apply.
 
 use crate::devices::Rgb;
-use crate::effects::Effect;
+use crate::effects::{Effect, EffectKind};
 use crate::overlay::OverlayConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -26,6 +26,62 @@ pub struct Config {
     pub fan_names: std::collections::BTreeMap<usize, String>,
     /// Fan control profiles (fan index -> setting); missing = BIOS curve.
     pub fan_control: crate::fans::FanSettings,
+    /// Saved lighting looks (starts with the built-in presets).
+    pub scenes: Vec<Scene>,
+    /// Scene to show while a fullscreen game is in front (by name).
+    /// "Lights off while gaming" wins if both are on.
+    pub game_scene: Option<String>,
+    /// The first-run setup has been completed (or skipped).
+    pub setup_done: bool,
+    /// The scene last chosen, so it stays selected even when another saved
+    /// scene looks the same. Only shown while the lighting still matches it.
+    pub active_scene: Option<String>,
+}
+
+/// A saved lighting look: everything that decides the colours.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scene {
+    pub name: String,
+    pub sync_all: bool,
+    pub effect: Effect,
+    /// Per-zone colours (used when `sync_all` is false; a full snapshot).
+    pub devices: HashMap<String, Vec<Rgb>>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self { name: String::new(), sync_all: true, effect: Effect::default(), devices: HashMap::new() }
+    }
+}
+
+impl Scene {
+    fn synced(name: &str, kind: EffectKind, color: Rgb, speed: f32, brightness: f32) -> Self {
+        Self {
+            name: name.into(),
+            sync_all: true,
+            effect: Effect { kind, color, speed, brightness },
+            devices: HashMap::new(),
+        }
+    }
+
+    /// Colour of one zone in this scene (zones it didn't store use the
+    /// scene's own colour, like `Config::zone_color`).
+    pub fn zone_color(&self, device_id: &str, zone: usize) -> Rgb {
+        self.devices.get(device_id).and_then(|v| v.get(zone)).copied().unwrap_or(self.effect.color)
+    }
+}
+
+/// The presets every new install starts with.
+pub fn builtin_scenes() -> Vec<Scene> {
+    use EffectKind::*;
+    vec![
+        Scene::synced("Gaming", RainbowWave, Rgb::new(0, 160, 255), 1.2, 1.0),
+        Scene::synced("Work", Static, Rgb::new(255, 245, 230), 1.0, 0.6),
+        Scene::synced("Night", Static, Rgb::new(255, 120, 40), 1.0, 0.15),
+        Scene::synced("Calm", Breathing, Rgb::new(0, 160, 255), 0.5, 0.7),
+        Scene::synced("Off", Static, Rgb::new(0, 0, 0), 1.0, 1.0),
+    ]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +102,10 @@ impl Default for Config {
             lights_off_in_games: false,
             fan_names: Default::default(),
             fan_control: Default::default(),
+            scenes: builtin_scenes(),
+            game_scene: None,
+            setup_done: false,
+            active_scene: None,
         }
     }
 }
@@ -136,5 +196,86 @@ impl Config {
             .and_then(|v| v.get(zone))
             .copied()
             .unwrap_or(self.effect.color)
+    }
+
+    pub fn scene(&self, name: &str) -> Option<&Scene> {
+        self.scenes.iter().find(|s| s.name == name)
+    }
+
+    /// The scene used while gaming, if one is chosen and still exists.
+    pub fn game_scene(&self) -> Option<&Scene> {
+        self.game_scene.as_deref().and_then(|n| self.scene(n))
+    }
+
+    /// Name of the saved scene that matches the current lighting, if any
+    /// (the one last chosen wins when several look the same).
+    pub fn current_scene(&self) -> Option<&str> {
+        let matches = |s: &Scene| {
+            s.sync_all == self.sync_all && s.effect == self.effect && (s.sync_all || s.devices == self.devices)
+        };
+        self.active_scene
+            .as_deref()
+            .and_then(|n| self.scene(n))
+            .filter(|s| matches(s))
+            .or_else(|| self.scenes.iter().find(|s| matches(s)))
+            .map(|s| s.name.as_str())
+    }
+
+    /// Switch the lighting to a saved scene. Returns false if it doesn't exist.
+    pub fn apply_scene(&mut self, name: &str) -> bool {
+        let Some(s) = self.scene(name).cloned() else { return false };
+        self.sync_all = s.sync_all;
+        self.effect = s.effect;
+        // Per-zone scenes are full snapshots; synced scenes leave the
+        // per-zone colours alone for when the user switches back.
+        if !s.sync_all {
+            self.devices = s.devices;
+        }
+        self.active_scene = Some(s.name);
+        true
+    }
+
+    /// Save the current lighting as a scene (replacing one with that name).
+    pub fn save_scene(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let scene = Scene {
+            name: name.into(),
+            sync_all: self.sync_all,
+            effect: self.effect,
+            devices: if self.sync_all { HashMap::new() } else { self.devices.clone() },
+        };
+        match self.scenes.iter_mut().find(|s| s.name == name) {
+            Some(s) => *s = scene,
+            None => self.scenes.push(scene),
+        }
+        self.active_scene = Some(name.into());
+    }
+
+    /// Rename a scene. Fails if the new name is empty or already taken.
+    pub fn rename_scene(&mut self, old: &str, new: &str) -> bool {
+        let new = new.trim();
+        if new.is_empty() || (new != old && self.scene(new).is_some()) {
+            return false;
+        }
+        let Some(s) = self.scenes.iter_mut().find(|s| s.name == old) else { return false };
+        s.name = new.into();
+        for r in [&mut self.game_scene, &mut self.active_scene] {
+            if r.as_deref() == Some(old) {
+                *r = Some(new.into());
+            }
+        }
+        true
+    }
+
+    pub fn delete_scene(&mut self, name: &str) {
+        self.scenes.retain(|s| s.name != name);
+        for r in [&mut self.game_scene, &mut self.active_scene] {
+            if r.as_deref() == Some(name) {
+                *r = None;
+            }
+        }
     }
 }

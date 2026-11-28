@@ -39,6 +39,45 @@ pub fn column_width(ui: &Ui, columns: usize) -> f32 {
     (ui.available_width() - (columns - 1) as f32 * gap) / columns as f32
 }
 
+pub fn scene_chip(ui: &mut Ui, label: &str, selected: bool, colors: &[Rgb]) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(120.0, 30.0), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        button_surface(ui, &response, rect, selected);
+        let swatch =
+            Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(26.0, 12.0));
+        if let [color] = colors {
+            paint_swatch(ui, swatch, *color, 3);
+        } else {
+            let mut mesh = egui::Mesh::default();
+            for (index, color) in colors.iter().enumerate() {
+                let x = swatch.left() + swatch.width() * index as f32 / (colors.len() - 1) as f32;
+                mesh.colored_vertex(pos2(x, swatch.top()), color32(*color));
+                mesh.colored_vertex(pos2(x, swatch.bottom()), color32(*color));
+                if index > 0 {
+                    let i = (index * 2) as u32;
+                    mesh.add_triangle(i - 2, i - 1, i);
+                    mesh.add_triangle(i, i - 1, i + 1);
+                }
+            }
+            ui.painter().add(egui::Shape::mesh(mesh));
+        }
+        let text_rect = Rect::from_min_max(
+            pos2(swatch.right() + 7.0, rect.top()),
+            rect.right_bottom() - vec2(8.0, 0.0),
+        );
+        paint_label(ui, text_rect, label, TEXT, Align2::LEFT_CENTER);
+    }
+    response.on_hover_text(label)
+}
+
 pub fn preview_slots(ui: &mut Ui, count: usize) -> Vec<Rect> {
     let columns = fit_columns(ui, 110.0, count);
     let width = column_width(ui, columns);

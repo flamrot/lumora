@@ -1,11 +1,12 @@
 use crate::autostart;
-use crate::config::Config;
+use crate::config::{Config, RamKit};
 use crate::sensors::live::LiveSensors;
-use crate::sensors::INTERVAL;
+use crate::sensors::{Snapshot, INTERVAL};
 use crate::shared::Handle;
 use crate::tray::{self, Window};
 use crate::ui::{
-    self, settings, system, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE, TEXT, WARNING,
+    self, scenes, settings, setup, system, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE, TEXT,
+    WARNING,
 };
 use crate::worker::{self, DeviceMeta, Event};
 use eframe::egui::{self, vec2, Align, Button, Frame, Layout, Margin, RichText, Ui};
@@ -42,6 +43,8 @@ pub struct LumoraApp {
     new_error: bool,
     autostart: bool,
     view: View,
+    setup_step: Option<setup::Step>,
+    scenes: scenes::ScenesPanel,
     sensors: LiveSensors,
     system: system::SystemPanel,
 }
@@ -83,6 +86,8 @@ impl LumoraApp {
             new_error: false,
             autostart: autostart::any_enabled(),
             view: View::Lighting,
+            setup_step: None,
+            scenes: scenes::ScenesPanel::default(),
             sensors: LiveSensors::new(),
             system: system::SystemPanel::default(),
         }
@@ -130,21 +135,9 @@ impl LumoraApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let scanning = self.scanning;
-                        let label = if scanning { "Scanning…" } else { "Rescan" };
-                        if ui
-                            .add_enabled(
-                                !scanning,
-                                Button::new(label).min_size(vec2(92.0, 30.0)),
-                            )
-                            .on_hover_text("Search for connected lighting devices")
-                            .clicked()
-                        {
-                            self.scanning = true;
-                            self.errors.clear();
-                            self.shared.lock().rescan();
+                        if rescan_button(ui, self.scanning) {
+                            self.rescan(None);
                         }
-                        ui.add_visible(self.scanning, egui::Spinner::new().size(16.0));
                     });
                 });
                 ui.add_space(6.0);
@@ -188,24 +181,37 @@ impl LumoraApp {
             });
     }
 
-    fn settings(&mut self, ui: &mut Ui, cfg: &mut Config) {
+    fn settings(&mut self, ui: &mut Ui, cfg: &Config) {
         ui::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui::section_heading(ui, "General");
-            self.autostart_control(ui);
-            settings::gaming(ui, &mut cfg.lights_off_in_games, &self.shared);
+            self.autostart_control(ui, true);
+            if ui.button("Run setup again").clicked() {
+                self.setup_step = Some(setup::Step::Welcome);
+                ui.ctx().request_repaint();
+            }
         });
-        settings::overlay(ui, cfg.overlay, &self.shared);
+        settings::overlay(ui, cfg.overlay, &self.shared, false);
+        self.ram_lighting(ui, cfg);
+    }
+
+    fn ram_lighting(&mut self, ui: &mut Ui, cfg: &Config) {
         if let Some(kit) = settings::ram_lighting(ui, cfg.ram_kit) {
-            self.scanning = true;
-            self.errors.clear();
-            let mut shared = self.shared.lock();
-            shared.update(|cfg| cfg.ram_kit = kit);
-            shared.rescan();
+            self.rescan(Some(kit));
         }
     }
 
-    fn autostart_control(&mut self, ui: &mut Ui) {
+    fn rescan(&mut self, kit: Option<RamKit>) {
+        self.scanning = true;
+        self.errors.clear();
+        let mut shared = self.shared.lock();
+        if let Some(kit) = kit {
+            shared.update(|cfg| cfg.ram_kit = kit);
+        }
+        shared.rescan();
+    }
+
+    fn autostart_control(&mut self, ui: &mut Ui, activate_now: bool) {
         if ui
             .checkbox(
                 &mut self.autostart,
@@ -217,7 +223,7 @@ impl LumoraApp {
                 Ok(()) => {
                     // Switch to the elevated copy right away; it
                     // takes over from this instance.
-                    if self.autostart && !autostart::is_elevated() {
+                    if activate_now && self.autostart && !autostart::is_elevated() {
                         if let Err(e) = autostart::run_task_now() {
                             self.report_error(
                                 ErrorSource::Autostart,
@@ -230,6 +236,81 @@ impl LumoraApp {
                     self.report_error(ErrorSource::Autostart, format!("Start with Windows: {e:#}"));
                     self.autostart = autostart::any_enabled();
                 }
+            }
+        }
+    }
+
+    fn setup(
+        &mut self,
+        ctx: &egui::Context,
+        step: setup::Step,
+        cfg: &mut Config,
+        snapshot: Option<&Snapshot>,
+    ) {
+        let outcome = step.show(ctx, |ui| {
+            self.error_banner(ui);
+            match step {
+                setup::Step::Welcome => {
+                    ui.label("Lumora brings your lighting, performance overlay and fan controls together in one place.");
+                }
+                setup::Step::Hardware => {
+                    if let Some(snapshot) = snapshot {
+                        let mut rescan = false;
+                        setup::hardware(ui, &self.devices, self.scanning, snapshot, cfg, |ui| {
+                            rescan = rescan_button(ui, self.scanning);
+                        });
+                        if rescan {
+                            self.rescan(None);
+                        }
+                    }
+                    self.ram_lighting(ui, cfg);
+                    self.device_warnings(ui);
+                }
+                setup::Step::Lighting => {
+                    ui.label("Choose a scene to try it on your lights.");
+                    ui::card().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        scenes::pick(ui, cfg, &self.shared, &self.devices);
+                    });
+                }
+                setup::Step::Overlay => {
+                    ui.label("See how your PC is doing while you play.");
+                    settings::overlay(ui, cfg.overlay, &self.shared, true);
+                }
+                setup::Step::Startup => {
+                    ui.label("Lumora can start quietly in the Windows tray when you sign in.");
+                    ui.label("Windows asks once for administrator permission. This lets Lumora control RAM lighting and fans and read your processor temperature if your hardware supports it.");
+                    if !autostart::is_elevated() {
+                        ui.weak("Lumora will use that permission the next time you sign in.");
+                    }
+                    self.autostart_control(ui, false);
+                }
+                setup::Step::Done => {
+                    let look = cfg.current_scene().unwrap_or("Custom lighting");
+                    ui.add(egui::Label::new(format!("Lighting look: {look}")).wrap());
+                    ui.label(if cfg.overlay.enabled { "Performance overlay is on." } else { "Performance overlay is off." });
+                    ui.label(if self.autostart { "Lumora will start with Windows." } else { "You’ll open Lumora yourself." });
+                    ui.weak("Your fans keep their current settings. You can find fan controls in System.");
+                }
+            }
+        });
+        match outcome {
+            setup::Outcome::Stay => {}
+            setup::Outcome::Go(next) => {
+                self.setup_step = Some(next);
+                ctx.request_repaint();
+            }
+            setup::Outcome::Skip | setup::Outcome::Open => {
+                self.setup_step = None;
+                if matches!(outcome, setup::Outcome::Open) {
+                    self.view = View::Lighting;
+                }
+                let mut state = self.shared.lock();
+                if !state.config.setup_done {
+                    state.update(|cfg| cfg.setup_done = true);
+                }
+                state.save_now();
+                ctx.request_repaint();
             }
         }
     }
@@ -507,6 +588,16 @@ fn zone_count(count: usize) -> String {
     }
 }
 
+fn rescan_button(ui: &mut Ui, scanning: bool) -> bool {
+    let label = if scanning { "Scanning…" } else { "Rescan" };
+    let clicked = ui
+        .add_enabled(!scanning, Button::new(label).min_size(vec2(92.0, 30.0)))
+        .on_hover_text("Search for connected lighting devices")
+        .clicked();
+    ui.add_visible(scanning, egui::Spinner::new().size(16.0));
+    clicked
+}
+
 fn compact_zone_name(name: &str) -> Cow<'_, str> {
     if name == "Onboard LEDs" {
         return "Onboard".into();
@@ -615,93 +706,122 @@ impl eframe::App for LumoraApp {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let animate = !minimized && !self.hide_pending && self.window.is_visible();
 
-        self.header(ctx);
-        self.footer(ctx);
+        let needs_setup = self.setup_step.is_some() || !cfg.setup_done;
+        let setup_step = if needs_setup && animate && !hiding_on_start {
+            Some(*self.setup_step.get_or_insert_default())
+        } else {
+            None
+        };
+        if !needs_setup {
+            self.header(ctx);
+            self.footer(ctx);
+        }
 
         // Read the selected view after navigation, so leaving System stops sampling
         // in the same frame. A queued startup hide has yet to reach the OS.
-        let system_active = self.view == View::System && animate && !hiding_on_start;
-        let snapshot = if system_active {
+        let system_active =
+            !needs_setup && self.view == View::System && animate && !hiding_on_start;
+        let sensors_active = system_active || setup_step == Some(setup::Step::Hardware);
+        let snapshot = if sensors_active {
             self.sensors.start();
             let snapshot = self.sensors.latest();
-            self.system.record_temperatures(&snapshot);
+            if system_active {
+                self.system.record_temperatures(&snapshot);
+            }
             Some(snapshot)
         } else {
             self.sensors.stop();
-            self.system.pause_history();
             None
         };
+        if !system_active {
+            self.system.pause_history();
+        }
 
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(ui::BACKGROUND)
-                    .inner_margin(Margin::symmetric(20, 12)),
-            )
-            .show(ctx, |ui| {
-                self.error_banner(ui);
-                // Keep a fixed gutter clear for the overlay scrollbar in every view.
-                let scrollbar_width = ui.spacing().scroll.bar_width;
-                ui.spacing_mut().scroll.floating_allocated_width = 0.0;
-                egui::ScrollArea::vertical()
-                    .id_salt(match self.view {
-                        View::Lighting => "lighting",
-                        View::System => "system",
-                        View::Settings => "settings",
-                    })
-                    .auto_shrink([false, false])
-                    .drag_to_scroll(false)
-                    .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - scrollbar_width).max(0.0));
-                        match self.view {
-                            View::Settings => return self.settings(ui, &mut cfg),
-                            View::System => {
-                                if let Some(snapshot) = &snapshot {
-                                    self.system.show(ui, snapshot, &cfg, &self.shared);
+        if let Some(step) = setup_step {
+            self.setup(ctx, step, &mut cfg, snapshot.as_ref());
+        } else if !needs_setup {
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(ui::BACKGROUND)
+                        .inner_margin(Margin::symmetric(20, 12)),
+                )
+                .show(ctx, |ui| {
+                    self.error_banner(ui);
+                    // Keep a fixed gutter clear for the overlay scrollbar in every view.
+                    let scrollbar_width = ui.spacing().scroll.bar_width;
+                    ui.spacing_mut().scroll.floating_allocated_width = 0.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt(match self.view {
+                            View::Lighting => "lighting",
+                            View::System => "system",
+                            View::Settings => "settings",
+                        })
+                        .auto_shrink([false, false])
+                        .drag_to_scroll(false)
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - scrollbar_width).max(0.0));
+                            match self.view {
+                                View::Settings => return self.settings(ui, &cfg),
+                                View::System => {
+                                    if let Some(snapshot) = &snapshot {
+                                        self.system.show(ui, snapshot, &cfg, &self.shared);
+                                    }
+                                    return;
                                 }
+                                View::Lighting => {}
+                            }
+                            self.scenes.show(ui, &mut cfg, &self.shared, &self.devices);
+                            ui.add_space(6.0);
+                            self.device_warnings(ui);
+                            if self.devices.is_empty() {
+                                ui::card().fill(INSET).show(ui, |ui| {
+                                    ui.add_space(12.0);
+                                    ui.vertical_centered(|ui| {
+                                        let title = if self.scanning {
+                                            "Looking for devices…"
+                                        } else {
+                                            "No lighting devices found"
+                                        };
+                                        ui.label(RichText::new(title).size(18.0).strong());
+                                        if !self.scanning {
+                                            ui.weak(
+                                                "Connect a lighting device, then select Rescan.",
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(12.0);
+                                });
                                 return;
                             }
-                            View::Lighting => {}
-                        }
-                        self.device_warnings(ui);
-                        if self.devices.is_empty() {
-                            ui::card().fill(INSET).show(ui, |ui| {
-                                ui.add_space(12.0);
-                                ui.vertical_centered(|ui| {
-                                    let title = if self.scanning {
-                                        "Looking for devices…"
-                                    } else {
-                                        "No lighting devices found"
-                                    };
-                                    ui.label(RichText::new(title).size(18.0).strong());
-                                    if !self.scanning {
-                                        ui.weak("Connect a lighting device, then select Rescan.");
-                                    }
+
+                            let total = self.devices.iter().map(|device| device.zones.len()).sum();
+                            self.lighting_mode(ui, &mut cfg);
+                            ui.add_space(4.0);
+                            if cfg.sync_all {
+                                self.sync_controls(ui, &mut cfg, total, time, animate);
+                                ui.add_space(10.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Devices").size(16.0).color(TEXT).strong());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(zone_count(total)).size(12.0).color(MUTED),
+                                    );
                                 });
-                                ui.add_space(12.0);
                             });
-                            return;
-                        }
-
-                        let total = self.devices.iter().map(|device| device.zones.len()).sum();
-                        self.lighting_mode(ui, &mut cfg);
-                        ui.add_space(4.0);
-                        if cfg.sync_all {
-                            self.sync_controls(ui, &mut cfg, total, time, animate);
-                            ui.add_space(10.0);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Devices").size(16.0).color(TEXT).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(zone_count(total)).size(12.0).color(MUTED));
-                            });
+                            self.device_cards(ui, &cfg, total, time, animate);
                         });
-                        self.device_cards(ui, &cfg, total, time, animate);
-                    });
-            });
+                });
+        }
 
+        let cfg = self.shared.lock().config.clone();
         crate::tray::sync_lights_off(cfg.lights_off_in_games);
-        ctx.request_repaint_after(if system_active {
+        {
+            let names: Vec<&str> = cfg.scenes.iter().map(|s| s.name.as_str()).collect();
+            crate::tray::sync_scenes(&names);
+        }
+        ctx.request_repaint_after(if sensors_active {
             INTERVAL
         } else {
             Duration::from_millis(250)
