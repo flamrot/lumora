@@ -25,7 +25,7 @@ pub enum Command {
 
 pub enum Event {
     Devices { devices: Vec<DeviceMeta>, warnings: Vec<String> },
-    Error(String),
+    Error { device_id: String, message: String },
 }
 
 struct Worker {
@@ -97,7 +97,10 @@ impl Worker {
                     self.last[i] = None;
                     let msg = format!("{}: {e:#}", d.name());
                     if self.last_error[i].as_ref() != Some(&msg) {
-                        let _ = self.events.send(Event::Error(msg.clone()));
+                        let _ = self.events.send(Event::Error {
+                            device_id: id.clone(),
+                            message: msg.clone(),
+                        });
                         self.last_error[i] = Some(msg);
                     }
                 }

@@ -10,6 +10,12 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+#[derive(PartialEq, Eq, Hash)]
+enum ErrorSource {
+    Device(String),
+    Autostart,
+}
+
 pub struct LightSyncApp {
     shared: Handle,
     rx: Receiver<Event>,
@@ -21,7 +27,8 @@ pub struct LightSyncApp {
     devices: Vec<DeviceMeta>,
     scanning: bool,
     warnings: Vec<String>,
-    last_error: Option<String>,
+    errors: Vec<(ErrorSource, String)>,
+    new_error: bool,
     autostart: bool,
 }
 
@@ -58,7 +65,8 @@ impl LightSyncApp {
             devices: Vec::new(),
             scanning: true,
             warnings: Vec::new(),
-            last_error: None,
+            errors: Vec::new(),
+            new_error: false,
             autostart: autostart::is_enabled(),
         }
     }
@@ -70,10 +78,20 @@ impl LightSyncApp {
                     self.scanning = false;
                     self.warnings = warnings;
                     self.devices = devices;
+                    self.errors
+                        .retain(|(source, _)| *source == ErrorSource::Autostart);
                 }
-                Event::Error(e) => self.last_error = Some(e),
+                Event::Error { device_id, message } => {
+                    self.report_error(ErrorSource::Device(device_id), message);
+                }
             }
         }
+    }
+
+    fn report_error(&mut self, source: ErrorSource, message: String) {
+        self.errors.retain(|(existing, _)| *existing != source);
+        self.errors.insert(0, (source, message));
+        self.new_error = true;
     }
 
     fn header(&mut self, ctx: &egui::Context) {
@@ -109,7 +127,7 @@ impl LightSyncApp {
                             .clicked()
                         {
                             self.scanning = true;
-                            self.last_error = None;
+                            self.errors.clear();
                             self.shared.lock().rescan();
                         }
                         if self.scanning {
@@ -133,7 +151,10 @@ impl LightSyncApp {
                         .changed()
                     {
                         if let Err(e) = autostart::set(self.autostart) {
-                            self.last_error = Some(format!("Start with Windows: {e:#}"));
+                            self.report_error(
+                                ErrorSource::Autostart,
+                                format!("Start with Windows: {e:#}"),
+                            );
                             self.autostart = autostart::is_enabled();
                         }
                     }
@@ -149,29 +170,47 @@ impl LightSyncApp {
             });
     }
 
-    fn messages(&mut self, ui: &mut Ui) {
-        if let Some(error) = &self.last_error {
-            let dismissed = ui::card()
-                .show(ui, |ui| {
-                    let dismissed = ui
-                        .horizontal(|ui| {
-                            ui.label(RichText::new("Error").color(ERROR).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.small_button("Dismiss").clicked()
-                            })
-                            .inner
-                        })
-                        .inner;
-                    ui.add(egui::Label::new(error).wrap());
-                    dismissed
-                })
-                .inner;
-            if dismissed {
-                self.last_error = None;
-            }
-            ui.add_space(6.0);
+    fn error_banner(&mut self, ui: &mut Ui) {
+        let new_error = std::mem::take(&mut self.new_error);
+        if self.errors.is_empty() {
+            return;
         }
 
+        ui::card().show(ui, |ui| {
+            ui.label(RichText::new("Errors").color(ERROR).strong());
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("errors")
+                .max_height(ui.available_height() * 0.4)
+                .drag_to_scroll(false);
+            if new_error {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                self.errors.retain(|(source, message)| {
+                    !ui.push_id(source, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), ui.spacing().interact_size.y),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                let dismissed = ui.small_button("Dismiss").clicked();
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width(), 0.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| ui.add(egui::Label::new(message).wrap()),
+                                );
+                                dismissed
+                            },
+                        )
+                        .inner
+                    })
+                    .inner
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn device_warnings(&self, ui: &mut Ui) {
         if !self.warnings.is_empty() {
             ui::card().show(ui, |ui| {
                 egui::CollapsingHeader::new(
@@ -440,26 +479,34 @@ fn slider(
     format: impl Fn(f64) -> String,
 ) {
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
+        let label = ui.allocate_ui_with_layout(
             vec2(82.0, 23.0),
             Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(label);
-            },
+            |ui| ui.label(label),
         );
         let readout_width = if parse.is_some() { 60.0 } else { 45.0 };
         let width = ui.available_width() - readout_width - ui.spacing().item_spacing.x;
-        ui.spacing_mut().slider_width = width.max(24.0);
-        ui.visuals_mut().selection.bg_fill = ACCENT;
-        let mut slider = egui::Slider::new(value, range).show_value(parse.is_some());
+        let rail = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = width.max(24.0);
+                ui.visuals_mut().selection.bg_fill = ACCENT;
+                ui.add(egui::Slider::new(value, range.clone()).show_value(false))
+                    .labelled_by(label.inner.id)
+            })
+            .inner;
         if let Some(parse) = parse {
-            slider = slider
-                .custom_formatter(|v, _| format(v))
-                .custom_parser(parse);
-        }
-        let response = ui.add(slider);
-        response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), *value as f64, label));
-        if parse.is_none() {
+            // Match the rail's value change per point between the handle's endpoints.
+            let travel = (rail.rect.width() - 2.0 * rail.rect.height() / 2.5).max(1.0);
+            let speed = f64::from(*range.end() - *range.start()) / f64::from(travel);
+            ui.add(
+                egui::DragValue::new(value)
+                    .speed(speed)
+                    .range(range)
+                    .custom_formatter(|v, _| format(v))
+                    .custom_parser(parse),
+            )
+            .labelled_by(label.inner.id);
+        } else {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format(f64::from(*value)))
@@ -516,11 +563,12 @@ impl eframe::App for LightSyncApp {
                     .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
+                self.error_banner(ui);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .drag_to_scroll(false)
                     .show(ui, |ui| {
-                        self.messages(ui);
+                        self.device_warnings(ui);
                         if self.devices.is_empty() {
                             ui::card().fill(INSET).show(ui, |ui| {
                                 ui.add_space(12.0);
