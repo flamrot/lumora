@@ -1,11 +1,12 @@
-use super::{card, section_heading, selectable_button, widgets, ERROR};
+use super::{section_heading, selectable_button, widgets, ERROR};
 use crate::config::{Config, Scene};
 use crate::devices::Rgb;
 use crate::effects::EffectKind;
 use crate::shared::Handle;
 use crate::worker::DeviceMeta;
 use eframe::egui::{
-    self, vec2, Align, Button, Layout, RichText, TextEdit, Ui, WidgetInfo, WidgetType,
+    self, popup::PopupCloseBehavior, vec2, Align, Button, Layout, RichText, TextEdit, Ui,
+    WidgetInfo, WidgetType,
 };
 
 #[derive(Default)]
@@ -22,18 +23,14 @@ enum Edit {
 
 impl ScenesPanel {
     pub fn show(&mut self, ui: &mut Ui, cfg: &mut Config, shared: &Handle, devices: &[DeviceMeta]) {
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            section_heading(ui, "Scenes");
-            let mut focus_editor = chips(ui, cfg, shared, devices, &mut self.edit);
-            if self.edit.is_none() && ui.button("Save current as scene…").clicked() {
-                self.edit = Some(Edit::Save(String::new()));
-                focus_editor = true;
-            }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.spacing_mut().button_padding.y = 2.0;
+            let focus_editor = chips(ui, cfg, shared, devices, &mut self.edit);
             if self.edit.is_some() {
                 self.editor(ui, cfg, shared);
             }
-            ui.separator();
             gaming(ui, cfg, shared);
             if focus_editor {
                 let id = name_id(ui);
@@ -100,15 +97,15 @@ fn name_input(
     action: &str,
     is_taken: impl Fn(&str) -> bool,
 ) -> (bool, bool) {
-    let label = ui.label(title);
     let id = name_id(ui);
     let (submit, cancel, taken) = ui
-        .horizontal(|ui| {
+        .horizontal_wrapped(|ui| {
+            let label = ui.label(title);
             let input = ui
                 .add(
                     TextEdit::singleline(name)
                         .id(id)
-                        .desired_width(188.0)
+                        .desired_width(160.0)
                         .hint_text("Scene name"),
                 )
                 .labelled_by(label.id);
@@ -142,66 +139,76 @@ fn chips(
     devices: &[DeviceMeta],
     edit: &mut Option<Edit>,
 ) -> bool {
-    if cfg.scenes.is_empty() {
-        ui.weak("No saved scenes. You can save a look in Lighting.");
-        return false;
-    }
-
-    let columns = widgets::fit_columns(ui, 154.0, cfg.scenes.len());
     let current = cfg.current_scene();
     let mut apply = None;
-    let mut rename_started = false;
-    for row in cfg.scenes.chunks(columns) {
-        ui.horizontal(|ui| {
-            for scene in row {
-                ui.push_id(&scene.name, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let colors = preview(scene, devices);
-                        if widgets::scene_chip(
-                            ui,
-                            &scene.name,
-                            current == Some(&scene.name),
-                            &colors,
-                        )
-                        .clicked()
-                        {
-                            apply = Some(scene.name.as_str());
-                        }
-                        let response = egui::menu::menu_custom_button(
-                            ui,
-                            Button::new("…").min_size(vec2(30.0, 30.0)),
-                            |ui| {
-                                if ui.button("Rename").clicked() {
-                                    *edit = Some(Edit::Rename {
-                                        old: scene.name.clone(),
-                                        name: scene.name.clone(),
-                                    });
-                                    ui.close_menu();
-                                    return true;
-                                }
-                                if ui.button("Delete…").clicked() {
-                                    *edit = Some(Edit::Delete(scene.name.clone()));
-                                    ui.close_menu();
-                                }
-                                false
-                            },
-                        );
-                        let label = format!("Options for {}", scene.name);
-                        response.response.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &label)
-                        });
-                        response.response.on_hover_text(label);
-                        rename_started |= response.inner == Some(true);
-                    });
-                });
+    let mut focus_editor = false;
+    ui.horizontal_wrapped(|ui| {
+        section_heading(ui, "Scenes");
+        for scene in &cfg.scenes {
+            let (chip, options) = widgets::scene_chip(
+                ui,
+                &scene.name,
+                current == Some(&scene.name),
+                &preview(scene, devices),
+            );
+            if chip.clicked() {
+                apply = Some(scene.name.as_str());
             }
+            if let Some(action) = scene_menu(ui, chip, options, &scene.name) {
+                focus_editor = matches!(action, Edit::Rename { .. });
+                *edit = Some(action);
+            }
+        }
+
+        let save = ui.add_enabled(edit.is_none(), Button::new("+").min_size(vec2(24.0, 24.0)));
+        save.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, save.enabled(), "Save current as scene")
         });
-    }
+        if save.on_hover_text("Save current as scene").clicked() {
+            *edit = Some(Edit::Save(String::new()));
+            focus_editor = true;
+        }
+    });
     if let Some(updated) = apply_scene(shared, apply) {
         *cfg = updated;
     }
-    rename_started
+    focus_editor
+}
+
+fn scene_menu(ui: &Ui, chip: egui::Response, options: egui::Response, name: &str) -> Option<Edit> {
+    let options_clicked = options.clicked();
+    let response = chip.union(options);
+    let popup_id = response.id.with("menu");
+    if options_clicked || response.secondary_clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+    }
+
+    let action = egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &response,
+        PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if ui.button("Rename").clicked() {
+                Some(Edit::Rename {
+                    old: name.to_owned(),
+                    name: name.to_owned(),
+                })
+            } else if ui.button("Replace with current…").clicked() {
+                Some(Edit::Replace(name.to_owned()))
+            } else if ui.button("Delete…").clicked() {
+                Some(Edit::Delete(name.to_owned()))
+            } else {
+                None
+            }
+        },
+    )
+    .flatten();
+    if action.is_some() {
+        ui.memory_mut(|memory| memory.close_popup());
+    }
+    action
 }
 
 pub fn pick(ui: &mut Ui, cfg: &mut Config, shared: &Handle, devices: &[DeviceMeta]) {
@@ -241,12 +248,7 @@ pub fn pick(ui: &mut Ui, cfg: &mut Config, shared: &Handle, devices: &[DeviceMet
     if let Some(updated) = apply_scene(shared, apply) {
         *cfg = updated;
     }
-    ui.horizontal(|ui| {
-        let label = ui
-            .label("In games:")
-            .on_hover_text("While a game is fullscreen");
-        gaming_selector(ui, cfg, shared, label.id);
-    });
+    gaming(ui, cfg, shared);
 }
 
 fn apply_scene(shared: &Handle, name: Option<&str>) -> Option<Config> {
@@ -310,8 +312,12 @@ enum Gaming {
 }
 
 fn gaming(ui: &mut Ui, cfg: &mut Config, shared: &Handle) {
-    let label = ui.label("While a game is fullscreen");
-    gaming_selector(ui, cfg, shared, label.id);
+    ui.horizontal(|ui| {
+        let label = ui
+            .label("In games:")
+            .on_hover_text("While a game is fullscreen");
+        gaming_selector(ui, cfg, shared, label.id);
+    });
 }
 
 fn gaming_selector(ui: &mut Ui, cfg: &mut Config, shared: &Handle, label: egui::Id) {
@@ -329,7 +335,8 @@ fn gaming_selector(ui: &mut Ui, cfg: &mut Config, shared: &Handle, label: egui::
     };
     let mut choice = None;
     let width = ui.available_width().min(220.0);
-    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+    let size = vec2(width, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
         egui::ComboBox::from_id_salt("gaming_lighting")
             .width(width)
             .truncate()

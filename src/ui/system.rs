@@ -14,6 +14,7 @@ const DASH: &str = "—";
 
 #[derive(Default)]
 pub struct SystemPanel {
+    power: super::power::PowerPanel,
     show_disconnected: bool,
     fan_name_edit: Option<FanNameEdit>,
     temperatures: VecDeque<TemperatureSample>,
@@ -87,6 +88,7 @@ impl SystemPanel {
 
     pub fn show(&mut self, ui: &mut Ui, snapshot: &Snapshot, cfg: &Config, shared: &Handle) {
         ui.spacing_mut().item_spacing.y = 8.0;
+        self.power.show(ui, cfg.performance_while_gaming, shared);
         if ui.available_width() >= 370.0 {
             ui.columns(2, |columns| {
                 self.cpu(&mut columns[0], snapshot);

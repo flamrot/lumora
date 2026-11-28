@@ -122,9 +122,11 @@ pub fn is_active() -> bool {
 
 /// Save settings, remove the tray icon cleanly, and exit.
 pub fn quit(shared: &Handle) -> ! {
+    crate::log::line("quit (from the tray menu or Quit button)");
     shared.lock().save_now();
     // Hand any fans Lumora controls back to the BIOS. If that fails, say so
     // rather than quietly leaving a fan at a fixed speed.
+    crate::power::shutdown();
     if !crate::fans::shutdown() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
         let text = wide(
@@ -256,17 +258,29 @@ pub fn claim_single_instance(takeover: bool) -> bool {
         }
         // The other instance may still be starting up; give it a moment to
         // create its show event.
-        for _ in 0..20 {
+        if !m.is_null() {
+            windows_sys::Win32::Foundation::CloseHandle(m);
+        }
+        ask_running_to_show(20);
+        false
+    }
+}
+
+/// Ask the running instance to show its window, waiting up to `tries` x
+/// 100 ms for it to be ready. Returns whether it was asked.
+pub fn ask_running_to_show(tries: u32) -> bool {
+    for _ in 0..tries {
+        unsafe {
             let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(SHOW_EVENT).as_ptr());
             if !ev.is_null() {
                 SetEvent(ev);
                 windows_sys::Win32::Foundation::CloseHandle(ev);
-                break;
+                return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        false
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    false
 }
 
 /// Listen for "show window" requests from later launches.
@@ -281,8 +295,18 @@ pub fn listen_for_other_instances(window: Window, ctx: egui::Context) {
         if r != 0 {
             break;
         }
+        SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
         window.show(&ctx);
     });
+}
+
+/// A later launch asked to show the window (see `take_early_show_request`).
+static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Was a show requested before the --tray startup hide finished? (Read once,
+/// by that hide, so the request isn't lost.)
+pub fn take_early_show_request() -> bool {
+    SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 const PRESETS: &[(&str, Rgb)] = &[
@@ -305,8 +329,10 @@ fn listen_for_quit(shared: Handle) {
     let ev = ev as isize;
     std::thread::spawn(move || {
         if unsafe { WaitForSingleObject(ev as HANDLE, INFINITE) } == 0 {
+            crate::log::line("quit (replaced by another Lumora starting with --takeover)");
             shared.lock().save_now();
             crate::fans::shutdown();
+            crate::power::shutdown();
             crate::overlay::shutdown();
             crate::sensors::stop_overlay_trace();
             std::process::exit(0);
@@ -346,6 +372,13 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
         "Performance overlay".to_string()
     };
     let overlay_item = MenuItem::new(overlay_label, true, None);
+    let mic_label = if crate::toast::mic_hotkey_registered() {
+        format!("Mute / unmute mic\t{}", crate::toast::MIC_HOTKEY_LABEL)
+    } else {
+        "Mute / unmute mic".to_string()
+    };
+    let mic_item = MenuItem::new(mic_label, true, None);
+    let mic_id = mic_item.id().clone();
     // muda flips the check mark itself on click; the handler copies that state
     // into the config, and `sync_lights_off` follows changes made in Settings.
     let lights_off_initial = shared.lock().config.lights_off_in_games;
@@ -359,6 +392,7 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
         &colors,
         &effects,
         &overlay_item,
+        &mic_item,
         &lights_off_item,
         &PredefinedMenuItem::separator(),
         &quit,
@@ -392,6 +426,8 @@ pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> 
                 s.update(|cfg| cfg.lights_off_in_games = !cfg.lights_off_in_games);
                 s.save_now();
                 ctx.request_repaint();
+            } else if e.id == mic_id {
+                crate::audio::send(crate::audio::Command::ToggleMicMute);
             } else if e.id == overlay_id {
                 let mut s = shared.lock();
                 s.update(|cfg| cfg.overlay.enabled = !cfg.overlay.enabled);

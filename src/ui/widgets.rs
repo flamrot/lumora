@@ -39,9 +39,27 @@ pub fn column_width(ui: &Ui, columns: usize) -> f32 {
     (ui.available_width() - (columns - 1) as f32 * gap) / columns as f32
 }
 
-pub fn scene_chip(ui: &mut Ui, label: &str, selected: bool, colors: &[Rgb]) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(120.0, 30.0), Sense::click());
-    response.widget_info(|| {
+pub fn scene_chip(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    colors: &[Rgb],
+) -> (Response, Response) {
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), TEXT)
+        .size()
+        .x
+        .ceil();
+    let (_, rect) = ui.allocate_space(vec2((text_width + 40.0).min(150.0), 24.0));
+    let split = rect.right() - 16.0;
+    let apply_rect = Rect::from_min_max(rect.min, pos2(split, rect.bottom()));
+    let options_rect = Rect::from_min_max(pos2(split, rect.top()), rect.max);
+    let id = ui.make_persistent_id(("scene", label));
+    let apply = ui.interact(apply_rect, id, Sense::click());
+    // Keep the menu hit area reserved so revealing it never moves the chips.
+    let options = ui.interact(options_rect, id.with("options"), Sense::click());
+    apply.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::SelectableLabel,
             ui.is_enabled(),
@@ -49,18 +67,33 @@ pub fn scene_chip(ui: &mut Ui, label: &str, selected: bool, colors: &[Rgb]) -> R
             label,
         )
     });
+    let options_label = format!("Options for {label}");
+    options
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &options_label));
     if ui.is_rect_visible(rect) {
-        button_surface(ui, &response, rect, selected);
+        let surface_response = if options.hovered() { &options } else { &apply };
+        button_surface(ui, surface_response, rect, selected);
         let swatch =
-            Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(26.0, 12.0));
+            Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(12.0, 10.0));
         scene_swatch(ui, swatch, colors, 3);
         let text_rect = Rect::from_min_max(
-            pos2(swatch.right() + 7.0, rect.top()),
-            rect.right_bottom() - vec2(8.0, 0.0),
+            pos2(swatch.right() + 5.0, rect.top()),
+            apply_rect.right_bottom(),
         );
         paint_label(ui, text_rect, label, TEXT, Align2::LEFT_CENTER);
+        if apply.hovered() || options.hovered() || apply.has_focus() || options.has_focus() {
+            let color = if options.hovered() || options.has_focus() {
+                ACCENT
+            } else {
+                MUTED
+            };
+            paint_label(ui, options_rect, "…", color, Align2::CENTER_CENTER);
+        }
     }
-    response.on_hover_text(label)
+    (
+        apply.on_hover_text(label),
+        options.on_hover_text(options_label),
+    )
 }
 
 pub fn scene_tile(
@@ -392,7 +425,14 @@ fn paint_label(ui: &Ui, rect: Rect, label: &str, color: Color32, align: Align2) 
     paint_label_sized(ui, rect, label, color, align, 12.0);
 }
 
-fn paint_label_sized(ui: &Ui, rect: Rect, label: &str, color: Color32, align: Align2, size: f32) {
+pub(super) fn paint_label_sized(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    color: Color32,
+    align: Align2,
+    size: f32,
+) {
     if rect.width() <= 0.0 {
         return;
     }
@@ -409,7 +449,7 @@ fn paint_label_sized(ui: &Ui, rect: Rect, label: &str, color: Color32, align: Al
         .galley(position, galley, color);
 }
 
-fn button_surface(ui: &Ui, response: &Response, rect: Rect, selected: bool) {
+pub(super) fn button_surface(ui: &Ui, response: &Response, rect: Rect, selected: bool) {
     let hovered = response.hovered();
     let focused = response.has_focus() || response.is_pointer_button_down_on();
     let (fill, stroke) = if selected {

@@ -1,5 +1,7 @@
 use eframe::egui::{self, Color32, FontId, Margin, RichText, Stroke, TextStyle, Ui};
 
+pub mod audio;
+mod power;
 pub mod scenes;
 pub mod settings;
 pub mod setup;

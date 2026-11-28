@@ -36,6 +36,9 @@ pub struct Config {
     /// The scene last chosen, so it stays selected even when another saved
     /// scene looks the same. Only shown while the lighting still matches it.
     pub active_scene: Option<String>,
+    /// Switch to the Performance power mode while a fullscreen game is in
+    /// front, and back afterwards.
+    pub performance_while_gaming: bool,
 }
 
 /// A saved lighting look: everything that decides the colours.
@@ -106,6 +109,7 @@ impl Default for Config {
             game_scene: None,
             setup_done: false,
             active_scene: None,
+            performance_while_gaming: false,
         }
     }
 }

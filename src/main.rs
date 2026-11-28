@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod audio;
 mod autostart;
 mod config;
 mod devices;
@@ -13,9 +14,11 @@ mod icon_art;
 mod log;
 mod overlay;
 mod pawnio;
+mod power;
 mod sensors;
 mod shared;
 mod smbus;
+mod toast;
 mod tray;
 mod ui;
 mod worker;
@@ -152,6 +155,73 @@ fn main() -> anyhow::Result<()> {
     //   lumora --list
     //   lumora --set ff0000
     match args.first().map(String::as_str) {
+        Some("--power") => {
+            // `lumora --power [saver|balanced|performance]`: show or set the mode.
+            if let Some(m) = args.get(1) {
+                let mode = match m.as_str() {
+                    "saver" => power::Mode::Saver,
+                    "balanced" => power::Mode::Balanced,
+                    "performance" => power::Mode::Performance,
+                    _ => anyhow::bail!("usage: lumora --power [saver|balanced|performance]"),
+                };
+                anyhow::ensure!(power::set(mode), "Windows refused the power plan change");
+            }
+            let s = power::current();
+            println!(
+                "mode: {}  (plan: {})",
+                s.mode.map_or("custom plan", |m| m.label()),
+                s.plan_name
+            );
+            return Ok(());
+        }
+        Some("--audio") => {
+            // `lumora --audio`: list output/input devices and apps with sound.
+            audio::spawn();
+            audio::watch(true);
+            let mut snap = None;
+            for _ in 0..25 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                snap = audio::latest();
+                if snap.is_some() {
+                    break;
+                }
+            }
+            let snap = snap.ok_or_else(|| anyhow::anyhow!("audio didn't respond within 5 s"))?;
+            if let Some(e) = &snap.error {
+                anyhow::bail!("audio unavailable: {e}");
+            }
+            for (title, list) in [("Outputs", &snap.outputs), ("Inputs", &snap.inputs)] {
+                println!("{title}:");
+                for d in list.iter() {
+                    println!(
+                        "  {} {:<45} {:>3.0}%{}",
+                        if d.is_default { "*" } else { " " },
+                        d.name,
+                        d.volume * 100.0,
+                        if d.muted { " (muted)" } else { "" }
+                    );
+                }
+            }
+            let name_of = |id: &Option<String>, list: &[audio::Device]| {
+                id.as_ref().map(|id| list.iter().find(|d| &d.id == id).map_or(id.clone(), |d| d.name.clone()))
+            };
+            println!("Apps (per-app devices {}):", if snap.routing_available { "available" } else { "unavailable" });
+            for a in &snap.apps {
+                println!(
+                    "  {:<28} {:<18} vol {:>3.0}%{}{}{} peak {:.2}{}{}",
+                    a.name,
+                    a.key,
+                    a.volume * 100.0,
+                    if a.muted { " muted" } else { "" },
+                    if a.active { " playing" } else { "" },
+                    if a.uses_mic { " mic" } else { "" },
+                    a.peak,
+                    name_of(&a.output, &snap.outputs).map(|n| format!(" -> {n}")).unwrap_or_default(),
+                    name_of(&a.input, &snap.inputs).map(|n| format!(" mic: {n}")).unwrap_or_default(),
+                );
+            }
+            return Ok(());
+        }
         Some("--sensors") => {
             // Print a few sensor snapshots (CPU temp/clocks need admin).
             // Own session name, so it never touches the app's overlay session.
@@ -596,9 +666,42 @@ fn main() -> anyhow::Result<()> {
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
         return Ok(());
     }
+    let start_hidden = args.iter().any(|a| a == "--tray");
+    // Opened by hand (a shortcut or the exe) while "Start with Windows" is on
+    // but nothing is running: start the installed administrator copy instead,
+    // so RAM, fans and CPU temperature work, and show its window.
+    // Only when the installed copy is this same build: a newer exe must not
+    // quietly start an older installed one.
+    let same_build = || {
+        let installed = autostart::install_dir().ok().map(|d| d.join("lumora.exe"));
+        match (std::env::current_exe(), installed) {
+            (Ok(me), Some(inst)) => {
+                me == inst || matches!((std::fs::read(&me), std::fs::read(&inst)), (Ok(a), Ok(b)) if a == b)
+            }
+            _ => false,
+        }
+    };
+    if !takeover && !tray::instance_running() && !autostart::is_elevated() && autostart::is_enabled() && same_build() {
+        if autostart::run_task_now().is_ok() {
+            for _ in 0..100 {
+                if tray::instance_running() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if tray::instance_running() {
+                if !start_hidden {
+                    tray::ask_running_to_show(100);
+                }
+                return Ok(());
+            }
+        }
+        // The task didn't start: run this copy (with fewer features).
+    }
     if !tray::claim_single_instance(takeover) {
         return Ok(());
     }
+    log::init();
     autostart::migrate_legacy();
     // Fans first: if an earlier run was killed while controlling fans, hand
     // them back to the BIOS before anything else; then start the controller.
@@ -610,17 +713,26 @@ fn main() -> anyhow::Result<()> {
         // thread then restores after unwinding; leftovers are recovered from
         // the journal on the next start).
         fans::shutdown_from_panic();
+        log::line(&format!("PANIC: {info}"));
         default_hook(info);
     }));
-    log::init();
     log::line(&format!("settings folder: {:?}", config::app_dir()));
     let startup = config::Config::load();
     log::line(&format!("loaded: ram_kit {:?}, overlay.enabled {}", startup.ram_kit, startup.overlay.enabled));
     fans::spawn(startup.fan_control.clone());
     // The performance overlay runs on its own thread (Ctrl+Shift+F9 toggles it).
     overlay::spawn(startup.overlay);
-
-    let start_hidden = args.iter().any(|a| a == "--tray");
+    audio::spawn();
+    power::recover();
+    power::set_game_switch(startup.performance_while_gaming);
+    // Mic hotkey (Ctrl+Shift+F10) and its on-screen "Mic muted" notice.
+    toast::spawn();
+    audio::on_mic_toggled(|muted, all_ok| match (muted, all_ok) {
+        (true, true) => toast::show("Mic muted", (255, 107, 107)),
+        (false, true) => toast::show("Mic on", (6, 214, 160)),
+        // A mic didn't take the change: don't claim either state.
+        _ => toast::show("Mic: couldn't change", (255, 209, 102)),
+    });
     let icon = eframe::egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Lumora")
@@ -640,9 +752,11 @@ fn main() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))),
     );
+    log::line(&format!("window closed; exiting ({:?})", result.as_ref().err()));
     // Every exit path (also closing the window when there's no tray icon)
     // must hand fans back and stop the machine-wide frame trace.
     fans::shutdown();
+    power::shutdown();
     overlay::shutdown();
     sensors::stop_overlay_trace();
     result.map_err(|e| anyhow::anyhow!("UI failed: {e}"))

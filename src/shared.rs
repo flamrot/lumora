@@ -39,6 +39,7 @@ impl Shared {
         if self.config.fan_control != fans_before {
             crate::fans::apply(self.config.fan_control.clone());
         }
+        crate::power::set_game_switch(self.config.performance_while_gaming);
         self.dirty_since.get_or_insert_with(Instant::now);
     }
 

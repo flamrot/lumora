@@ -5,8 +5,8 @@ use crate::sensors::{Snapshot, INTERVAL};
 use crate::shared::Handle;
 use crate::tray::{self, Window};
 use crate::ui::{
-    self, scenes, settings, setup, system, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE, TEXT,
-    WARNING,
+    self, audio, scenes, settings, setup, system, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE,
+    TEXT, WARNING,
 };
 use crate::worker::{self, DeviceMeta, Event};
 use eframe::egui::{self, vec2, Align, Button, Frame, Layout, Margin, RichText, Ui};
@@ -25,6 +25,7 @@ enum ErrorSource {
 enum View {
     Lighting,
     System,
+    Audio,
     Settings,
 }
 
@@ -47,6 +48,7 @@ pub struct LumoraApp {
     scenes: scenes::ScenesPanel,
     sensors: LiveSensors,
     system: system::SystemPanel,
+    audio: audio::AudioPanel,
 }
 
 impl LumoraApp {
@@ -90,6 +92,7 @@ impl LumoraApp {
             scenes: scenes::ScenesPanel::default(),
             sensors: LiveSensors::new(),
             system: system::SystemPanel::default(),
+            audio: audio::AudioPanel::default(),
         }
     }
 
@@ -142,7 +145,11 @@ impl LumoraApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    for (view, label) in [(View::Lighting, "Lighting"), (View::System, "System")] {
+                    for (view, label) in [
+                        (View::Lighting, "Lighting"),
+                        (View::System, "System"),
+                        (View::Audio, "Audio"),
+                    ] {
                         self.nav_button(ui, view, label);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -679,6 +686,15 @@ impl eframe::App for LumoraApp {
         // (egui may run several passes before that), so a --tray start
         // hides it as soon as Windows reports it visible.
         let hiding_on_start = self.hide_pending;
+        if self.hide_pending && tray::take_early_show_request() {
+            // Another launch handed over to us during startup and asked for
+            // the window: skip the startup hide, just bring it on-screen.
+            let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
+            let pos = ((monitor - egui::vec2(520.0, 680.0)) / 2.0).max(egui::Vec2::ZERO);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
+            self.hide_pending = false;
+            self.window.show(ctx);
+        }
         if self.hide_pending {
             if self.window.is_visible() {
                 // Through winit, so its own visibility state stays in sync.
@@ -696,7 +712,8 @@ impl eframe::App for LumoraApp {
         }
 
         // Closing the window hides it to the tray; Quit is in the tray menu.
-        if ctx.input(|i| i.viewport().close_requested()) && tray::is_active() {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && tray::is_active() {
             self.system.finish_fan_name(ctx, &self.shared);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.sensors.stop();
@@ -723,6 +740,9 @@ impl eframe::App for LumoraApp {
         // in the same frame. A queued startup hide has yet to reach the OS.
         let system_active =
             !needs_setup && self.view == View::System && animate && !hiding_on_start;
+        let audio_active =
+            !needs_setup && self.view == View::Audio && animate && !hiding_on_start && !closing;
+        self.audio.watch(audio_active);
         let sensors_active = system_active || setup_step == Some(setup::Step::Gear);
         let snapshot = if sensors_active {
             self.sensors.start();
@@ -757,6 +777,7 @@ impl eframe::App for LumoraApp {
                         .id_salt(match self.view {
                             View::Lighting => "lighting",
                             View::System => "system",
+                            View::Audio => "audio",
                             View::Settings => "settings",
                         })
                         .auto_shrink([false, false])
@@ -768,6 +789,12 @@ impl eframe::App for LumoraApp {
                                 View::System => {
                                     if let Some(snapshot) = &snapshot {
                                         self.system.show(ui, snapshot, &cfg, &self.shared);
+                                    }
+                                    return;
+                                }
+                                View::Audio => {
+                                    if audio_active {
+                                        self.audio.show(ui);
                                     }
                                     return;
                                 }
@@ -825,6 +852,8 @@ impl eframe::App for LumoraApp {
         }
         ctx.request_repaint_after(if sensors_active {
             INTERVAL
+        } else if audio_active {
+            Duration::from_millis(100)
         } else {
             Duration::from_millis(250)
         });
