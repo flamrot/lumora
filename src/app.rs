@@ -58,6 +58,8 @@ pub struct LumoraApp {
     autostart: bool,
     view: View,
     shots: Shots,
+    /// Minimized last frame (memory is trimmed once on minimize).
+    was_minimized: bool,
     setup_step: Option<setup::Step>,
     scenes: scenes::ScenesPanel,
     sensors: LiveSensors,
@@ -103,6 +105,7 @@ impl LumoraApp {
             autostart: autostart::any_enabled(),
             view: View::Lighting,
             shots: Shots::default(),
+            was_minimized: false,
             setup_step: None,
             scenes: scenes::ScenesPanel::default(),
             sensors: LiveSensors::new(),
@@ -785,6 +788,7 @@ impl eframe::App for LumoraApp {
                 let pos = ((monitor - egui::vec2(520.0, 680.0)) / 2.0).max(egui::Vec2::ZERO);
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
                 self.hide_pending = false;
+                tray::trim_memory_soon();
             } else {
                 ctx.request_repaint();
             }
@@ -802,6 +806,10 @@ impl eframe::App for LumoraApp {
         let mut cfg = self.shared.lock().config.clone();
         let time = self.epoch.elapsed().as_secs_f32();
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized && !self.was_minimized {
+            tray::trim_memory_soon();
+        }
+        self.was_minimized = minimized;
         let animate = !minimized && !hiding_on_start && !closing && self.window.is_visible();
 
         let needs_setup =

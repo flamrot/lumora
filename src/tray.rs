@@ -193,7 +193,21 @@ impl Window {
         if self.hwnd != 0 {
             unsafe { ShowWindow(self.hwnd as _, SW_HIDE) };
         }
+        trim_memory_soon();
     }
+}
+
+/// Hand idle memory back to Windows a moment after the window goes to the
+/// tray (once the last frame and the sensor/audio feeds have wound down).
+/// Pages that are needed again come back on their own.
+pub fn trim_memory_soon() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    });
 }
 
 /// Is a Lumora window/tray instance running? (CLI writes would be
