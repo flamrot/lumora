@@ -1,4 +1,4 @@
-use super::{section_heading, selectable_button, widgets, ERROR};
+use super::{selectable_button, widgets, ERROR, MUTED};
 use crate::config::{Config, Scene};
 use crate::devices::Rgb;
 use crate::effects::EffectKind;
@@ -24,7 +24,7 @@ enum Edit {
 impl ScenesPanel {
     pub fn show(&mut self, ui: &mut Ui, cfg: &mut Config, shared: &Handle, devices: &[DeviceMeta]) {
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 7.0);
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding.y = 2.0;
             let focus_editor = chips(ui, cfg, shared, devices, &mut self.edit);
@@ -142,25 +142,8 @@ fn chips(
     let current = cfg.current_scene();
     let mut apply = None;
     let mut focus_editor = false;
-    ui.horizontal_wrapped(|ui| {
-        section_heading(ui, "Scenes");
-        for scene in &cfg.scenes {
-            let (chip, options) = widgets::scene_chip(
-                ui,
-                &scene.name,
-                current == Some(&scene.name),
-                &preview(scene, devices),
-            );
-            if chip.clicked() {
-                apply = Some(scene.name.as_str());
-            }
-            if let Some(action) = scene_menu(ui, chip, options, &scene.name) {
-                focus_editor = matches!(action, Edit::Rename { .. });
-                *edit = Some(action);
-            }
-        }
-
-        let save = ui.add_enabled(edit.is_none(), Button::new("+").min_size(vec2(24.0, 24.0)));
+    super::section_strip(ui, "Scenes", |ui| {
+        let save = ui.add_enabled(edit.is_none(), Button::new("+").min_size(vec2(26.0, 22.0)));
         save.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, save.enabled(), "Save current as scene")
         });
@@ -169,6 +152,28 @@ fn chips(
             focus_editor = true;
         }
     });
+    let columns = widgets::fit_columns(ui, 65.0, 5);
+    let width = widgets::column_width(ui, columns);
+    for row in cfg.scenes.chunks(columns) {
+        ui.horizontal(|ui| {
+            for scene in row {
+                let (chip, options) = widgets::scene_chip(
+                    ui,
+                    width,
+                    &scene.name,
+                    current == Some(&scene.name),
+                    &preview(scene, devices),
+                );
+                if chip.clicked() {
+                    apply = Some(scene.name.as_str());
+                }
+                if let Some(action) = scene_menu(ui, chip, options, &scene.name) {
+                    focus_editor = matches!(action, Edit::Rename { .. });
+                    *edit = Some(action);
+                }
+            }
+        });
+    }
     if let Some(updated) = apply_scene(shared, apply) {
         *cfg = updated;
     }
@@ -217,7 +222,7 @@ pub fn pick(ui: &mut Ui, cfg: &mut Config, shared: &Handle, devices: &[DeviceMet
     let current = cfg.current_scene();
     let mut apply = None;
     if cfg.scenes.is_empty() {
-        ui.weak("No saved scenes. You can save a look in Lighting.");
+        ui.label(RichText::new("No saved scenes. You can save a look in Lighting.").color(MUTED));
     }
     for row in cfg.scenes.chunks(columns) {
         ui.horizontal(|ui| {
@@ -314,7 +319,7 @@ enum Gaming {
 fn gaming(ui: &mut Ui, cfg: &mut Config, shared: &Handle) {
     ui.horizontal(|ui| {
         let label = ui
-            .label("In games:")
+            .label(RichText::new("In games").color(MUTED))
             .on_hover_text("While a game is fullscreen");
         gaming_selector(ui, cfg, shared, label.id);
     });
@@ -334,7 +339,7 @@ fn gaming_selector(ui: &mut Ui, cfg: &mut Config, shared: &Handle, label: egui::
         Gaming::Scene(name) => format!("Scene: {name}"),
     };
     let mut choice = None;
-    let width = ui.available_width().min(220.0);
+    let width = ui.available_width().min(176.0);
     let size = vec2(width, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
         egui::ComboBox::from_id_salt("gaming_lighting")

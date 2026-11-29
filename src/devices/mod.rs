@@ -2,6 +2,8 @@
 //! implements [`RgbDevice`] and is discovered through [`discover_all`].
 
 pub mod ene_ram;
+pub mod hid_descriptor;
+pub mod lamparray;
 pub mod logitech;
 pub mod msi;
 pub mod patriot_viper;
@@ -90,6 +92,21 @@ pub fn discover_all(ram_kit: crate::config::RamKit) -> (Vec<Box<dyn RgbDevice>>,
                 Ok(found) => devices.extend(found),
                 Err(e) => warnings.push(format!("Logitech: {e:#}")),
             }
+            // Windows Dynamic Lighting devices, except ones a dedicated
+            // backend above already drives (ids are "brand:vid:pid[:serial]").
+            let skip: Vec<(u16, u16)> = devices
+                .iter()
+                .filter_map(|d| {
+                    let id = d.id();
+                    let mut parts = id.split(':').skip(1);
+                    let vid = u16::from_str_radix(parts.next()?, 16).ok()?;
+                    let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
+                    Some((vid, pid))
+                })
+                .collect();
+            let (found, warns) = lamparray::discover(&api, &skip);
+            devices.extend(found);
+            warnings.extend(warns);
         }
         Err(e) => warnings.push(format!("HID init failed: {e:#}")),
     }

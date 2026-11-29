@@ -1,4 +1,6 @@
-use super::{card, panel, section_heading, ACCENT, BORDER, ERROR, INSET, MUTED, TEXT, WARNING};
+use super::{
+    self as desk, card, section_heading, ACCENT, BORDER, ERROR, INSET, MUTED, TEXT, WARNING,
+};
 use crate::config::Config;
 use crate::fans::{self, FanProfile, FanSetting, TempSource, MIN_DUTY};
 use crate::sensors::Snapshot;
@@ -99,6 +101,7 @@ impl SystemPanel {
             self.gpu(ui, snapshot);
         }
 
+        section_heading(ui, "RAM");
         card().show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 0.0;
             reading(
@@ -128,18 +131,18 @@ impl SystemPanel {
     }
 
     fn cpu(&self, ui: &mut Ui, s: &Snapshot) {
+        section_heading(ui, "CPU");
         card().show(ui, |ui| {
             let spacing = ui.spacing_mut();
             spacing.interact_size.y = 0.0;
             spacing.item_spacing.y = 6.0;
-            section_heading(ui, "CPU");
+            temperature_readout(ui, s.cpu_temp);
             reading(ui, "Usage", value(s.cpu_usage, |v| format!("{v:.0}%")));
             reading(
                 ui,
                 "Max core",
                 value(s.cpu_usage_max_core, |v| format!("{v:.0}%")),
             );
-            reading(ui, "Temperature", value(s.cpu_temp, temperature));
             reading(
                 ui,
                 "Avg clock",
@@ -155,13 +158,13 @@ impl SystemPanel {
     }
 
     fn gpu(&self, ui: &mut Ui, s: &Snapshot) {
+        section_heading(ui, "GPU");
         card().show(ui, |ui| {
             let spacing = ui.spacing_mut();
             spacing.interact_size.y = 0.0;
             spacing.item_spacing.y = 6.0;
-            section_heading(ui, "GPU");
+            temperature_readout(ui, s.gpu_temp);
             reading(ui, "Usage", value(s.gpu_usage, |v| format!("{v:.0}%")));
-            reading(ui, "Temperature", value(s.gpu_temp, temperature));
             reading(ui, "Hotspot", value(s.gpu_hotspot, temperature));
             reading(ui, "Clock", value(s.gpu_clock_mhz, |v| format!("{v} MHz")));
             reading(ui, "VRAM", memory(s.vram_used_gb, s.vram_total_gb));
@@ -242,32 +245,23 @@ impl SystemPanel {
                 ui.label(RichText::new("No temperature samples").small().color(MUTED));
                 return;
             };
-            ui.label(
-                RichText::new(format!("Low {}", temperature(lo)))
-                    .small()
-                    .color(MUTED),
-            );
+            ui.label(desk::numeric(format!("Low {}", temperature(lo)), 12.0).color(MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("High {}", temperature(hi)))
-                        .small()
-                        .color(MUTED),
-                );
+                ui.label(desk::numeric(format!("High {}", temperature(hi)), 12.0).color(MUTED));
             });
         });
     }
 
     fn fans(&mut self, ui: &mut Ui, snapshot: &Snapshot, cfg: &Config, shared: &Handle) {
+        section_heading(ui, "Fans");
         let status = fans::status();
         let mut editor = None;
         let mut next_edit = None;
         card().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.set_min_width(ui.available_width());
-            section_heading(ui, "Fans");
             if status.critical || status.error.is_some() {
-                panel(INSET, egui::Margin::symmetric(8, 6))
-                    .corner_radius(6)
+                card().fill(INSET)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         if status.critical {
@@ -284,12 +278,10 @@ impl SystemPanel {
                     });
             }
             ui.label(
-                RichText::new(format!(
-                    "Profiles follow a temperature curve and never go below {MIN_DUTY} %. Lumora hands fans back to the BIOS if temperatures can't be read, if a fan stops, and when it quits. Leave pump headers on BIOS."
-                ))
-                .small()
-                .color(MUTED),
-            );
+                RichText::new(format!("Fan curves use at least {MIN_DUTY}%. Leave pumps on BIOS."))
+                    .small()
+                    .color(MUTED),
+            ).on_hover_text("Lumora hands fans back to the BIOS if temperatures can't be read, if a fan stops, and when it quits.");
             ui.checkbox(&mut self.show_disconnected, "Show disconnected fans");
             let any_configured =
                 cfg.fan_control.values().any(|s| s.profile != FanProfile::Bios);
@@ -336,7 +328,7 @@ impl SystemPanel {
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.weak("Fan");
+                ui.label(RichText::new("FAN").font(desk::label_font(12.0)).color(MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     fan_cell(ui, DUTY_WIDTH, RichText::new("Duty").small().color(MUTED))
                         .on_hover_text("PWM duty requested by the BIOS or applied by Lumora");
@@ -347,12 +339,7 @@ impl SystemPanel {
                 let missing = *missing;
                 let number = fan.index + 1;
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{number}"))
-                            .small()
-                            .monospace()
-                            .color(MUTED),
-                    );
+                    fan_cell(ui, 26.0, desk::numeric(format!("#{number}"), 12.0).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(duty) = status.controlled.get(&fan.index) {
                             ui.with_layout(Layout::top_down(Align::Max), |ui| {
@@ -360,7 +347,7 @@ impl SystemPanel {
                                 fan_cell(
                                     ui,
                                     DUTY_WIDTH,
-                                    RichText::new(format!("{duty}%")).small().monospace(),
+                                    desk::numeric(format!("{duty}%"), 13.0),
                                 );
                                 fan_cell(
                                     ui,
@@ -370,15 +357,13 @@ impl SystemPanel {
                             });
                         } else {
                             let duty = value(fan.duty, |v| format!("{v}%"));
-                            fan_cell(ui, DUTY_WIDTH, RichText::new(duty).small().monospace())
+                            fan_cell(ui, DUTY_WIDTH, desk::numeric(duty, 13.0))
                                 .on_hover_text(DUTY_TOOLTIP);
                         }
                         fan_cell(
                             ui,
                             76.0,
-                            RichText::new(if missing { "— RPM".to_string() } else { format!("{} RPM", fan.rpm) })
-                                .small()
-                                .monospace(),
+                            desk::numeric(if missing { "— RPM".to_string() } else { format!("{} RPM", fan.rpm) }, 13.0),
                         );
 
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -467,7 +452,8 @@ fn fan_controls(ui: &mut Ui, index: usize, current: FanSetting) -> Option<FanSet
     let mut setting = current;
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(("fan_profile", index))
-            .width(110.0)
+            .width(130.0)
+            .truncate()
             .selected_text(RichText::new(setting.profile.label()).small())
             .show_ui(ui, |ui| {
                 for profile in FanProfile::ALL {
@@ -479,7 +465,8 @@ fn fan_controls(ui: &mut Ui, index: usize, current: FanSetting) -> Option<FanSet
 
         if setting.profile != FanProfile::Bios {
             egui::ComboBox::from_id_salt(("fan_temp_source", index))
-                .width(110.0)
+                .width(130.0)
+                .truncate()
                 .selected_text(
                     RichText::new(format!("Follows: {}", setting.source.label())).small(),
                 )
@@ -554,11 +541,52 @@ fn temperature(value: f32) -> String {
     format!("{value:.0} °C")
 }
 
+fn temperature_readout(ui: &mut Ui, value: Option<f32>) {
+    ui.horizontal(|ui| {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+        let painter = ui.painter_at(rect);
+        let reading = value
+            .filter(|v| v.is_finite())
+            .map_or_else(|| "–".to_owned(), |v| format!("{v:.0}"));
+        let color = if value.is_some_and(|v| v >= 80.0) {
+            desk::temperature_color(value)
+        } else {
+            TEXT
+        };
+        let digits =
+            painter.layout_job(desk::numeric_job(ui, &reading, desk::display(34.0), color));
+        painter.galley(
+            egui::Align2::LEFT_CENTER
+                .align_size_within_rect(digits.size(), rect)
+                .min,
+            digits,
+            color,
+        );
+        painter.text(
+            rect.left_center() + vec2(55.0, 4.0),
+            egui::Align2::LEFT_CENTER,
+            "°C",
+            desk::label_font(15.0),
+            MUTED,
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Label,
+                true,
+                format!("Temperature {reading} °C"),
+            )
+        });
+        response.on_hover_text("Temperature");
+    });
+}
+
 fn reading(ui: &mut Ui, label: &str, value: String) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).small().color(MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).small().monospace());
+            let value = desk::numeric_job(ui, &value, desk::label_font(14.0), TEXT);
+            ui.add(egui::Label::new(value).truncate());
         });
     });
 }

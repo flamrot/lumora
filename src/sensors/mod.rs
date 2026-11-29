@@ -17,18 +17,23 @@ pub const INTERVAL: Duration = Duration::from_millis(500);
 /// ETW names are machine-wide while the single-instance mutex is per logon
 /// session, so the name includes the Windows session id.
 pub fn overlay_session() -> String {
+    fps_session("FPS")
+}
+
+fn fps_session(stream: &str) -> String {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     let mut sid = 0u32;
     unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
-    format!("Lumora-FPS-s{sid}")
+    format!("Lumora-{stream}-s{sid}")
 }
 
-/// Stop the overlay's frame trace. Call before process::exit: ETW sessions
+/// Stop the app's frame traces. Call before process::exit: ETW sessions
 /// outlive their process and exit() skips destructors.
 pub fn stop_overlay_trace() {
     // First make sure no start is pending or can begin, then stop by name.
     fps_etw::forbid_new_sessions();
     fps_etw::stop_session(&overlay_session());
+    fps_etw::stop_session(&fps_session("Scorebug"));
 }
 
 /// FPS low/high are computed over this window.
@@ -146,6 +151,10 @@ impl Sampler {
     }
 
     pub fn sample(&mut self) -> Snapshot {
+        self.sample_with_fans(true)
+    }
+
+    fn sample_with_fans(&mut self, with_fans: bool) -> Snapshot {
         let c = self.cpu.sample();
         let g = self.gpu.as_mut().map(|g| g.sample()).unwrap_or_default();
         let mem = memory();
@@ -205,7 +214,11 @@ impl Sampler {
             vram_total_gb: g.vram_total_mb.map(|v| v as f32 / 1024.0),
             ram_used_gb: mem.map(|m| m.0),
             ram_total_gb: mem.map(|m| m.1),
-            fans: self.superio.as_ref().map(|s| s.fans()).unwrap_or_default(),
+            fans: if with_fans {
+                self.superio.as_ref().map(|s| s.fans()).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             warnings: self.warnings.clone(),
             taken_at: Some(Instant::now()),
         }

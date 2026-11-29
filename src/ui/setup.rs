@@ -1,6 +1,6 @@
 use super::{
-    panel, selectable_button, settings, widgets, ACCENT, BACKGROUND, BORDER, INSET, MUTED,
-    SELECTED, SURFACE, TEXT,
+    self as desk, panel, selectable_button, settings, widgets, ACCENT, BACKGROUND, INSET, MUTED,
+    MUTED_ON_TILE, RAISED, SURFACE, TEXT, WARNING,
 };
 use crate::config::RamKit;
 use crate::sensors::Snapshot;
@@ -64,18 +64,10 @@ impl Step {
                 });
             });
 
-        let (title, subtitle, body_height) = match self {
-            Self::Gear => (
-                "Your gear",
-                "Lumora checks which lights it can control.",
-                340.0,
-            ),
-            Self::Look => (
-                "Pick a look",
-                "Tap a scene to try it on your lights.",
-                388.0,
-            ),
-            Self::Extras => ("Extras", "Turn on what you want.", 268.0),
+        let title = match self {
+            Self::Gear => "Your gear",
+            Self::Look => "Pick a look",
+            Self::Extras => "Extras",
         };
         egui::CentralPanel::default()
             .frame(panel(BACKGROUND, Margin::symmetric(24, 24)))
@@ -90,24 +82,27 @@ impl Step {
                         ui.set_width((ui.available_width() - gutter).max(0.0));
                         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                         ui.horizontal(|ui| {
-                            for i in 0..Self::ALL.len() {
-                                let rect = ui.allocate_space(vec2(21.0, 4.0)).1;
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2,
-                                    if i <= index { ACCENT } else { BORDER },
+                            let width = widgets::column_width(ui, Self::ALL.len());
+                            for (i, name) in ["GEAR", "LOOK", "EXTRAS"].into_iter().enumerate() {
+                                let rect = ui.allocate_space(vec2(width, 36.0)).1;
+                                let fill = if i == index { desk::SELECTED } else { SURFACE };
+                                desk::plate(ui.painter(), rect, fill, Stroke::NONE);
+                                ui.painter_at(rect).text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    name,
+                                    desk::label_font(15.0),
+                                    if i == index { TEXT } else { MUTED },
                                 );
                             }
+                        });
+                        ui.add_space(10.0);
+                        desk::section_strip(ui, title, |ui| {
                             ui.label(
-                                RichText::new(format!("{} / {}", index + 1, Self::ALL.len()))
-                                    .small()
+                                desk::numeric(format!("{} / {}", index + 1, Self::ALL.len()), 13.0)
                                     .color(MUTED),
                             );
                         });
-                        ui.heading(RichText::new(title).size(36.0).strong());
-                        ui.label(RichText::new(subtitle).color(MUTED));
-                        let space = (ui.available_height() - body_height) * 0.42;
-                        ui.add_space(space.clamp(8.0, 90.0));
                         content(ui);
                     });
             });
@@ -132,13 +127,7 @@ pub fn gear(
 ) -> (bool, Option<RamKit>) {
     if devices.is_empty() {
         let rect = ui.allocate_space(vec2(ui.available_width(), 116.0)).1;
-        ui.painter().rect(
-            rect,
-            10,
-            SURFACE,
-            Stroke::new(1.0_f32, BORDER),
-            StrokeKind::Inside,
-        );
+        desk::plate(ui.painter(), rect, SURFACE, Stroke::NONE);
         let message = if scanning {
             "Looking for lights…"
         } else {
@@ -170,16 +159,20 @@ pub fn gear(
 
     let rescan = ui
         .horizontal(|ui| {
-            ui.label(RichText::new(monitored(snapshot)).color(MUTED));
+            ui.add(
+                egui::Label::new(desk::numeric(monitored(snapshot), 14.0).color(MUTED)).truncate(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if scanning { "Scanning…" } else { "Rescan" };
-                ui.add_enabled(!scanning, Button::new(label).min_size(vec2(84.0, 30.0)))
+                ui.add_enabled(!scanning, Button::new(label).min_size(vec2(92.0, 30.0)))
                     .clicked()
             })
             .inner
         })
         .inner;
-    let kit = if kit == RamKit::PatriotViperSteel || devices.iter().any(|d| d.id.starts_with("patriot:")) {
+    let kit = if kit == RamKit::PatriotViperSteel
+        || devices.iter().any(|d| d.id.starts_with("patriot:"))
+    {
         ui.horizontal(|ui| settings::ram_kit(ui, kit)).inner
     } else {
         None
@@ -188,7 +181,7 @@ pub fn gear(
         ui.label(
             RichText::new("Some lights need attention. See Lighting after setup.")
                 .small()
-                .color(MUTED),
+                .color(WARNING),
         );
     }
     (rescan, kit)
@@ -223,18 +216,17 @@ fn monitored(snapshot: Option<&Snapshot>) -> String {
 fn device_tile(ui: &mut Ui, device: &DeviceMeta, width: f32) {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 116.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        10,
-        SURFACE,
-        Stroke::new(1.0_f32, BORDER),
-        StrokeKind::Inside,
+    desk::plate(painter, rect, SURFACE, Stroke::NONE);
+    let icon = rect.min + vec2(32.0, 31.0);
+    desk::plate(
+        painter,
+        Rect::from_center_size(icon, vec2(38.0, 36.0)),
+        RAISED,
+        Stroke::NONE,
     );
-    let icon = rect.min + vec2(36.0, 35.0);
-    painter.rect_filled(Rect::from_center_size(icon, vec2(42.0, 42.0)), 8, SELECTED);
-    device_icon(ui, icon, &device.id);
+    device_icon(ui, icon, &device.id, 1.0);
     let check = rect.right_top() + vec2(-24.0, 24.0);
-    painter.circle_filled(check, 10.0, SELECTED);
+    painter.circle_filled(check, 10.0, RAISED);
     painter.add(egui::Shape::line(
         vec![
             check + vec2(-4.0, 0.0),
@@ -254,24 +246,27 @@ fn device_tile(ui: &mut Ui, device: &DeviceMeta, width: f32) {
     response.on_hover_text(&device.name);
 }
 
-fn device_icon(ui: &Ui, center: egui::Pos2, id: &str) {
+pub(crate) fn device_icon(ui: &Ui, center: egui::Pos2, id: &str, scale: f32) {
     let p = ui.painter();
-    let stroke = Stroke::new(1.5_f32, ACCENT);
+    let stroke = Stroke::new(1.5_f32, if scale < 1.0 { MUTED } else { ACCENT });
     let outline = |width, height, radius| {
         p.rect_stroke(
-            Rect::from_center_size(center, vec2(width, height)),
+            Rect::from_center_size(center, vec2(width, height) * scale),
             radius,
             stroke,
             StrokeKind::Inside,
         );
     };
     let line = |x1, y1, x2, y2| {
-        p.line_segment([center + vec2(x1, y1), center + vec2(x2, y2)], stroke);
+        p.line_segment(
+            [center + vec2(x1, y1) * scale, center + vec2(x2, y2) * scale],
+            stroke,
+        );
     };
     if id.starts_with("msi:") {
         outline(24.0, 24.0, 3);
         p.rect_stroke(
-            Rect::from_min_size(center + vec2(-7.0, -7.0), vec2(9.0, 9.0)),
+            Rect::from_min_size(center + vec2(-7.0, -7.0) * scale, vec2(9.0, 9.0) * scale),
             1,
             stroke,
             StrokeKind::Inside,
@@ -290,13 +285,13 @@ fn device_icon(ui: &Ui, center: egui::Pos2, id: &str) {
         }
     } else {
         outline(22.0, 22.0, 5);
-        p.circle_stroke(center, 5.0, stroke);
+        p.circle_stroke(center, 5.0 * scale, stroke);
     }
 }
 
 pub fn toggle(ui: &mut Ui, label: &str, subtitle: &str, enabled: &mut bool) -> bool {
     let (rect, mut response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 110.0), Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), 74.0), Sense::click());
     if response.clicked() {
         *enabled = !*enabled;
         response.mark_changed();
@@ -305,25 +300,14 @@ pub fn toggle(ui: &mut Ui, label: &str, subtitle: &str, enabled: &mut bool) -> b
         WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *enabled, label)
     });
     let painter = ui.painter();
-    let (fill, border) = if response.hovered() || response.has_focus() {
-        (ui.visuals().widgets.hovered.bg_fill, ACCENT)
-    } else {
-        (SURFACE, BORDER)
-    };
-    painter.rect(
-        rect,
-        10,
-        fill,
-        Stroke::new(if response.has_focus() { 2.0_f32 } else { 1.0 }, border),
-        StrokeKind::Inside,
-    );
+    widgets::button_surface(ui, &response, rect, *enabled);
     let x = rect.left() + 18.0;
     let y = rect.center().y;
     painter.text(
         pos2(x, y - 10.0),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(20.0),
+        desk::semibold(17.0),
         TEXT,
     );
     painter.text(
@@ -331,11 +315,11 @@ pub fn toggle(ui: &mut Ui, label: &str, subtitle: &str, enabled: &mut bool) -> b
         Align2::LEFT_CENTER,
         subtitle,
         FontId::proportional(14.0),
-        MUTED,
+        if *enabled { MUTED_ON_TILE } else { MUTED },
     );
     let track = Rect::from_center_size(pos2(rect.right() - 43.0, y), vec2(48.0, 26.0));
     let (track_fill, track_border, knob, offset) = if *enabled {
-        (ACCENT, ACCENT, INSET, 11.0)
+        (ACCENT, ACCENT, SURFACE, 11.0)
     } else {
         (INSET, MUTED, MUTED, -11.0)
     };

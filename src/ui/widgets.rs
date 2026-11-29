@@ -1,4 +1,6 @@
-use super::{ACCENT, BORDER, INSET, MUTED, SELECTED, SURFACE, TEXT};
+use super::{
+    self as ui, ACCENT, BORDER, INSET, MUTED, RAISED, SELECTED, SELECTED_TILE, SURFACE, TEXT,
+};
 use crate::devices::Rgb;
 use crate::effects::{Effect, EffectKind};
 use crate::worker::DeviceMeta;
@@ -41,18 +43,13 @@ pub fn column_width(ui: &Ui, columns: usize) -> f32 {
 
 pub fn scene_chip(
     ui: &mut Ui,
+    width: f32,
     label: &str,
     selected: bool,
     colors: &[Rgb],
 ) -> (Response, Response) {
-    let text_width = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), TEXT)
-        .size()
-        .x
-        .ceil();
-    let (_, rect) = ui.allocate_space(vec2((text_width + 40.0).min(150.0), 24.0));
-    let split = rect.right() - 16.0;
+    let (_, rect) = ui.allocate_space(vec2(width, 36.0));
+    let split = rect.right() - 14.0;
     let apply_rect = Rect::from_min_max(rect.min, pos2(split, rect.bottom()));
     let options_rect = Rect::from_min_max(pos2(split, rect.top()), rect.max);
     let id = ui.make_persistent_id(("scene", label));
@@ -72,9 +69,17 @@ pub fn scene_chip(
         .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &options_label));
     if ui.is_rect_visible(rect) {
         let surface_response = if options.hovered() { &options } else { &apply };
-        button_surface(ui, surface_response, rect, selected);
+        control_surface(
+            ui,
+            surface_response,
+            rect,
+            if selected { SELECTED } else { SURFACE },
+        );
+        if selected {
+            underline(ui, rect);
+        }
         let swatch =
-            Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(12.0, 10.0));
+            Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(9.0, 10.0));
         scene_swatch(ui, swatch, colors, 3);
         let text_rect = Rect::from_min_max(
             pos2(swatch.right() + 5.0, rect.top()),
@@ -82,8 +87,8 @@ pub fn scene_chip(
         );
         paint_label(ui, text_rect, label, TEXT, Align2::LEFT_CENTER);
         if apply.hovered() || options.hovered() || apply.has_focus() || options.has_focus() {
-            let color = if options.hovered() || options.has_focus() {
-                ACCENT
+            let color = if selected || options.hovered() || options.has_focus() {
+                TEXT
             } else {
                 MUTED
             };
@@ -115,14 +120,7 @@ pub fn scene_tile(
             pos2(rect.left() + 12.0, swatch.bottom()),
             rect.max - vec2(12.0, 0.0),
         );
-        paint_label_sized(
-            ui,
-            label_rect,
-            label,
-            if selected { ACCENT } else { TEXT },
-            Align2::LEFT_CENTER,
-            16.0,
-        );
+        paint_label_sized(ui, label_rect, label, TEXT, Align2::LEFT_CENTER, 16.0);
     }
     response.on_hover_text(label)
 }
@@ -174,7 +172,7 @@ pub fn preview<'a>(
         let count = device.zones.len();
         if ui.is_rect_visible(rect) {
             visible |= count > 0;
-            ui.painter().rect_filled(rect, 6, INSET);
+            ui::plate(ui.painter(), rect, SURFACE, Stroke::NONE);
             let track = rect.shrink(6.0);
             let label = if device.name.starts_with("MSI ") {
                 "MSI board"
@@ -212,7 +210,7 @@ pub fn preview<'a>(
 
 pub fn effect_picker(ui: &mut Ui, current: EffectKind) -> EffectKind {
     let mut picked = current;
-    let min_width = label_width(ui, EffectKind::ALL.map(EffectKind::label)) + 16.0;
+    let min_width = label_width(ui, EffectKind::ALL.map(EffectKind::label)) + 10.0;
     let columns = match fit_columns(ui, min_width, 4) {
         4 => 4,
         2 | 3 => 2,
@@ -223,7 +221,7 @@ pub fn effect_picker(ui: &mut Ui, current: EffectKind) -> EffectKind {
         ui.horizontal(|ui| {
             for &kind in row {
                 let selected = current == kind;
-                let (rect, response) = ui.allocate_exact_size(vec2(width, 55.0), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(vec2(width, 65.0), Sense::click());
                 response.widget_info(|| {
                     WidgetInfo::selected(
                         WidgetType::RadioButton,
@@ -233,44 +231,12 @@ pub fn effect_picker(ui: &mut Ui, current: EffectKind) -> EffectKind {
                     )
                 });
                 button_surface(ui, &response, rect, selected);
-                let color = Rgb::new(ACCENT.r(), ACCENT.g(), ACCENT.b());
-                let effect = Effect {
-                    kind,
-                    color,
-                    ..Effect::default()
-                };
-                for bar in 0..5 {
-                    let x = rect.center().x + (bar as f32 - 2.0) * 6.0;
-                    let position = bar as f32 / 5.0;
-                    let sample_time = match kind {
-                        EffectKind::Static | EffectKind::RainbowWave => 0.0,
-                        EffectKind::Breathing => bar as f32 * 0.65 + 0.5,
-                        EffectKind::ColorCycle => bar as f32 * 0.9 + 4.0,
-                    };
-                    let height = if kind == EffectKind::Breathing {
-                        [4.0, 8.0, 13.0, 8.0, 4.0][bar]
-                    } else {
-                        8.0
-                    };
-                    let bar_rect =
-                        Rect::from_center_size(pos2(x, rect.top() + 17.0), vec2(4.0, height));
-                    ui.painter().rect_filled(
-                        bar_rect,
-                        2,
-                        color32(effect.color_at(sample_time, position)),
-                    );
-                }
+                effect_icon(ui, pos2(rect.center().x, rect.top() + 22.0), kind);
                 let label_rect = Rect::from_min_max(
-                    pos2(rect.left() + 6.0, rect.center().y),
+                    pos2(rect.left() + 5.0, rect.center().y + 3.0),
                     rect.right_bottom() - vec2(6.0, 5.0),
                 );
-                paint_label(
-                    ui,
-                    label_rect,
-                    kind.label(),
-                    if selected { ACCENT } else { TEXT },
-                    Align2::CENTER_CENTER,
-                );
+                paint_label(ui, label_rect, kind.label(), TEXT, Align2::CENTER_CENTER);
                 if response.on_hover_text(kind.label()).clicked() {
                     picked = kind;
                 }
@@ -282,27 +248,10 @@ pub fn effect_picker(ui: &mut Ui, current: EffectKind) -> EffectKind {
 
 const PRESET_SIZE: egui::Vec2 = vec2(22.0, 25.0);
 const PRESET_GAP: f32 = 5.0;
-const COLOUR_SIZE: egui::Vec2 = vec2(78.0, 26.0);
+pub const COLOUR_SIZE: egui::Vec2 = vec2(78.0, 26.0);
 
-pub fn color_controls(ui: &mut Ui, color: Rgb) -> Option<Rgb> {
-    let count = PRESETS.len() as f32;
-    let presets_width = count * PRESET_SIZE.x + (count - 1.0) * PRESET_GAP;
-    let custom = |ui: &mut Ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            color_tile(ui, COLOUR_SIZE, "Colour", "Colour", color, true)
-        })
-        .inner
-    };
-    if ui.available_width() >= presets_width + ui.spacing().item_spacing.x + COLOUR_SIZE.x {
-        ui.horizontal(|ui| {
-            let preset = presets(ui, Some(color));
-            custom(ui).or(preset)
-        })
-        .inner
-    } else {
-        let preset = presets(ui, Some(color));
-        ui.horizontal(custom).inner.or(preset)
-    }
+pub fn colour_button(ui: &mut Ui, color: Rgb) -> Option<Rgb> {
+    color_tile(ui, COLOUR_SIZE, "Colour", "Colour", color, true)
 }
 
 pub fn presets(ui: &mut Ui, selected: Option<Rgb>) -> Option<Rgb> {
@@ -333,7 +282,7 @@ pub fn presets(ui: &mut Ui, selected: Option<Rgb>) -> Option<Rgb> {
     picked
 }
 
-pub const COLOR_TILE_INSET: f32 = 36.0;
+const COLOR_TILE_INSET: f32 = 24.0;
 
 pub fn color_tile(
     ui: &mut Ui,
@@ -372,11 +321,10 @@ pub fn color_tile(
     if editable {
         button_surface(ui, &response, rect, open);
     } else {
-        ui.painter()
-            .rect_filled(rect, ui.style().noninteractive().corner_radius, INSET);
+        ui::plate(ui.painter(), rect, INSET, Stroke::NONE);
     }
-    let chip = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0));
-    paint_swatch(ui, chip, color, 4);
+    let chip = Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(9.0, 9.0));
+    paint_swatch(ui, chip, color, 2);
 
     let text_rect = Rect::from_min_max(
         pos2(rect.left() + COLOR_TILE_INSET - 6.0, rect.top()),
@@ -407,7 +355,7 @@ pub fn color_tile(
     (popup_changed == Some(true)).then(|| Rgb::new(edited.r(), edited.g(), edited.b()))
 }
 
-pub fn label_width<'a>(ui: &Ui, labels: impl IntoIterator<Item = &'a str>) -> f32 {
+fn label_width<'a>(ui: &Ui, labels: impl IntoIterator<Item = &'a str>) -> f32 {
     ui.fonts(|fonts| {
         labels
             .into_iter()
@@ -449,29 +397,154 @@ pub(super) fn paint_label_sized(
         .galley(position, galley, color);
 }
 
-pub(super) fn button_surface(ui: &Ui, response: &Response, rect: Rect, selected: bool) {
-    let hovered = response.hovered();
-    let focused = response.has_focus() || response.is_pointer_button_down_on();
-    let (fill, stroke) = if selected {
-        (SELECTED, ACCENT)
-    } else if focused || hovered {
-        (
-            ui.visuals().widgets.hovered.bg_fill,
-            if focused { ACCENT } else { MUTED },
+pub fn segment(ui: &mut Ui, size: egui::Vec2, label: &str, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
         )
-    } else {
-        (SURFACE, BORDER)
-    };
-    let width: f32 = if focused { 2.0 } else { 1.0 };
-    ui.painter().rect(
+    });
+    control_surface(
+        ui,
+        &response,
         rect,
-        ui.style().interact(response).corner_radius,
-        fill,
-        Stroke::new(width, stroke),
-        StrokeKind::Inside,
+        if selected { SELECTED } else { SURFACE },
     );
-    if hovered {
+    if selected {
+        ui.painter().hline(
+            rect.left()..=(rect.right() - 8.0),
+            rect.top() + 1.0,
+            Stroke::new(2.0_f32, ACCENT),
+        );
+    }
+    ui.painter_at(rect).text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        ui::label_font(15.0),
+        TEXT,
+    );
+    response
+}
+
+pub fn plain_button(ui: &mut Ui, size: egui::Vec2, label: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    control_surface(ui, &response, rect, INSET);
+    paint_label(
+        ui,
+        rect,
+        label,
+        if ui.is_enabled() { TEXT } else { MUTED },
+        Align2::CENTER_CENTER,
+    );
+    response
+}
+
+pub(super) fn button_surface(ui: &Ui, response: &Response, rect: Rect, selected: bool) {
+    control_surface(
+        ui,
+        response,
+        rect,
+        if selected { SELECTED_TILE } else { RAISED },
+    );
+    if selected {
+        underline(ui, rect);
+    }
+}
+
+fn underline(ui: &Ui, rect: Rect) {
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 1.0,
+        Stroke::new(2.0_f32, ACCENT),
+    );
+}
+
+fn control_surface(ui: &Ui, response: &Response, rect: Rect, fill: Color32) {
+    let focused = response.has_focus() || response.is_pointer_button_down_on();
+    let fill = if response.hovered() && fill != SELECTED && fill != SELECTED_TILE {
+        if fill == RAISED {
+            SURFACE
+        } else {
+            RAISED
+        }
+    } else {
+        fill
+    };
+    let stroke = if focused {
+        Stroke::new(1.0_f32, TEXT)
+    } else {
+        Stroke::NONE
+    };
+    ui::plate(ui.painter(), rect, fill, stroke);
+    if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+fn effect_icon(ui: &Ui, center: egui::Pos2, kind: EffectKind) {
+    use std::f32::consts::PI;
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.5_f32, TEXT);
+    let p = |x, y| center + vec2(x, y);
+    match kind {
+        EffectKind::Static => {
+            for x in [-9.0, -3.0, 3.0, 9.0] {
+                painter.line_segment([p(x, -4.0), p(x, 4.0)], stroke);
+            }
+        }
+        EffectKind::Breathing => {
+            let points = [
+                (-12.0, 0.0),
+                (-8.0, 0.0),
+                (-4.0, -5.0),
+                (0.0, 5.0),
+                (4.0, -5.0),
+                (8.0, 0.0),
+                (12.0, 0.0),
+            ];
+            painter.add(egui::Shape::line(
+                points.map(|(x, y)| p(x, y)).to_vec(),
+                stroke,
+            ));
+        }
+        EffectKind::ColorCycle => {
+            for direction in [-1.0, 1.0] {
+                let points = (0..=12)
+                    .map(|i| {
+                        let angle = 0.3 + i as f32 / 12.0 * (PI - 0.6);
+                        p(
+                            direction * angle.cos() * 10.0,
+                            direction * angle.sin() * 5.0,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, stroke));
+                painter.add(egui::Shape::line(
+                    vec![
+                        p(-10.0 * direction, 6.0 * direction),
+                        p(-10.0 * direction, 1.0 * direction),
+                        p(-5.0 * direction, 1.0 * direction),
+                    ],
+                    stroke,
+                ));
+            }
+        }
+        EffectKind::RainbowWave => {
+            for y in [-2.0, 2.0] {
+                let points = (0..=24)
+                    .map(|i| {
+                        let x = i as f32 - 12.0;
+                        p(x, y + 2.6 * (x * PI / 9.0).sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, stroke));
+            }
+        }
     }
 }
 

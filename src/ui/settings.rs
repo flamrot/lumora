@@ -8,17 +8,18 @@ const LABEL_WIDTH: f32 = 64.0;
 
 pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
     let mut overlay = before;
+    super::section_strip(ui, "Performance overlay", |ui| {
+        if overlay::hotkey_registered() {
+            ui.label(
+                RichText::new(overlay::HOTKEY_LABEL)
+                    .font(super::label_font(12.0))
+                    .color(MUTED),
+            )
+            .on_hover_text("Toggle overlay");
+        }
+    });
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            section_heading(ui, "Performance overlay");
-            if overlay::hotkey_registered() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(overlay::HOTKEY_LABEL).small().color(MUTED))
-                        .on_hover_text("Toggle overlay");
-                });
-            }
-        });
         let show = overlay.enabled.then_some(overlay.when);
         if let Some(show) = segments(
             ui,
@@ -50,7 +51,11 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
             ui,
             "Size",
             overlay.size,
-            &[("Small", Size::Small), ("Medium", Size::Medium), ("Large", Size::Large)],
+            &[
+                ("Small", Size::Small),
+                ("Medium", Size::Medium),
+                ("Large", Size::Large),
+            ],
         ) {
             overlay.size = size;
         }
@@ -58,7 +63,8 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
         ui.horizontal(|ui| {
             let label = label_column(ui, egui::Label::new("Corner"));
             egui::ComboBox::from_id_salt("overlay_corner")
-                .width(120.0)
+                .width(140.0)
+                .truncate()
                 .selected_text(corner_label(overlay.corner))
                 .show_ui(ui, |ui| {
                     for corner in [
@@ -77,6 +83,7 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
         ui.horizontal(|ui| {
             let label = label_column(ui, egui::Label::new("Opacity"));
             ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(24.0);
+            ui.spacing_mut().interact_size.x = 52.0;
             ui.visuals_mut().selection.bg_fill = ACCENT;
             ui.add(
                 egui::Slider::new(&mut overlay.opacity, 0.3..=1.0)
@@ -93,9 +100,11 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
             )
             .labelled_by(label.id);
         });
-
-        ui.separator();
-        ui.label(RichText::new("Stats").small().color(MUTED));
+    });
+    ui.add_space(10.0);
+    section_heading(ui, "Stats");
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         stat_row(
             ui,
             "FPS",
@@ -162,7 +171,7 @@ fn segments<T: Copy + PartialEq>(
         let mut picked = None;
         for &(name, value) in options {
             let selected = value == current;
-            let text = RichText::new(name).color(if selected { ACCENT } else { TEXT });
+            let text = RichText::new(name).color(TEXT);
             let response = ui
                 .add(
                     selectable_button(text, selected)
@@ -187,9 +196,9 @@ fn stat_row(ui: &mut Ui, name: &str, show: &mut bool, details: &mut [(&str, &mut
         let group = label_column(ui, egui::Checkbox::new(show, name));
         for (label, value) in details {
             let selected = **value;
-            let color = if *show && selected { ACCENT } else { MUTED };
+            let color = if *show && selected { TEXT } else { MUTED };
             let text = RichText::new(*label).small().color(color);
-            let mut chip = selectable_button(text, selected);
+            let mut chip = selectable_button(text, selected).min_size(egui::vec2(62.0, 26.0));
             if selected && !*show {
                 chip = chip.fill(INSET).stroke(egui::Stroke::new(1.0_f32, MUTED));
             }
@@ -205,12 +214,11 @@ fn stat_row(ui: &mut Ui, name: &str, show: &mut bool, details: &mut [(&str, &mut
 }
 
 pub fn ram_lighting(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
+    section_heading(ui, "RAM lighting");
     card()
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            section_heading(ui, "RAM lighting");
-            ui.weak("If your memory sticks have lights, choose your kit to help Lumora find them.");
-            let kit = ram_kit(ui, current);
+            let kit = ui.horizontal(|ui| ram_kit(ui, current)).inner;
             ui.label(
                 RichText::new("RAM lighting needs administrator permission.")
                     .small()
@@ -223,8 +231,10 @@ pub fn ram_lighting(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
 
 pub fn ram_kit(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
     let mut kit = current;
-    let label = ui.label("RAM kit");
+    let label = label_column(ui, egui::Label::new("RAM kit"));
     egui::ComboBox::from_id_salt("ram_kit")
+        .width(184.0)
+        .truncate()
         .selected_text(kit_label(kit))
         .show_ui(ui, |ui| {
             for option in [RamKit::Auto, RamKit::None, RamKit::PatriotViperSteel] {

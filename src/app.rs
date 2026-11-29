@@ -5,11 +5,11 @@ use crate::sensors::{Snapshot, INTERVAL};
 use crate::shared::Handle;
 use crate::tray::{self, Window};
 use crate::ui::{
-    self, audio, scenes, settings, setup, system, widgets, ACCENT, ERROR, INSET, MUTED, SURFACE,
-    TEXT, WARNING,
+    self, audio, scenes, settings, setup, system, widgets, ACCENT, ERROR, MUTED, SURFACE, TEXT,
+    WARNING,
 };
 use crate::worker::{self, DeviceMeta, Event};
-use eframe::egui::{self, vec2, Align, Button, Frame, Layout, Margin, RichText, Ui};
+use eframe::egui::{self, vec2, Align, Frame, Layout, Margin, RichText, Ui};
 use std::borrow::Cow;
 use std::ops::RangeInclusive;
 use std::sync::mpsc::Receiver;
@@ -134,70 +134,100 @@ impl LumoraApp {
         self.new_error = true;
     }
 
-    fn header(&mut self, ctx: &egui::Context) {
+    fn header(&mut self, ctx: &egui::Context, snapshot: Option<&Snapshot>) {
         egui::TopBottomPanel::top("header")
-            .frame(ui::panel(SURFACE, Margin::symmetric(20, 12)))
+            .frame(ui::panel(ui::BACKGROUND, Margin::symmetric(18, 0)))
             .show(ctx, |ui| {
+                ui.add_space(17.0);
                 ui.horizontal(|ui| {
-                    ui.image((self.icon.id(), vec2(40.0, 40.0)));
-                    ui.add_space(3.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new("Lumora").size(24.0).strong());
-                        let count = self.devices.len();
-                        let device = if count == 1 { "device" } else { "devices" };
-                        ui.label(
-                            RichText::new(format!("{count} {device} connected"))
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if rescan_button(ui, self.scanning) {
-                            self.rescan(None);
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    for (view, label) in [
-                        (View::Lighting, "Lighting"),
-                        (View::System, "System"),
-                        (View::Audio, "Audio"),
-                        (View::Overlay, "Overlay"),
+                    let brand_width = (ui.available_width() * 0.27).clamp(106.0, 130.0);
+                    let rect = ui.allocate_space(vec2(brand_width, 58.0)).1;
+                    let painter = ui.painter();
+                    ui::plate(painter, rect, SURFACE, egui::Stroke::NONE);
+                    let mark = egui::Rect::from_center_size(
+                        rect.left_center() + vec2(20.0, 0.0),
+                        vec2(22.0, 22.0),
+                    );
+                    painter.image(
+                        self.icon.id(),
+                        mark,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                    painter.text(
+                        rect.left_center() + vec2(38.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "Lumora",
+                        ui::display(26.0),
+                        TEXT,
+                    );
+                    let width = widgets::column_width(ui, 3);
+                    for (label, value, unit) in [
+                        ("FPS", snapshot.and_then(|s| s.fps), ""),
+                        ("CPU", snapshot.and_then(|s| s.cpu_temp), "°C"),
+                        ("GPU", snapshot.and_then(|s| s.gpu_temp), "°C"),
                     ] {
-                        self.nav_button(ui, view, label);
+                        score_plate(ui, width, label, value, unit);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let width = ((ui.available_width() - 24.0) / 5.0).min(81.0);
+                    for (view, label) in [
+                        (View::Lighting, "LIGHTING"),
+                        (View::System, "SYSTEM"),
+                        (View::Audio, "AUDIO"),
+                        (View::Overlay, "OVERLAY"),
+                    ] {
+                        self.nav_button(ui, view, label, width);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.nav_button(ui, View::Settings, "Settings");
+                        self.nav_button(ui, View::Settings, "SETTINGS", width);
                     });
                 });
             });
     }
 
-    fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str) {
-        if ui
-            .add(ui::selectable_button(label, self.view == view).min_size(vec2(76.0, 28.0)))
-            .clicked()
+    fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str, width: f32) {
+        if widgets::segment(ui, vec2(width, 36.0), label, self.view == view).clicked()
             && self.view != view
         {
             self.system.finish_fan_name(ui.ctx(), &self.shared);
             self.view = view;
+            ui::restart_strips(ui.ctx());
         }
     }
 
     fn footer(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("footer")
-            .frame(ui::panel(SURFACE, Margin::symmetric(20, 8)))
+            .frame(ui::panel(SURFACE, Margin::symmetric(18, 12)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let count = self.devices.len();
+                    let device = if count == 1 { "device" } else { "devices" };
+                    ui.label(ui::numeric(format!("{count} {device}"), 13.0).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(Button::new("Quit").min_size(vec2(54.0, 28.0)))
-                            .clicked()
+                        // Hides to the tray (Lumora keeps running); Quit is in
+                        // the tray menu. Without a tray icon it really quits.
+                        let label = if tray::is_active() { "Hide" } else { "Quit" };
+                        let button = widgets::plain_button(ui, vec2(58.0, 30.0), label);
+                        let button = if tray::is_active() {
+                            button.on_hover_text("Keeps running in the tray")
+                        } else {
+                            button
+                        };
+                        if button.clicked()
                         {
                             self.system.finish_fan_name(ctx, &self.shared);
-                            tray::quit(&self.shared);
+                            if tray::is_active() {
+                                self.sensors.stop();
+                                self.window.hide();
+                            } else {
+                                tray::quit(&self.shared);
+                            }
+                        }
+                        if rescan_button(ui, self.scanning) {
+                            self.rescan(None);
                         }
                     });
                 });
@@ -205,9 +235,9 @@ impl LumoraApp {
     }
 
     fn settings(&mut self, ui: &mut Ui, cfg: &Config) {
+        ui::section_heading(ui, "General");
         ui::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui::section_heading(ui, "General");
             if ui
                 .checkbox(
                     &mut self.autostart,
@@ -219,10 +249,12 @@ impl LumoraApp {
             }
             if ui.button("Run setup again").clicked() {
                 self.setup_step = Some(setup::Step::Gear);
+                ui::restart_strips(ui.ctx());
                 ui.ctx().request_repaint();
             }
         });
 
+        ui.add_space(10.0);
         self.ram_lighting(ui, cfg);
     }
 
@@ -323,10 +355,12 @@ impl LumoraApp {
             setup::Outcome::Stay => {}
             setup::Outcome::Go(next) => {
                 self.setup_step = Some(next);
+                ui::restart_strips(ctx);
                 ctx.request_repaint();
             }
             setup::Outcome::Skip | setup::Outcome::Finish => {
                 self.setup_step = None;
+                ui::restart_strips(ctx);
                 if matches!(outcome, setup::Outcome::Finish) {
                     self.view = View::Lighting;
                 }
@@ -346,8 +380,8 @@ impl LumoraApp {
             return;
         }
 
+        ui::section_strip_tinted(ui, "Errors", ERROR, |_| {});
         ui::card().show(ui, |ui| {
-            ui.label(RichText::new("Errors").color(ERROR).strong());
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt("errors")
                 .max_height(ui.available_height() * 0.4)
@@ -400,21 +434,17 @@ impl LumoraApp {
 
     fn lighting_mode(&self, ui: &mut Ui, cfg: &mut Config) {
         let mut sync = cfg.sync_all;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Lighting").size(19.0).color(TEXT).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let per_zone =
-                    ui.add(ui::selectable_button("Per zone", !sync).min_size(vec2(82.0, 30.0)));
-                let sync_all =
-                    ui.add(ui::selectable_button("Sync all", sync).min_size(vec2(82.0, 30.0)));
-                if per_zone.clicked() {
-                    sync = false;
-                }
-                if sync_all.clicked() {
-                    sync = true;
-                }
-            });
+        ui::section_strip(ui, "Effects", |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let size = vec2(74.0, 23.0);
+            let per_zone = ui.add(ui::selectable_button("Per zone", !sync).min_size(size));
+            let sync_all = ui.add(ui::selectable_button("Sync all", sync).min_size(size));
+            if per_zone.clicked() {
+                sync = false;
+            }
+            if sync_all.clicked() {
+                sync = true;
+            }
         });
         if sync != cfg.sync_all {
             ui.memory_mut(|memory| memory.close_popup());
@@ -423,63 +453,45 @@ impl LumoraApp {
         }
     }
 
-    fn sync_controls(&self, ui: &mut Ui, cfg: &mut Config, total: usize, time: f32, animate: bool) {
+    fn sync_controls(&self, ui: &mut Ui, cfg: &mut Config) {
         let before = cfg.effect;
         let effect = &mut cfg.effect;
+        effect.kind = widgets::effect_picker(ui, effect.kind);
         ui::card().show(ui, |ui| {
-            // Paint the preview after the controls have handled input.
-            let title = ui.allocate_space(vec2(ui.available_width(), 20.0)).1;
-            let slots = widgets::preview_slots(ui, self.devices.len());
-            ui.add_space(4.0);
-
-            effect.kind = widgets::effect_picker(ui, effect.kind);
-            ui.add_space(4.0);
-
+            ui.horizontal(|ui| {
+                let colour_width = widgets::COLOUR_SIZE.x + ui.spacing().item_spacing.x;
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width() - colour_width, 26.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        slider(
+                            ui,
+                            "Brightness",
+                            &mut effect.brightness,
+                            0.05..=1.0,
+                            Some(parse_percent),
+                            |v| format!("{:.0}%", v * 100.0),
+                        )
+                    },
+                );
+                if effect.kind.uses_color() {
+                    if let Some(color) = widgets::colour_button(ui, effect.color) {
+                        effect.color = color;
+                    }
+                }
+            });
             if effect.kind.uses_color() {
-                if let Some(color) = widgets::color_controls(ui, effect.color) {
+                if let Some(color) = widgets::presets(ui, Some(effect.color)) {
                     effect.color = color;
                 }
-                ui.add_space(2.0);
             }
-
             if effect.is_animated() {
                 slider(ui, "Speed", &mut effect.speed, 0.2..=3.0, None, |v| {
                     format!("{v:.1}×")
                 });
             }
-            slider(
-                ui,
-                "Brightness",
-                &mut effect.brightness,
-                0.05..=1.0,
-                Some(parse_percent),
-                |v| format!("{:.0}%", v * 100.0),
-            );
-
-            let painter = ui.painter();
-            painter.text(
-                title.left_center(),
-                egui::Align2::LEFT_CENTER,
-                effect.kind.label(),
-                egui::FontId::proportional(15.0),
-                ui::TEXT,
-            );
-            painter.text(
-                title.right_center(),
-                egui::Align2::RIGHT_CENTER,
-                "Live preview",
-                egui::FontId::proportional(12.0),
-                MUTED,
-            );
-            widgets::preview(
-                ui,
-                slots.into_iter().zip(&self.devices),
-                *effect,
-                time,
-                total,
-                animate,
-            );
         });
+
         if *effect != before {
             self.shared.lock().update(|c| {
                 if effect.kind != before.kind {
@@ -506,20 +518,26 @@ impl LumoraApp {
                 .push_id(&device.id, |ui| {
                     ui::card()
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
+                                let icon = ui.allocate_space(vec2(23.0, 26.0)).1;
+                                setup::device_icon(ui, icon.center(), &device.id, 0.68);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(zone_count(count)).size(12.0).color(MUTED),
+                                    ui.add_sized(
+                                        vec2(50.0, 26.0),
+                                        egui::Label::new(
+                                            ui::numeric(zone_count(count), 12.0).color(MUTED),
+                                        )
+                                        .halign(Align::Max)
+                                        .truncate(),
                                     );
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&device.name)
-                                                    .size(15.0)
-                                                    .color(TEXT)
-                                                    .strong(),
+                                                    .font(ui::semibold(14.0)),
                                             )
-                                            .wrap(),
+                                            .truncate(),
                                         )
                                         .on_hover_text(&device.name);
                                     });
@@ -532,11 +550,7 @@ impl LumoraApp {
                                     .iter()
                                     .map(|name| compact_zone_name(name))
                                     .collect();
-                                let min_width =
-                                    widgets::label_width(ui, labels.iter().map(AsRef::as_ref))
-                                        + widgets::COLOR_TILE_INSET
-                                        + 2.0;
-                                let columns = widgets::fit_columns(ui, min_width, count);
+                                let columns = widgets::fit_columns(ui, 68.0, count);
                                 let width = widgets::column_width(ui, columns);
                                 for (row, labels) in labels.chunks(columns).enumerate() {
                                     ui.horizontal(|ui| {
@@ -550,8 +564,7 @@ impl LumoraApp {
                                             } else {
                                                 cfg.zone_color(&device.id, zone)
                                             };
-                                            let size =
-                                                vec2(width, if cfg.sync_all { 28.0 } else { 34.0 });
+                                            let size = vec2(width, 26.0);
                                             let choice = ui.push_id(zone, |ui| {
                                                 widgets::color_tile(
                                                     ui,
@@ -605,6 +618,49 @@ impl LumoraApp {
     }
 }
 
+fn score_plate(ui: &mut Ui, width: f32, label: &str, value: Option<f32>, unit: &str) {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 58.0), egui::Sense::hover());
+    let value = value.filter(|v| v.is_finite());
+    let cap = if unit.is_empty() {
+        ACCENT
+    } else {
+        ui::temperature_color(value)
+    };
+    let painter = ui.painter_at(rect);
+    ui::plate(&painter, rect, SURFACE, egui::Stroke::NONE);
+    painter.hline(
+        rect.left()..=(rect.right() - 8.0),
+        rect.top() + 1.0,
+        egui::Stroke::new(2.0_f32, cap),
+    );
+    painter.text(
+        rect.min + vec2(10.0, 5.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        ui::label_font(12.0),
+        MUTED,
+    );
+    let number = value.map_or_else(|| "–".to_owned(), |value| format!("{value:.0}"));
+    let digits = painter.layout_job(ui::numeric_job(ui, &number, ui::display(30.0), TEXT));
+    painter.galley(rect.min + vec2(10.0, 17.0), digits, TEXT);
+    if !unit.is_empty() {
+        painter.text(
+            rect.min + vec2(63.0, 33.0),
+            egui::Align2::LEFT_TOP,
+            unit,
+            ui::label_font(14.0),
+            MUTED,
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            format!("{label} {number} {unit}"),
+        )
+    });
+}
+
 fn zone_count(count: usize) -> String {
     if count == 1 {
         "1 zone".to_owned()
@@ -615,12 +671,14 @@ fn zone_count(count: usize) -> String {
 
 fn rescan_button(ui: &mut Ui, scanning: bool) -> bool {
     let label = if scanning { "Scanning…" } else { "Rescan" };
-    let clicked = ui
-        .add_enabled(!scanning, Button::new(label).min_size(vec2(92.0, 30.0)))
-        .on_hover_text("Search for connected lighting devices")
-        .clicked();
     ui.add_visible(scanning, egui::Spinner::new().size(16.0));
-    clicked
+    ui.add_enabled_ui(!scanning, |ui| {
+        widgets::plain_button(ui, vec2(92.0, 30.0), label)
+    })
+    .inner
+    .on_hover_text("Search for connected lighting devices")
+    .on_disabled_hover_text("Search for connected lighting devices")
+    .clicked()
 }
 
 fn compact_zone_name(name: &str) -> Cow<'_, str> {
@@ -628,8 +686,7 @@ fn compact_zone_name(name: &str) -> Cow<'_, str> {
         return "Onboard".into();
     }
     match name.split_once(" (") {
-        Some((header, "12V RGB header)")) => format!("{header} · 12V").into(),
-        Some((header, "5V ARGB header)")) => format!("{header} · ARGB").into(),
+        Some((header, "12V RGB header)" | "5V ARGB header)")) => header.into(),
         _ => name.into(),
     }
 }
@@ -672,7 +729,8 @@ fn slider(
             // Match the rail's value change per point between the handle's endpoints.
             let travel = (rail.rect.width() - 2.0 * rail.rect.height() / 2.5).max(1.0);
             let speed = f64::from(*range.end() - *range.start()) / f64::from(travel);
-            ui.add(
+            ui.add_sized(
+                vec2(readout_width, ui.spacing().interact_size.y),
                 egui::DragValue::new(value)
                     .speed(speed)
                     .range(range)
@@ -682,12 +740,7 @@ fn slider(
             .labelled_by(label.inner.id);
         } else {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format(f64::from(*value)))
-                        .monospace()
-                        .size(12.0)
-                        .color(ACCENT),
-                );
+                ui.label(ui::numeric(format(f64::from(*value)), 12.0).color(TEXT));
             });
         }
     });
@@ -705,7 +758,9 @@ impl eframe::App for LumoraApp {
         if self.hide_pending && tray::take_early_show_request() {
             // Another launch handed over to us during startup and asked for
             // the window: skip the startup hide, just bring it on-screen.
-            let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
+            let monitor = ctx
+                .input(|i| i.viewport().monitor_size)
+                .unwrap_or(egui::vec2(1920.0, 1080.0));
             let pos = ((monitor - egui::vec2(520.0, 680.0)) / 2.0).max(egui::Vec2::ZERO);
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
             self.hide_pending = false;
@@ -739,38 +794,37 @@ impl eframe::App for LumoraApp {
         let mut cfg = self.shared.lock().config.clone();
         let time = self.epoch.elapsed().as_secs_f32();
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let animate = !minimized && !self.hide_pending && self.window.is_visible();
+        let animate = !minimized && !hiding_on_start && !closing && self.window.is_visible();
 
-        let needs_setup = (self.setup_step.is_some() || !cfg.setup_done) && SHOT_DIR.get().is_none();
+        let needs_setup =
+            (self.setup_step.is_some() || !cfg.setup_done) && SHOT_DIR.get().is_none();
         let setup_step = if needs_setup && animate && !hiding_on_start {
             Some(*self.setup_step.get_or_insert_default())
         } else {
             None
         };
+        let header_active = !needs_setup && animate;
+        let sensors_active = header_active || setup_step == Some(setup::Step::Gear);
+        let snapshot = sensors_active.then(|| self.sensors.latest());
         if !needs_setup {
-            self.header(ctx);
+            self.header(ctx, snapshot.as_ref());
             self.footer(ctx);
         }
-
-        // Read the selected view after navigation, so leaving System stops sampling
-        // in the same frame. A queued startup hide has yet to reach the OS.
-        let system_active =
-            !needs_setup && self.view == View::System && animate && !hiding_on_start;
-        let audio_active =
-            !needs_setup && self.view == View::Audio && animate && !hiding_on_start && !closing;
-        self.audio.watch(audio_active);
-        let sensors_active = system_active || setup_step == Some(setup::Step::Gear);
-        let snapshot = if sensors_active {
-            self.sensors.start();
-            let snapshot = self.sensors.latest();
-            if system_active {
-                self.system.record_temperatures(&snapshot);
-            }
-            Some(snapshot)
+        let system_active = header_active && self.view == View::System;
+        // Re-check visibility: the footer's Hide button may have just hidden the window.
+        let visible = self.window.is_visible();
+        if sensors_active && visible {
+            self.sensors
+                .start(header_active, system_active || needs_setup);
         } else {
             self.sensors.stop();
-            None
-        };
+        }
+
+        let audio_active = header_active && visible && self.view == View::Audio;
+        self.audio.watch(audio_active);
+        if let Some(snapshot) = snapshot.as_ref().filter(|_| system_active) {
+            self.system.record_temperatures(snapshot);
+        }
         if !system_active {
             self.system.pause_history();
         }
@@ -782,7 +836,7 @@ impl eframe::App for LumoraApp {
                 .frame(
                     Frame::new()
                         .fill(ui::BACKGROUND)
-                        .inner_margin(Margin::symmetric(20, 12)),
+                        .inner_margin(Margin::symmetric(18, 0)),
                 )
                 .show(ctx, |ui| {
                     self.error_banner(ui);
@@ -801,9 +855,12 @@ impl eframe::App for LumoraApp {
                         .drag_to_scroll(false)
                         .show(ui, |ui| {
                             ui.set_width((ui.available_width() - scrollbar_width).max(0.0));
+                            ui.add_space(20.0);
                             match self.view {
                                 View::Settings => return self.settings(ui, &cfg),
-                                View::Overlay => return settings::overlay(ui, cfg.overlay, &self.shared),
+                                View::Overlay => {
+                                    return settings::overlay(ui, cfg.overlay, &self.shared)
+                                }
                                 View::System => {
                                     if let Some(snapshot) = &snapshot {
                                         self.system.show(ui, snapshot, &cfg, &self.shared);
@@ -819,10 +876,11 @@ impl eframe::App for LumoraApp {
                                 View::Lighting => {}
                             }
                             self.scenes.show(ui, &mut cfg, &self.shared, &self.devices);
-                            ui.add_space(6.0);
+                            ui.add_space(12.0);
                             self.device_warnings(ui);
                             if self.devices.is_empty() {
-                                ui::card().fill(INSET).show(ui, |ui| {
+                                ui::section_heading(ui, "Devices");
+                                ui::card().show(ui, |ui| {
                                     ui.add_space(12.0);
                                     ui.vertical_centered(|ui| {
                                         let title = if self.scanning {
@@ -832,8 +890,8 @@ impl eframe::App for LumoraApp {
                                         };
                                         ui.label(RichText::new(title).size(18.0).strong());
                                         if !self.scanning {
-                                            ui.weak(
-                                                "Connect a lighting device, then select Rescan.",
+                                            ui.label(
+                                                RichText::new("Connect a lighting device, then select Rescan.").color(MUTED),
                                             );
                                         }
                                     });
@@ -844,20 +902,27 @@ impl eframe::App for LumoraApp {
 
                             let total = self.devices.iter().map(|device| device.zones.len()).sum();
                             self.lighting_mode(ui, &mut cfg);
-                            ui.add_space(4.0);
                             if cfg.sync_all {
-                                self.sync_controls(ui, &mut cfg, total, time, animate);
-                                ui.add_space(10.0);
+                                self.sync_controls(ui, &mut cfg);
                             }
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Devices").size(16.0).color(TEXT).strong());
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(zone_count(total)).size(12.0).color(MUTED),
-                                    );
-                                });
+                            ui.add_space(12.0);
+                            ui::section_strip(ui, "Devices", |ui| {
+                                ui.label(ui::numeric(zone_count(total), 12.0).color(MUTED));
                             });
                             self.device_cards(ui, &cfg, total, time, animate);
+                            if cfg.sync_all {
+                                ui.add_space(10.0);
+                                ui::section_heading(ui, "Live preview");
+                                let slots = widgets::preview_slots(ui, self.devices.len());
+                                widgets::preview(
+                                    ui,
+                                    slots.into_iter().zip(&self.devices),
+                                    cfg.effect,
+                                    time,
+                                    total,
+                                    animate,
+                                );
+                            }
                         });
                 });
         }
@@ -868,10 +933,10 @@ impl eframe::App for LumoraApp {
             let names: Vec<&str> = cfg.scenes.iter().map(|s| s.name.as_str()).collect();
             crate::tray::sync_scenes(&names);
         }
-        ctx.request_repaint_after(if sensors_active {
-            INTERVAL
-        } else if audio_active {
+        ctx.request_repaint_after(if audio_active {
             Duration::from_millis(100)
+        } else if sensors_active {
+            INTERVAL
         } else {
             Duration::from_millis(250)
         });
@@ -906,7 +971,9 @@ impl LumoraApp {
                 let [w, h] = image.size;
                 let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
                 let path = dir.join(format!("{name}.png"));
-                match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|img| img.save(&path)) {
+                match image::RgbaImage::from_raw(w as u32, h as u32, bytes)
+                    .map(|img| img.save(&path))
+                {
                     Some(Ok(())) => crate::log::line(&format!("shot saved: {}", path.display())),
                     other => crate::log::line(&format!("shot failed for {name}: {other:?}")),
                 }
@@ -924,7 +991,10 @@ impl LumoraApp {
             // Tall enough to show most of each view.
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(520.0, 1000.0)));
         }
-        self.view = view;
+        if self.view != view {
+            self.view = view;
+            ui::restart_strips(ctx);
+        }
         self.shots.frames += 1;
         // Give sensors and audio a few seconds to fill in.
         if self.shots.frames > 120 && !self.shots.requested {

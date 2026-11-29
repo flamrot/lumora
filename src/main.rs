@@ -534,6 +534,79 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        Some("--lamparray") => {
+            // Test Dynamic Lighting devices, including ones another backend
+            // drives: `lumora --lamparray [rrggbb]` lists them and, with a
+            // colour, sets every lamp for 5 s, then hands control back.
+            let color = match args.get(1) {
+                Some(s) => Some(parse_hex(s).ok_or_else(|| anyhow::anyhow!("usage: lumora --lamparray [rrggbb]"))?),
+                None => None,
+            };
+            anyhow::ensure!(
+                color.is_none() || !tray::instance_running(),
+                "Quit Lumora from the tray first: it may be controlling these devices."
+            );
+            let api = hidapi::HidApi::new()?;
+            let (mut found, warns) = devices::lamparray::discover_all(&api);
+            for w in warns {
+                println!("warning: {w}");
+            }
+            for d in &mut found {
+                let zones: Vec<String> = d.zones().iter().map(|z| z.name.clone()).collect();
+                println!("{} [{}]: zones {:?}, min interval {:?}", d.name(), d.id(), zones, d.min_interval());
+                if let Some(rgb) = color {
+                    match d.set_all(rgb) {
+                        Ok(()) => println!("  set to {:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b),
+                        Err(e) => println!("  set failed: {e:#}"),
+                    }
+                }
+            }
+            if color.is_some() && !found.is_empty() {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+            return Ok(());
+        }
+        Some("--hid-reports") => {
+            // Read-only: the reports a device declares in its descriptor.
+            // `lumora --hid-reports <vid> <pid>` (hex).
+            let vid = args.get(1).and_then(|s| u16::from_str_radix(s, 16).ok()).ok_or_else(|| anyhow::anyhow!("usage: --hid-reports <vid> <pid>"))?;
+            let pid = args.get(2).and_then(|s| u16::from_str_radix(s, 16).ok()).ok_or_else(|| anyhow::anyhow!("usage: --hid-reports <vid> <pid>"))?;
+            let api = hidapi::HidApi::new()?;
+            for info in api.device_list().filter(|d| d.vendor_id() == vid && d.product_id() == pid) {
+                println!("== page 0x{:04x} usage 0x{:04x} if {}", info.usage_page(), info.usage(), info.interface_number());
+                let dev = match info.open_device(&api) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        println!("   can't open: {e}");
+                        continue;
+                    }
+                };
+                let mut buf = [0u8; 4096];
+                match dev.get_report_descriptor(&mut buf) {
+                    Ok(n) => match devices::hid_descriptor::parse(&buf[..n]) {
+                        Ok(reports) => {
+                            for r in reports {
+                                println!(
+                                    "   {:?} report 0x{:02X}: {} bytes, collection {:04x}:{:04x}, {} fields",
+                                    r.kind, r.id, r.len(), r.collection_usage.0, r.collection_usage.1, r.fields.len()
+                                );
+                                if args.get(3).is_some_and(|a| a == "-v") {
+                                    for f in &r.fields {
+                                        println!(
+                                            "      page {:04x} usages {:02x?} @bit {} {}x{} bits{}",
+                                            f.usage_page, f.usages, f.bit_offset, f.count, f.bits, if f.constant { " const" } else { "" }
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => println!("   descriptor parse failed: {e:#}"),
+                    },
+                    Err(e) => println!("   no descriptor: {e}"),
+                }
+            }
+            return Ok(());
+        }
         Some("--hid-probe") => {
             // Read-only: descriptor + GET feature reports on vendor pages.
             let vid = args.get(1).and_then(|s| u16::from_str_radix(s, 16).ok()).unwrap_or(0x28e9);
@@ -847,6 +920,7 @@ fn main() -> anyhow::Result<()> {
     // must hand fans back and stop the machine-wide frame trace.
     fans::shutdown();
     power::shutdown();
+    devices::lamparray::release_all();
     overlay::shutdown();
     sensors::stop_overlay_trace();
     result.map_err(|e| anyhow::anyhow!("UI failed: {e}"))

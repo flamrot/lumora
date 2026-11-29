@@ -1,10 +1,12 @@
 use super::widgets::{button_surface, column_width, paint_label_sized};
-use super::{card, section_heading, ACCENT, ERROR, INSET, MUTED, SELECTED, TEXT};
+use super::{
+    card, section_strip, ACCENT, ERROR, INSET, MUTED, MUTED_ON_TILE, SURFACE, TEXT, WARNING,
+};
 use crate::power::{self, Mode, State};
 use crate::shared::Handle;
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke,
-    StrokeKind, Ui, WidgetInfo, WidgetType,
+    self, pos2, vec2, Align2, Color32, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
+    WidgetInfo, WidgetType,
 };
 use std::time::{Duration, Instant};
 
@@ -27,32 +29,20 @@ impl PowerPanel {
         }
 
         let mut picked = None;
+        section_strip(ui, "Power", |ui| {
+            if self.state.game_boost {
+                ui.label(RichText::new("Game boost on").small().color(WARNING));
+            }
+        });
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                section_heading(ui, "Power");
-                if self.change_failed {
-                    ui.label(
-                        RichText::new("Windows couldn't switch plans.")
-                            .small()
-                            .color(ERROR),
-                    );
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.state.game_boost {
-                        egui::Frame::new()
-                            .fill(SELECTED)
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Game boost on").small().color(ACCENT));
-                            });
-                    } else {
-                        ui.allocate_space(vec2(0.0, 20.0));
-                    }
-                });
-            });
-
+            if self.change_failed {
+                ui.label(
+                    RichText::new("Windows couldn't switch plans.")
+                        .small()
+                        .color(ERROR),
+                );
+            }
             let columns = if ui.available_width() >= 316.0 { 3 } else { 1 };
             let width = column_width(ui, columns);
             for row in Mode::ALL.chunks(columns) {
@@ -65,9 +55,9 @@ impl PowerPanel {
                 });
             }
 
-            let (status, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
             if self.state.mode.is_none() {
+                let (status, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                 let plan = if self.state.plan_name.is_empty() {
                     "Windows plan unavailable".to_owned()
                 } else {
@@ -107,7 +97,7 @@ fn mode_tile(ui: &mut Ui, width: f32, mode: Mode, selected: bool) -> bool {
         Mode::Balanced => "Everyday use",
         Mode::Performance => "Max game speed",
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 84.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 75.0), Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::RadioButton,
@@ -118,7 +108,7 @@ fn mode_tile(ui: &mut Ui, width: f32, mode: Mode, selected: bool) -> bool {
     });
     if ui.is_rect_visible(rect) {
         button_surface(ui, &response, rect, selected);
-        let ink = if selected { ACCENT } else { TEXT };
+        let ink = TEXT;
         mode_icon(ui, pos2(rect.center().x, rect.top() + 19.0), mode, ink);
         let text_row = |offset, height| {
             Rect::from_min_size(
@@ -136,9 +126,9 @@ fn mode_tile(ui: &mut Ui, width: f32, mode: Mode, selected: bool) -> bool {
         );
         paint_label_sized(
             ui,
-            text_row(55.0, 18.0),
+            text_row(51.0, 18.0),
             subtitle,
-            MUTED,
+            if selected { MUTED_ON_TILE } else { MUTED },
             Align2::CENTER_CENTER,
             12.0,
         );
@@ -215,7 +205,7 @@ fn gaming_toggle(ui: &mut Ui, gaming: bool) -> bool {
         let track =
             Rect::from_center_size(pos2(rect.right() - 32.0, rect.center().y), vec2(44.0, 24.0));
         let (track_fill, track_border, knob_fill, offset) = if enabled {
-            (ACCENT, ACCENT, INSET, 10.0)
+            (ACCENT, ACCENT, SURFACE, 10.0)
         } else {
             (INSET, MUTED, MUTED, -10.0)
         };

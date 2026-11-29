@@ -127,6 +127,7 @@ pub fn quit(shared: &Handle) -> ! {
     // Hand any fans Lumora controls back to the BIOS. If that fails, say so
     // rather than quietly leaving a fan at a fixed speed.
     crate::power::shutdown();
+    crate::devices::lamparray::release_all();
     if !crate::fans::shutdown() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
         let text = wide(
@@ -333,6 +334,7 @@ fn listen_for_quit(shared: Handle) {
             shared.lock().save_now();
             crate::fans::shutdown();
             crate::power::shutdown();
+            crate::devices::lamparray::release_all();
             crate::overlay::shutdown();
             crate::sensors::stop_overlay_trace();
             std::process::exit(0);

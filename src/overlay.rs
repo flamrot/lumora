@@ -776,6 +776,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // And hand controlled fans back to the BIOS.
             crate::fans::shutdown();
             crate::power::shutdown();
+            crate::devices::lamparray::release_all();
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

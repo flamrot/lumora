@@ -44,11 +44,11 @@ impl AudioPanel {
 
     pub fn show(&mut self, ui: &mut Ui) {
         let Some(snapshot) = audio::latest() else {
-            ui.label(RichText::new("Loading audio…").color(MUTED));
+            audio_status(ui, "Loading audio…", MUTED);
             return;
         };
         if snapshot.error.is_some() {
-            ui.label(RichText::new("Windows audio is unavailable.").color(ERROR));
+            audio_status(ui, "Windows audio is unavailable.", ERROR);
             return;
         }
 
@@ -75,10 +75,13 @@ impl AudioPanel {
             devices(ui);
         }
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         section_heading(ui, "Apps");
         if snapshot.apps.is_empty() {
-            ui.label(RichText::new("Play something and it shows up here.").color(MUTED));
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Play something and it shows up here.").color(MUTED));
+            });
         }
         let mut apps: Vec<_> = snapshot.apps.iter().collect();
         if pointer_down || pointer_released {
@@ -103,16 +106,18 @@ impl AudioPanel {
             Flow::Output => ("Speakers", "No speakers found", "Speaker volume"),
             Flow::Input => ("Mic", "No mic found", "Mic level"),
         };
+        ui.set_width(width);
+        super::section_strip(ui, title, |ui| {
+            if flow == Flow::Input && mic_hotkey_registered() {
+                ui.label(
+                    RichText::new(MIC_HOTKEY_LABEL)
+                        .font(super::label_font(12.0))
+                        .color(MUTED),
+                );
+            }
+        });
         frame.show(ui, |ui| {
             ui.set_width(width - frame.total_margin().sum().x);
-            ui.horizontal(|ui| {
-                section_heading(ui, title);
-                if flow == Flow::Input && mic_hotkey_registered() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(MIC_HOTKEY_LABEL).small().color(MUTED));
-                    });
-                }
-            });
             if let Some(device) = device {
                 ui.add(
                     Label::new(RichText::new(short_device_name(&device.name)).color(MUTED))
@@ -234,6 +239,7 @@ impl AudioPanel {
         let response = ui
             .scope(|ui| {
                 ui.spacing_mut().slider_width = width.max(24.0);
+                ui.visuals_mut().selection.bg_fill = ACCENT;
                 ui.add(
                     Slider::new(&mut value, 0.0..=100.0)
                         .step_by(1.0)
@@ -256,15 +262,24 @@ impl AudioPanel {
         }
         ui.add_sized(
             vec2(PERCENT_WIDTH, ui.spacing().interact_size.y),
-            Label::new(
-                RichText::new(format!("{:.0}%", 100.0 * value))
-                    .small()
-                    .color(MUTED),
-            )
+            Label::new(super::numeric_job(
+                ui,
+                &format!("{:.0}%", 100.0 * value),
+                super::label_font(13.0),
+                MUTED,
+            ))
             .truncate(),
         );
         changed.then_some(value)
     }
+}
+
+fn audio_status(ui: &mut Ui, message: &str, color: egui::Color32) {
+    section_heading(ui, "Audio");
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(message).color(color));
+    });
 }
 
 fn mute_button(ui: &mut Ui, muted: bool, name: &str) -> bool {
@@ -272,7 +287,10 @@ fn mute_button(ui: &mut Ui, muted: bool, name: &str) -> bool {
     let height = ui.spacing().interact_size.y;
     let mut button = selectable_button(action, muted).min_size(vec2(MUTE_WIDTH, height));
     if muted {
-        button = button.stroke(egui::Stroke::new(1.0_f32, ERROR)).fill(INSET);
+        button = selectable_button(RichText::new(action).color(ERROR), muted)
+            .min_size(vec2(MUTE_WIDTH, height))
+            .stroke(egui::Stroke::new(1.0_f32, ERROR))
+            .fill(INSET);
     }
     ui.add(button)
         .on_hover_text(format!("{action} {name}"))

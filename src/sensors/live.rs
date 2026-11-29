@@ -1,14 +1,20 @@
-//! Live sensor feed for the app's System view: samples on its own thread
-//! (so the UI never waits on drivers or bus locks) only while started.
+//! Sensor feed for the main window. Driver and bus calls stay off the UI thread.
 
-use super::{FpsMode, Sampler, Snapshot, INTERVAL};
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::{fps_etw, fps_session, FpsMode, Sampler, Snapshot, INTERVAL};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 #[derive(Default)]
 pub struct LiveSensors {
     latest: Arc<Mutex<Snapshot>>,
-    running: Option<Arc<AtomicBool>>,
+    worker: Option<(Arc<Sampling>, JoinHandle<()>)>,
+}
+
+struct Sampling {
+    running: AtomicBool,
+    with_fps: AtomicBool,
+    with_fans: AtomicBool,
 }
 
 impl LiveSensors {
@@ -16,41 +22,78 @@ impl LiveSensors {
         Self::default()
     }
 
-    /// Start sampling (no-op if already running). Includes fans.
-    pub fn start(&mut self) {
-        if self.running.is_some() {
-            return;
-        }
-        let flag = Arc::new(AtomicBool::new(true));
-        let (run, latest) = (flag.clone(), self.latest.clone());
-        let spawned = std::thread::Builder::new().name("live-sensors".into()).spawn(move || {
-            let mut sampler = Sampler::new(FpsMode::Off, true);
-            while run.load(Ordering::SeqCst) {
-                let snap = sampler.sample();
-                // Not after stop(): it cleared the feed and must stay clear.
-                // The flag is checked while holding the lock stop() takes to
-                // clear, so a stopped worker can never publish after the reset.
-                if let Ok(mut l) = latest.lock() {
-                    if run.load(Ordering::SeqCst) {
-                        *l = snap;
-                    }
-                }
-                std::thread::sleep(INTERVAL);
+    pub fn start(&mut self, with_fps: bool, with_fans: bool) {
+        if let Some((sampling, worker)) = &self.worker {
+            if sampling.running.load(Relaxed) && !worker.is_finished() {
+                sampling.with_fps.store(with_fps, Relaxed);
+                sampling.with_fans.store(with_fans, Relaxed);
+                return;
             }
+            // Wait for the old trace to be released without blocking the UI.
+            if !worker.is_finished() {
+                return;
+            }
+        }
+        let sampling = Arc::new(Sampling {
+            running: AtomicBool::new(true),
+            with_fps: AtomicBool::new(with_fps),
+            with_fans: AtomicBool::new(with_fans),
         });
-        if spawned.is_ok() {
-            self.running = Some(flag);
+        let (options, latest) = (sampling.clone(), self.latest.clone());
+        let spawned = thread::Builder::new()
+            .name("live-sensors".into())
+            .spawn(move || {
+                let mut sampler = Sampler::new(FpsMode::Off, true);
+                let mut trace = None;
+                while options.running.load(Relaxed) {
+                    let game =
+                        options.with_fps.load(Relaxed) && crate::gaming::fullscreen_app_in_front();
+                    let pid = if game {
+                        fps_etw::foreground_pid()
+                    } else {
+                        None
+                    };
+                    if pid.is_some() && trace.is_none() {
+                        trace = Some(fps_etw::EtwFps::start(&fps_session("Scorebug"), true).ok());
+                    } else if pid.is_none() {
+                        trace = None;
+                    }
+
+                    let mut snap = sampler.sample_with_fans(options.with_fans.load(Relaxed));
+                    snap.fps = pid.and_then(|pid| {
+                        let etw = trace.as_ref().and_then(Option::as_ref);
+                        if let Some(etw) = etw.filter(|etw| etw.measured(pid)) {
+                            etw.fps(pid)
+                        } else {
+                            etw.and_then(|etw| etw.fps(pid)).or(snap.fps)
+                        }
+                    });
+
+                    snap.fps_low = None;
+                    snap.fps_high = None;
+
+                    if let Ok(mut current) = latest.lock() {
+                        if options.running.load(Relaxed) {
+                            *current = snap;
+                        }
+                    }
+                    thread::park_timeout(INTERVAL);
+                }
+            });
+        if let Ok(worker) = spawned {
+            self.worker = Some((sampling, worker));
         }
     }
 
-    /// Stop sampling; the thread releases the sensors within one interval.
     pub fn stop(&mut self) {
-        if let Some(flag) = self.running.take() {
-            flag.store(false, Ordering::SeqCst);
+        if let Some((sampling, worker)) = &self.worker {
+            sampling.running.store(false, Relaxed);
+            worker.thread().unpark();
         }
-        // Don't serve a stale reading when started again.
-        if let Ok(mut l) = self.latest.lock() {
-            *l = Snapshot::default();
+        // Hold the same lock used when publishing so a stopped worker cannot
+        // replace the cleared snapshot.
+        if let Ok(mut current) = self.latest.lock() {
+            *current = Snapshot::default();
         }
     }
 
