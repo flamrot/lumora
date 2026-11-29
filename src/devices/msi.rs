@@ -35,8 +35,10 @@ const EFFECT_STATIC: u8 = 0x01;
 /// Brightness 100% (level 10 << 2), speed 0.
 const DEFAULT_SPEED_BRIGHTNESS: u8 = 10 << 2;
 
-/// Boards known to use the 185-byte protocol.
-const SUPPORTED_PIDS: &[(u16, &str)] = &[(0x7B93, "MPG X570 Gaming Pro Carbon WiFi")];
+/// Boards confirmed on real hardware. Other MSI boards whose controller
+/// declares the same 185-byte report 0x52 are driven too, marked
+/// experimental (OpenRGB likewise picks the protocol by report size).
+const CONFIRMED_PIDS: &[(u16, &str)] = &[(0x7B93, "MPG X570 Gaming Pro Carbon WiFi")];
 
 struct MsiZone {
     name: &'static str,
@@ -45,14 +47,52 @@ struct MsiZone {
 }
 
 fn zone_map() -> Vec<MsiZone> {
-    vec![
+    let mut zones = vec![
         // ONBOARD0 carries the onboard sync flag (0x81); JPIPE1/2 are the
-        // board's light pipes. ONBOARD1..9 are unused slots on this board.
+        // board's light pipes. ONBOARD1..9 are unused slots on the X570.
         MsiZone { name: "Onboard LEDs", blocks: vec![74, 11, 21] },
         MsiZone { name: "JRGB1 (12V RGB header)", blocks: vec![1] },
-        MsiZone { name: "JRAINBOW1 (5V ARGB header)", blocks: vec![31] },
-        MsiZone { name: "JRAINBOW2 (5V ARGB header)", blocks: vec![42] },
-    ]
+    ];
+    // No JRGB2 zone: where it lives in the packet differs per model (e.g. an
+    // onboard block on some Z590 boards), so it waits for a per-model table.
+    zones.push(MsiZone { name: "JRAINBOW1 (5V ARGB header)", blocks: vec![31] });
+    zones.push(MsiZone { name: "JRAINBOW2 (5V ARGB header)", blocks: vec![42] });
+    zones
+}
+
+/// Boards that need a minimum controller (APROM) firmware for these writes
+/// (from OpenRGB's board table).
+const MIN_FIRMWARE: &[(u16, u8)] = &[(0x7C56, 6)];
+
+/// Read the controller's APROM firmware version: output report 0x01 with
+/// command 0xB0, answer byte 2. None if it doesn't answer.
+fn read_aprom(dev: &HidDevice) -> Option<u8> {
+    let mut req = [0xCCu8; 64];
+    req[0] = 0x01;
+    req[1] = 0xB0;
+    dev.write(&req).ok()?;
+    let mut resp = [0u8; 64];
+    for _ in 0..4 {
+        let n = dev.read_timeout(&mut resp, 500).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if resp[0] == 0x01 && resp[1] == 0xB0 {
+            return Some(resp[2]);
+        }
+    }
+    None
+}
+
+/// Does this HID interface declare the 185-byte Mystic Light report?
+fn declares_185(dev: &HidDevice) -> bool {
+    let mut buf = [0u8; 4096];
+    let Ok(n) = dev.get_report_descriptor(&mut buf) else { return false };
+    super::hid_descriptor::parse(&buf[..n]).is_ok_and(|reports| {
+        reports.iter().any(|r| {
+            r.id == REPORT_ID && r.kind == super::hid_descriptor::Kind::Feature && r.len() == PACKET_LEN
+        })
+    })
 }
 
 pub fn read_packet(dev: &HidDevice) -> Result<[u8; PACKET_LEN]> {
@@ -79,6 +119,8 @@ pub struct MsiBoard {
     state: [u8; PACKET_LEN],
     map: Vec<MsiZone>,
     zones: Vec<Zone>,
+    /// Model confirmed on real hardware (others are experimental).
+    confirmed: bool,
 }
 
 impl MsiBoard {
@@ -143,24 +185,45 @@ impl RgbDevice for MsiBoard {
     fn min_interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(66)
     }
+    fn experimental(&self) -> bool {
+        !self.confirmed
+    }
 }
 
-/// Find the Mystic Light HID interface (the one that answers report 0x52).
-pub fn open_raw(api: &HidApi) -> Result<Option<(HidDevice, u16, &'static str)>> {
+/// Find the Mystic Light HID interface (the one that declares and answers
+/// the 185-byte report 0x52). Returns (device, pid, model, confirmed).
+pub fn open_raw(api: &HidApi) -> Result<Option<(HidDevice, u16, String, bool)>> {
     for info in api.device_list().filter(|d| d.vendor_id() == MSI_VID) {
-        let Some(&(pid, model)) = SUPPORTED_PIDS.iter().find(|(p, _)| *p == info.product_id()) else {
-            continue;
-        };
+        let pid = info.product_id();
+        let confirmed = CONFIRMED_PIDS.iter().find(|(p, _)| *p == pid);
         let Ok(dev) = info.open_device(api) else { continue };
+        if !declares_185(&dev) {
+            continue;
+        }
+        if let Some(&(_, min)) = MIN_FIRMWARE.iter().find(|(p, _)| *p == pid) {
+            match read_aprom(&dev) {
+                Some(v) if v >= min => {}
+                v => {
+                    crate::log::line(&format!(
+                        "MSI 1462:{pid:04x}: firmware {v:?} is older than the {min} this board needs; not controlling it"
+                    ));
+                    continue;
+                }
+            }
+        }
         if read_packet(&dev).is_ok() {
-            return Ok(Some((dev, pid, model)));
+            let model = match confirmed {
+                Some((_, name)) => name.to_string(),
+                None => format!("Mystic Light board (MS-{pid:04X})"),
+            };
+            return Ok(Some((dev, pid, model, confirmed.is_some())));
         }
     }
     Ok(None)
 }
 
 pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
-    let Some((dev, pid, model)) = open_raw(api)? else { return Ok(vec![]) };
+    let Some((dev, pid, model, confirmed)) = open_raw(api)? else { return Ok(vec![]) };
     let state = read_packet(&dev)?;
 
     // Keep a copy of the board's original state the first time we see it,
@@ -187,7 +250,8 @@ pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
     Ok(vec![Box::new(MsiBoard {
         dev,
         id,
-        name: model.to_string(),
+        name: model,
+        confirmed,
         state,
         map,
         zones,

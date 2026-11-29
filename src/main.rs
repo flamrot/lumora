@@ -725,7 +725,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--msi-dump") => {
             let api = hidapi::HidApi::new()?;
-            let Some((dev, pid, model)) = devices::msi::open_raw(&api)? else {
+            let Some((dev, pid, model, _)) = devices::msi::open_raw(&api)? else {
                 println!("No supported MSI Mystic Light controller found.");
                 return Ok(());
             };
@@ -752,7 +752,7 @@ fn main() -> anyhow::Result<()> {
                 "Lumora is running and would overwrite the restore. Quit it from the tray first."
             );
             let api = hidapi::HidApi::new()?;
-            let Some((dev, pid, _)) = devices::msi::open_raw(&api)? else {
+            let Some((dev, pid, _, _)) = devices::msi::open_raw(&api)? else {
                 anyhow::bail!("No supported MSI Mystic Light controller found.");
             };
             let path = devices::msi::backup_dir()
