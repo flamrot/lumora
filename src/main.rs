@@ -30,6 +30,7 @@ mod pawnio;
 mod power;
 mod platform;
 mod power_types;
+mod profiles;
 mod sensors;
 mod shared;
 mod smbus;
@@ -904,6 +905,8 @@ fn main() -> anyhow::Result<()> {
     log::line(&format!("loaded: ram_kit {:?}, overlay.enabled {}", startup.ram_kit, startup.overlay.enabled));
     fans::spawn(startup.fan_control.clone());
     log::line("startup: fans ok");
+    // Game profiles first: the overlay and power watcher read them.
+    profiles::set(&startup.game_profiles);
     // The performance overlay runs on its own thread (Ctrl+Shift+F9 toggles it).
     overlay::spawn(startup.overlay);
     log::line("startup: overlay ok");

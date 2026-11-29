@@ -393,7 +393,7 @@ impl SystemPanel {
                                     .get(&fan.index)
                                     .filter(|name| !name.is_empty())
                                     .map_or(default_name.as_str(), String::as_str);
-                                if fan_name_label(ui, name) {
+                                if desk::widgets::rename_label(ui, name) {
                                     next_edit = Some(FanNameEdit {
                                         index: fan.index,
                                         name: name.to_owned(),
@@ -485,48 +485,6 @@ fn fan_controls(ui: &mut Ui, index: usize, current: FanSetting) -> Option<FanSet
         }
     });
     (setting != current).then_some(setting)
-}
-
-fn fan_name_label(ui: &mut Ui, name: &str) -> bool {
-    let label_width = (ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(0.0);
-    let label = ui
-        .scope(|ui| {
-            ui.set_max_width(label_width);
-            ui.add(
-                egui::Label::new(name)
-                    .truncate()
-                    .selectable(false)
-                    .sense(Sense::CLICK),
-            )
-        })
-        .inner;
-
-    let (rect, button) = ui.allocate_exact_size(vec2(24.0, 26.0), Sense::click());
-    let description = format!("Rename {name}");
-    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &description));
-    let button = button
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(description);
-    let color = if button.hovered() || button.has_focus() {
-        TEXT
-    } else {
-        MUTED
-    };
-    let center = rect.center();
-    let stroke = Stroke::new(1.25_f32, color);
-    ui.painter().add(egui::Shape::closed_line(
-        vec![
-            center + vec2(-5.0, 5.0),
-            center + vec2(-4.0, 1.0),
-            center + vec2(2.5, -5.5),
-            center + vec2(5.5, -2.5),
-            center + vec2(-1.0, 4.0),
-        ],
-        stroke,
-    ));
-    ui.painter()
-        .line_segment([center + vec2(0.5, -3.5), center + vec2(3.5, -0.5)], stroke);
-    label.double_clicked() || label.triple_clicked() || button.clicked()
 }
 
 fn value<T>(value: Option<T>, format: impl FnOnce(T) -> String) -> String {

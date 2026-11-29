@@ -23,6 +23,8 @@ pub use crate::overlay_types::*;
 
 const WM_APP_CONFIG: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
+/// Re-evaluate visibility with the current settings (see `recheck`).
+const WM_APP_RECHECK: u32 = WM_APP + 3;
 const HOTKEY_ID: i32 = 1;
 const TIMER_ID: usize = 1;
 /// "In games" mode: checks once a second whether a game is in front.
@@ -252,6 +254,13 @@ fn run() {
                 take_pending_config(true);
                 continue;
             }
+            if msg.hwnd.is_null() && msg.message == WM_APP_RECHECK {
+                let cfg = STATE.with(|s| s.borrow().as_ref().map(|st| st.cfg));
+                if let Some(cfg) = cfg {
+                    set_config(cfg, false);
+                }
+                continue;
+            }
             if msg.hwnd.is_null() && msg.message == WM_APP_SHUTDOWN {
                 // Drop the sampler (and its ETW trace) on the thread that owns it.
                 STATE.with(|s| {
@@ -304,12 +313,39 @@ fn set_config(cfg: OverlayConfig, preview: bool) {
     // With every stat turned off there's nothing to show: hide the bar and
     // stop sampling rather than draw an empty box.
     let on = cfg.enabled && cfg.any_stat();
-    if on && cfg.when == When::InGames {
+    // Games are watched in "In games" mode, and whenever a game profile
+    // shows or hides the overlay for its game.
+    if (on && cfg.when == When::InGames) || crate::profiles::any_overlay_choice() {
         unsafe { SetTimer(hwnd, WATCH_ID, WATCH_MS, None) };
-        set_visible(preview_active() || crate::gaming::fullscreen_app_in_front());
     } else {
         unsafe { KillTimer(hwnd, WATCH_ID) };
-        set_visible(on);
+    }
+    // The settings preview only shows a bar that is switched on (never one
+    // that was just turned off).
+    set_visible((on && preview_active()) || desired(&cfg));
+}
+
+/// Should the bar be on screen now? The game's profile decides first (show
+/// or hide for that game), then the Show setting.
+fn desired(cfg: &OverlayConfig) -> bool {
+    if !cfg.any_stat() {
+        return false;
+    }
+    let game = crate::gaming::fullscreen_app_in_front();
+    if game {
+        if let Some(show) = crate::profiles::active().and_then(|p| p.overlay) {
+            return show;
+        }
+    }
+    cfg.enabled && (cfg.when == When::Always || game)
+}
+
+/// Re-evaluate after a setting that isn't the overlay's own changed (e.g. a
+/// game profile's overlay choice). No preview.
+pub fn recheck() {
+    let tid = THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe { PostThreadMessageW(tid, WM_APP_RECHECK, 0, 0) };
     }
 }
 
@@ -323,7 +359,9 @@ fn preview_active() -> bool {
 /// when it has been gone for two checks (so a brief focus change doesn't
 /// restart the sensors).
 fn watch() {
-    let want = preview_active() || crate::gaming::fullscreen_app_in_front();
+    let cfg = STATE.with(|s| s.borrow().as_ref().map(|st| st.cfg));
+    let Some(cfg) = cfg else { return };
+    let want = (cfg.enabled && cfg.any_stat() && preview_active()) || desired(&cfg);
     let change = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let st = s.as_mut()?;

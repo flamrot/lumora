@@ -5,7 +5,7 @@ use crate::sensors::{Snapshot, INTERVAL};
 use crate::shared::Handle;
 use crate::tray::{self, Window};
 use crate::ui::{
-    self, audio, keys, scenes, settings, setup, system, widgets, ACCENT, ERROR, MUTED, SURFACE,
+    self, audio, games, keys, scenes, settings, setup, system, widgets, ACCENT, ERROR, MUTED, SURFACE,
     TEXT, WARNING,
 };
 use crate::worker::{self, DeviceMeta, Event};
@@ -38,6 +38,7 @@ enum View {
     Lighting,
     System,
     Audio,
+    Games,
     Overlay,
     Settings,
 }
@@ -67,6 +68,7 @@ pub struct LumoraApp {
     sensors: LiveSensors,
     system: system::SystemPanel,
     audio: audio::AudioPanel,
+    games: games::GamesPanel,
 }
 
 impl LumoraApp {
@@ -115,6 +117,7 @@ impl LumoraApp {
             sensors: LiveSensors::new(),
             system: system::SystemPanel::default(),
             audio: audio::AudioPanel::default(),
+            games: games::GamesPanel::default(),
         }
     }
 
@@ -179,18 +182,20 @@ impl LumoraApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let width = ((ui.available_width() - 24.0) / 5.0).min(81.0);
+                    let width = widgets::column_width(ui, 6).min(81.0);
                     let caps = crate::platform::caps();
                     for (view, label) in [
                         (View::Lighting, "LIGHTING"),
                         (View::System, "SYSTEM"),
                         (View::Audio, "AUDIO"),
+                        (View::Games, "GAMES"),
                         (View::Overlay, "OVERLAY"),
                     ] {
                         // Tabs whose backend this system doesn't have yet are hidden.
                         let available = match view {
                             View::Audio => caps.audio_per_app,
                             View::Overlay => caps.overlay,
+                            View::Games => caps.game_profiles,
                             _ => true,
                         };
                         if available {
@@ -235,6 +240,7 @@ impl LumoraApp {
                         if button.clicked()
                         {
                             self.system.finish_fan_name(ctx, &self.shared);
+                            self.games.finish_name(ctx, &self.shared);
                             if tray::is_active() {
                                 self.sensors.stop();
                                 self.window.hide();
@@ -813,7 +819,6 @@ fn slider(
 impl eframe::App for LumoraApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
-        self.shared.lock().save_if_due();
 
         // eframe forces the window visible after painting its first frame
         // (egui may run several passes before that), so a --tray start
@@ -890,7 +895,12 @@ impl eframe::App for LumoraApp {
         }
 
         let audio_active = header_active && visible && self.view == View::Audio;
+        let games_active = header_active && visible && self.view == View::Games;
         self.audio.watch(audio_active);
+        if !games_active {
+            self.games.finish_name(ctx, &self.shared);
+            self.games.pause();
+        }
         if let Some(snapshot) = snapshot.as_ref().filter(|_| system_active) {
             self.system.record_temperatures(snapshot);
         }
@@ -917,6 +927,7 @@ impl eframe::App for LumoraApp {
                             View::Lighting => "lighting",
                             View::System => "system",
                             View::Audio => "audio",
+                            View::Games => "games",
                             View::Overlay => "overlay",
                             View::Settings => "settings",
                         })
@@ -939,6 +950,12 @@ impl eframe::App for LumoraApp {
                                 View::Audio => {
                                     if audio_active {
                                         self.audio.show(ui);
+                                    }
+                                    return;
+                                }
+                                View::Games => {
+                                    if games_active {
+                                        self.games.show(ui, &cfg, &self.shared);
                                     }
                                     return;
                                 }
@@ -1000,19 +1017,26 @@ impl eframe::App for LumoraApp {
                 });
         }
 
-        let cfg = self.shared.lock().config.clone();
+        let (cfg, save_delay) = {
+            let mut shared = self.shared.lock();
+            let save_delay = shared.save_if_due();
+            (shared.config.clone(), save_delay)
+        };
+        if let Some(delay) = save_delay {
+            ctx.request_repaint_after(delay);
+        }
         crate::tray::sync_lights_off(cfg.lights_off_in_games);
         {
             let names: Vec<&str> = cfg.scenes.iter().map(|s| s.name.as_str()).collect();
             crate::tray::sync_scenes(&names);
         }
-        ctx.request_repaint_after(if audio_active {
-            Duration::from_millis(100)
-        } else if sensors_active {
-            INTERVAL
-        } else {
-            Duration::from_millis(250)
-        });
+        if audio_active {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if sensors_active && visible {
+            ctx.request_repaint_after(INTERVAL);
+        } else if self.view != View::Games {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         if let Some(dir) = SHOT_DIR.get() {
             self.take_shots(ctx, dir);
         }
@@ -1022,10 +1046,11 @@ impl eframe::App for LumoraApp {
 impl LumoraApp {
     /// Screenshot mode: show each view, wait for live data, save a PNG.
     fn take_shots(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
-        const VIEWS: [(View, &str); 5] = [
+        const VIEWS: [(View, &str); 6] = [
             (View::Lighting, "lighting"),
             (View::System, "system"),
             (View::Audio, "audio"),
+            (View::Games, "games"),
             (View::Overlay, "overlay"),
             (View::Settings, "settings"),
         ];

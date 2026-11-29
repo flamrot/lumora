@@ -42,6 +42,24 @@ pub struct Config {
     /// Per-key colours painted in the key editor: device id -> LED name ->
     /// colour. Drawn on top of every scene (not while lights are off).
     pub key_colors: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Rgb>>,
+    /// Per-game settings, applied while that game is the fullscreen app in front.
+    pub game_profiles: Vec<GameProfile>,
+}
+
+/// Settings for one game. `None` means "use the normal setting".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GameProfile {
+    /// Program file name, lower case (e.g. "riskofrain2.exe").
+    pub exe: String,
+    /// Name shown in the Games tab.
+    pub name: String,
+    /// Lighting scene while playing (by name).
+    pub scene: Option<String>,
+    /// Power mode while playing.
+    pub power: Option<crate::power::Mode>,
+    /// Show (true) or hide (false) the in-game overlay for this game.
+    pub overlay: Option<bool>,
 }
 
 /// A saved lighting look: everything that decides the colours.
@@ -118,6 +136,7 @@ impl Default for Config {
             active_scene: None,
             performance_while_gaming: false,
             key_colors: Default::default(),
+            game_profiles: Vec::new(),
         }
     }
 }
@@ -215,6 +234,15 @@ impl Config {
     }
 
     /// The scene used while gaming, if one is chosen and still exists.
+    /// The scene for the game in front: its profile's scene, else the
+    /// general "in games" scene. (Only meaningful while a game is in front.)
+    pub fn scene_for_game(&self, profile: Option<&GameProfile>) -> Option<&Scene> {
+        match profile.and_then(|p| p.scene.as_deref()) {
+            Some(name) => self.scene(name),
+            None => self.game_scene(),
+        }
+    }
+
     pub fn game_scene(&self) -> Option<&Scene> {
         self.game_scene.as_deref().and_then(|n| self.scene(n))
     }
@@ -274,7 +302,10 @@ impl Config {
         }
         let Some(s) = self.scenes.iter_mut().find(|s| s.name == old) else { return false };
         s.name = new.into();
-        for r in [&mut self.game_scene, &mut self.active_scene] {
+        for r in [&mut self.game_scene, &mut self.active_scene]
+            .into_iter()
+            .chain(self.game_profiles.iter_mut().map(|profile| &mut profile.scene))
+        {
             if r.as_deref() == Some(old) {
                 *r = Some(new.into());
             }
@@ -284,7 +315,10 @@ impl Config {
 
     pub fn delete_scene(&mut self, name: &str) {
         self.scenes.retain(|s| s.name != name);
-        for r in [&mut self.game_scene, &mut self.active_scene] {
+        for r in [&mut self.game_scene, &mut self.active_scene]
+            .into_iter()
+            .chain(self.game_profiles.iter_mut().map(|profile| &mut profile.scene))
+        {
             if r.as_deref() == Some(name) {
                 *r = None;
             }

@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 
 pub mod audio;
+pub mod games;
 pub mod keys;
 mod power;
 pub mod scenes;

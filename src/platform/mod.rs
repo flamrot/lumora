@@ -16,14 +16,16 @@ pub struct Caps {
     pub autostart: bool,
     /// RAM lighting (needs SMBus access).
     pub ram_lighting: bool,
+    /// Game profiles (needs fullscreen game detection).
+    pub game_profiles: bool,
 }
 
 pub fn caps() -> Caps {
     if cfg!(windows) {
-        Caps { fans: true, power: true, audio_per_app: true, overlay: true, autostart: true, ram_lighting: true }
+        Caps { fans: true, power: true, audio_per_app: true, overlay: true, autostart: true, ram_lighting: true, game_profiles: true }
     } else {
         // Linux/macOS: start at login works; the rest is planned.
-        Caps { fans: false, power: false, audio_per_app: false, overlay: false, autostart: true, ram_lighting: false }
+        Caps { fans: false, power: false, audio_per_app: false, overlay: false, autostart: true, ram_lighting: false, game_profiles: false }
     }
 }
 

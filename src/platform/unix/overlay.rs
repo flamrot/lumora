@@ -16,3 +16,7 @@ pub fn apply(_cfg: OverlayConfig) {}
 pub fn shutdown() {}
 
 pub fn on_hotkey_toggle(_cb: fn(bool)) {}
+
+/// Re-evaluate visibility after another setting changed. Linux/macOS
+/// support: planned (no overlay yet).
+pub fn recheck() {}
