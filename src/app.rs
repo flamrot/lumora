@@ -531,6 +531,14 @@ impl LumoraApp {
                                         .halign(Align::Max)
                                         .truncate(),
                                     );
+                                    if device.experimental {
+                                        ui.label(
+                                            RichText::new("EXPERIMENTAL")
+                                                .font(ui::semibold(11.0))
+                                                .color(ui::WARNING),
+                                        )
+                                        .on_hover_text("Not confirmed on this model yet. Tell us if it works.");
+                                    }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(
                                             egui::Label::new(

@@ -1,7 +1,10 @@
 //! Device abstraction. Every lighting backend (Logitech, MSI board, RAM, ...)
 //! implements [`RgbDevice`] and is discovered through [`discover_all`].
 
+pub mod asrock_polychrome_usb;
+pub mod asus_aura_usb;
 pub mod ene_ram;
+pub mod gigabyte_fusion2;
 pub mod hid_descriptor;
 pub mod lamparray;
 pub mod logitech;
@@ -71,6 +74,12 @@ pub trait RgbDevice: Send {
     fn refresh_interval(&self) -> Option<std::time::Duration> {
         None
     }
+
+    /// True for backends written from protocol documentation but not yet
+    /// confirmed on this model; the UI marks them "Experimental".
+    fn experimental(&self) -> bool {
+        false
+    }
 }
 
 /// Probe every backend and return the devices that answered.
@@ -91,6 +100,16 @@ pub fn discover_all(ram_kit: crate::config::RamKit) -> (Vec<Box<dyn RgbDevice>>,
             match logitech::discover(&api) {
                 Ok(found) => devices.extend(found),
                 Err(e) => warnings.push(format!("Logitech: {e:#}")),
+            }
+            for (brand, found) in [
+                ("ASUS", asus_aura_usb::discover(&api)),
+                ("Gigabyte", gigabyte_fusion2::discover(&api)),
+                ("ASRock", asrock_polychrome_usb::discover(&api)),
+            ] {
+                match found {
+                    Ok(found) => devices.extend(found),
+                    Err(e) => warnings.push(format!("{brand}: {e:#}")),
+                }
             }
             // Windows Dynamic Lighting devices, except ones a dedicated
             // backend above already drives (ids are "brand:vid:pid[:serial]").

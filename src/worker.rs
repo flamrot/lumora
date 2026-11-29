@@ -18,6 +18,8 @@ pub struct DeviceMeta {
     pub id: String,
     pub name: String,
     pub zones: Vec<String>,
+    /// Backend not yet confirmed on real hardware of this model.
+    pub experimental: bool,
 }
 
 pub enum Command {
@@ -98,6 +100,7 @@ impl Worker {
                 id: id.clone(),
                 name: d.name(),
                 zones: d.zones().iter().map(|z| z.name.clone()).collect(),
+                experimental: d.experimental(),
             })
             .collect();
         let _ = self.events.send(Event::Devices { devices: meta, warnings });
