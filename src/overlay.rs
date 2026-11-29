@@ -28,15 +28,44 @@ pub enum Corner {
     BottomRight,
 }
 
+/// When the bar is on screen (while `enabled`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum When {
+    Always,
+    /// Only while a fullscreen or borderless game is in front.
+    #[default]
+    InGames,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Layout {
+    /// One line.
+    #[default]
+    Horizontal,
+    /// One line per group (FPS, CPU, GPU, RAM).
+    Vertical,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
+    /// Master switch (the hotkey and tray item flip this). Off = never shown.
     pub enabled: bool,
+    pub when: When,
+    pub layout: Layout,
     pub corner: Corner,
     pub show_fps: bool,
     pub show_cpu: bool,
     pub show_gpu: bool,
     pub show_ram: bool,
+    /// Details inside the groups above.
+    pub fps_range: bool,
+    pub cpu_usage: bool,
+    pub cpu_temp: bool,
+    pub cpu_clock: bool,
+    pub gpu_usage: bool,
+    pub gpu_temp: bool,
+    pub gpu_vram: bool,
     /// 0.3 ..= 1.0
     pub opacity: f32,
 }
@@ -45,13 +74,32 @@ impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            when: When::InGames,
+            layout: Layout::Horizontal,
             corner: Corner::TopLeft,
             show_fps: true,
             show_cpu: true,
             show_gpu: true,
             show_ram: true,
+            fps_range: true,
+            cpu_usage: true,
+            cpu_temp: true,
+            cpu_clock: true,
+            gpu_usage: true,
+            gpu_temp: true,
+            gpu_vram: true,
             opacity: 0.85,
         }
+    }
+}
+
+impl OverlayConfig {
+    /// Is at least one stat chosen? (Otherwise there is nothing to draw.)
+    pub fn any_stat(&self) -> bool {
+        self.show_fps
+            || (self.show_cpu && (self.cpu_usage || self.cpu_temp || self.cpu_clock))
+            || (self.show_gpu && (self.gpu_usage || self.gpu_temp || self.gpu_vram))
+            || self.show_ram
     }
 }
 
@@ -59,6 +107,13 @@ const WM_APP_CONFIG: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 const HOTKEY_ID: i32 = 1;
 const TIMER_ID: usize = 1;
+/// "In games" mode: checks once a second whether a game is in front.
+const WATCH_ID: usize = 2;
+const WATCH_MS: u32 = 1000;
+/// How long the bar shows after a settings change in "In games" mode, so
+/// the change can be seen without starting a game.
+const PREVIEW: std::time::Duration = std::time::Duration::from_secs(6);
+const ROW_GAP: i32 = 2;
 const MARGIN: i32 = 8;
 const PAD_X: i32 = 10;
 const PAD_Y: i32 = 5;
@@ -137,7 +192,12 @@ struct State {
     sampler: Option<Sampler>,
     snap: Snapshot,
     fonts: [HFONT; 3],
-    pieces: Vec<Piece>,
+    /// One row of pieces per line (one row when horizontal).
+    rows: Vec<Vec<Piece>>,
+    /// "In games" mode: show until then even without a game (preview).
+    preview_until: Option<std::time::Instant>,
+    /// "In games" mode: checks in a row that found no game.
+    misses: u8,
     /// DPI of the monitor the overlay is on (96 = 100%).
     dpi: u32,
 }
@@ -259,17 +319,19 @@ fn run() {
                 sampler: None,
                 snap: Snapshot::default(),
                 fonts: [std::ptr::null_mut(); 3],
-                pieces: Vec::new(),
+                rows: Vec::new(),
+                preview_until: None,
+                misses: 0,
                 dpi: 0, // fonts are created on the first tick, at the monitor's DPI
             })
         });
-        take_pending_config();
+        take_pending_config(false);
         signal_ready();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.hwnd.is_null() && msg.message == WM_APP_CONFIG {
-                take_pending_config();
+                take_pending_config(true);
                 continue;
             }
             if msg.hwnd.is_null() && msg.message == WM_APP_SHUTDOWN {
@@ -291,12 +353,14 @@ fn run() {
     }
 }
 
-fn take_pending_config() {
+fn take_pending_config(preview: bool) {
     let Some(cfg) = PENDING.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
-    set_config(cfg);
+    set_config(cfg, preview);
 }
 
-fn set_config(cfg: OverlayConfig) {
+/// `preview`: in "In games" mode, show the bar for a moment so the change
+/// can be seen (not at startup).
+fn set_config(cfg: OverlayConfig, preview: bool) {
     let hwnd = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let st = s.as_mut()?;
@@ -304,7 +368,14 @@ fn set_config(cfg: OverlayConfig) {
         if st.cfg.show_fps != cfg.show_fps {
             st.sampler = None;
         }
+        let changed = st.cfg != cfg;
         st.cfg = cfg;
+        st.misses = 0;
+        // An identical config (e.g. the app saving a hotkey toggle) keeps
+        // the preview that is already running.
+        if changed {
+            st.preview_until = preview.then(|| std::time::Instant::now() + PREVIEW);
+        }
         Some(st.hwnd)
     });
     let Some(hwnd) = hwnd else { return };
@@ -314,8 +385,43 @@ fn set_config(cfg: OverlayConfig) {
     }
     // With every stat turned off there's nothing to show: hide the bar and
     // stop sampling rather than draw an empty box.
-    let any_stat = cfg.show_fps || cfg.show_cpu || cfg.show_gpu || cfg.show_ram;
-    set_visible(cfg.enabled && any_stat);
+    let on = cfg.enabled && cfg.any_stat();
+    if on && cfg.when == When::InGames {
+        unsafe { SetTimer(hwnd, WATCH_ID, WATCH_MS, None) };
+        set_visible(preview_active() || crate::gaming::fullscreen_app_in_front());
+    } else {
+        unsafe { KillTimer(hwnd, WATCH_ID) };
+        set_visible(on);
+    }
+}
+
+fn preview_active() -> bool {
+    STATE.with(|s| {
+        s.borrow().as_ref().and_then(|st| st.preview_until).is_some_and(|t| std::time::Instant::now() < t)
+    })
+}
+
+/// "In games" mode, once a second: show when a game comes to the front, hide
+/// when it has been gone for two checks (so a brief focus change doesn't
+/// restart the sensors).
+fn watch() {
+    let want = preview_active() || crate::gaming::fullscreen_app_in_front();
+    let change = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let st = s.as_mut()?;
+        if want {
+            st.misses = 0;
+            (!st.visible).then_some(true)
+        } else if st.visible {
+            st.misses += 1;
+            (st.misses >= 2).then_some(false)
+        } else {
+            None
+        }
+    });
+    if let Some(on) = change {
+        set_visible(on);
+    }
 }
 
 fn set_visible(on: bool) {
@@ -340,9 +446,10 @@ fn set_visible(on: bool) {
     let Some(hwnd) = hwnd else { return };
     unsafe {
         if on {
+            // tick() shows the window (or keeps it hidden while there is
+            // nothing to draw).
             tick(hwnd);
             SetTimer(hwnd, TIMER_ID, crate::sensors::INTERVAL.as_millis() as u32, None);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         } else {
             KillTimer(hwnd, TIMER_ID);
             ShowWindow(hwnd, SW_HIDE);
@@ -354,13 +461,20 @@ fn fmt(v: f32, decimals: usize) -> String {
     format!("{v:.decimals$}")
 }
 
-fn build_pieces(cfg: &OverlayConfig, s: &Snapshot) -> Vec<Piece> {
-    let mut p: Vec<Piece> = Vec::new();
+/// The text to draw, as rows of pieces: one row when horizontal, one row per
+/// group (FPS, CPU, GPU, RAM) when vertical.
+fn build_rows(cfg: &OverlayConfig, s: &Snapshot) -> Vec<Vec<Piece>> {
+    let vertical = cfg.layout == Layout::Vertical;
+    let mut rows: Vec<Vec<Piece>> = Vec::new();
     type Item = (String, Font, COLORREF, Option<&'static str>);
-    let group = |p: &mut Vec<Piece>, label: &str, color: COLORREF, items: Vec<Item>| {
+    let group = |rows: &mut Vec<Vec<Piece>>, label: &str, color: COLORREF, items: Vec<Item>| {
         if items.is_empty() {
             return;
         }
+        if vertical || rows.is_empty() {
+            rows.push(Vec::new());
+        }
+        let p = rows.last_mut().expect("a row was just ensured");
         if !p.is_empty() {
             p.push(Piece { text: "|".into(), color: SEP, font: Font::Value, gap_before: 10, template: None });
         }
@@ -383,43 +497,50 @@ fn build_pieces(cfg: &OverlayConfig, s: &Snapshot) -> Vec<Piece> {
     if cfg.show_fps {
         // FPS slots are always present (dashes until a game is measured), so
         // the bar doesn't jump when a game starts or stops.
-        let v: Vec<Item> = vec![
-            (s.fps.map_or_else(dash, |f| fmt(f, 0)), Font::Value, if s.fps.is_some() { VALUE } else { UNIT }, Some("000")),
-            (format!("↓{}", s.fps_low.map_or_else(dash, |f| fmt(f, 0))), Font::Small, UNIT, Some("↓000")),
-            (format!("↑{}", s.fps_high.map_or_else(dash, |f| fmt(f, 0))), Font::Small, UNIT, Some("↑000")),
-        ];
-        group(&mut p, "FPS", C_FPS, v);
+        let mut v: Vec<Item> = vec![(
+            s.fps.map_or_else(dash, |f| fmt(f, 0)),
+            Font::Value,
+            if s.fps.is_some() { VALUE } else { UNIT },
+            Some("000"),
+        )];
+        if cfg.fps_range {
+            v.push((format!("↓{}", s.fps_low.map_or_else(dash, |f| fmt(f, 0))), Font::Small, UNIT, Some("↓000")));
+            v.push((format!("↑{}", s.fps_high.map_or_else(dash, |f| fmt(f, 0))), Font::Small, UNIT, Some("↑000")));
+        }
+        group(&mut rows, "FPS", C_FPS, v);
     }
     if cfg.show_cpu {
         let mut v: Vec<Item> = Vec::new();
-        if let Some(u) = s.cpu_usage {
-            v.push((format!("{}%", fmt(u, 0)), Font::Value, VALUE, Some("100%")));
+        if cfg.cpu_usage {
+            if let Some(u) = s.cpu_usage {
+                v.push((format!("{}%", fmt(u, 0)), Font::Value, VALUE, Some("100%")));
+            }
+            if let Some(m) = s.cpu_usage_max_core {
+                v.push((format!("↑{}%", fmt(m, 0)), Font::Small, UNIT, Some("↑100%")));
+            }
         }
-        if let Some(m) = s.cpu_usage_max_core {
-            v.push((format!("↑{}%", fmt(m, 0)), Font::Small, UNIT, Some("↑100%")));
-        }
-        if let Some(t) = s.cpu_temp {
+        if let (true, Some(t)) = (cfg.cpu_temp, s.cpu_temp) {
             v.push((format!("{}°C", fmt(t, 0)), Font::Value, VALUE, Some("100°C")));
         }
-        if let (Some(a), Some(m)) = (s.cpu_clock_avg_ghz, s.cpu_clock_max_ghz) {
+        if let (true, Some(a), Some(m)) = (cfg.cpu_clock, s.cpu_clock_avg_ghz, s.cpu_clock_max_ghz) {
             v.push((format!("{}/{}", fmt(a, 2), fmt(m, 2)), Font::Value, VALUE, Some("0.00/0.00")));
             v.push(("GHz".into(), Font::Small, UNIT, None));
         }
-        group(&mut p, "CPU", C_CPU, v);
+        group(&mut rows, "CPU", C_CPU, v);
     }
     if cfg.show_gpu {
         let mut v: Vec<Item> = Vec::new();
-        if let Some(u) = s.gpu_usage {
+        if let (true, Some(u)) = (cfg.gpu_usage, s.gpu_usage) {
             v.push((format!("{}%", fmt(u, 0)), Font::Value, VALUE, Some("100%")));
         }
-        if let Some(t) = s.gpu_temp {
+        if let (true, Some(t)) = (cfg.gpu_temp, s.gpu_temp) {
             v.push((format!("{}°C", fmt(t, 0)), Font::Value, VALUE, Some("100°C")));
         }
-        if let (Some(u), Some(t)) = (s.vram_used_gb, s.vram_total_gb) {
+        if let (true, Some(u), Some(t)) = (cfg.gpu_vram, s.vram_used_gb, s.vram_total_gb) {
             v.push((format!("{}/{}", fmt(u, 1), fmt(t, 1)), Font::Value, VALUE, Some("00.0/00.0")));
             v.push(("GB".into(), Font::Small, UNIT, None));
         }
-        group(&mut p, "GPU", C_GPU, v);
+        group(&mut rows, "GPU", C_GPU, v);
     }
     if cfg.show_ram {
         let mut v: Vec<Item> = Vec::new();
@@ -427,9 +548,9 @@ fn build_pieces(cfg: &OverlayConfig, s: &Snapshot) -> Vec<Piece> {
             v.push((format!("{}/{}", fmt(u, 1), fmt(t, 1)), Font::Value, VALUE, Some("00.0/00.0")));
             v.push(("GB".into(), Font::Small, UNIT, None));
         }
-        group(&mut p, "RAM", C_RAM, v);
+        group(&mut rows, "RAM", C_RAM, v);
     }
-    p
+    rows
 }
 
 unsafe fn text_size(hdc: HDC, s: &str) -> SIZE {
@@ -439,22 +560,41 @@ unsafe fn text_size(hdc: HDC, s: &str) -> SIZE {
     sz
 }
 
-/// Measure pieces with the given fonts: (slot widths, total width, height).
-/// A slot is as wide as its template (or its text, if wider).
-unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], pieces: &[Piece], dpi: u32) -> (Vec<i32>, i32, i32) {
+/// One measured row: slot widths, total width, height.
+struct RowSize {
+    widths: Vec<i32>,
+    width: i32,
+    height: i32,
+}
+
+/// Measure rows with the given fonts. A slot is as wide as its template (or
+/// its text, if wider). With several rows, every row's label slot gets the
+/// same width so the values line up.
+unsafe fn measure(hdc: HDC, fonts: &[HFONT; 3], rows: &[Vec<Piece>], dpi: u32) -> Vec<RowSize> {
     let gap = |g: i32| (g as f32 * dpi.max(96) as f32 / 96.0).round() as i32;
-    let mut widths = Vec::with_capacity(pieces.len());
-    let mut total = 0;
-    let mut height = 0;
-    for p in pieces {
-        SelectObject(hdc, fonts[p.font as usize] as HGDIOBJ);
-        let sz = text_size(hdc, &p.text);
-        let slot = p.template.map_or(sz.cx, |t| text_size(hdc, t).cx.max(sz.cx));
-        widths.push(slot);
-        total += gap(p.gap_before) + slot;
-        height = height.max(sz.cy);
+    let mut out: Vec<RowSize> = Vec::with_capacity(rows.len());
+    for pieces in rows {
+        let mut row = RowSize { widths: Vec::with_capacity(pieces.len()), width: 0, height: 0 };
+        for p in pieces {
+            SelectObject(hdc, fonts[p.font as usize] as HGDIOBJ);
+            let sz = text_size(hdc, &p.text);
+            let slot = p.template.map_or(sz.cx, |t| text_size(hdc, t).cx.max(sz.cx));
+            row.widths.push(slot);
+            row.width += gap(p.gap_before) + slot;
+            row.height = row.height.max(sz.cy);
+        }
+        out.push(row);
     }
-    (widths, total, height)
+    if out.len() > 1 {
+        let label = out.iter().filter_map(|r| r.widths.first().copied()).max().unwrap_or(0);
+        for r in &mut out {
+            if let Some(first) = r.widths.first_mut() {
+                r.width += label - *first;
+                *first = label;
+            }
+        }
+    }
+    out
 }
 
 /// Sample sensors, rebuild the text, resize/reposition, repaint.
@@ -488,14 +628,28 @@ unsafe fn tick(hwnd: HWND) {
         if let Some(sm) = st.sampler.as_mut() {
             st.snap = sm.sample();
         }
-        st.pieces = build_pieces(&st.cfg, &st.snap);
+        st.rows = build_rows(&st.cfg, &st.snap);
+        if st.rows.is_empty() {
+            // The chosen stats aren't available (yet): no empty box.
+            return Some(None);
+        }
         let hdc = GetDC(hwnd);
-        let (_, w, h) = measure(hdc, &st.fonts, &st.pieces, st.dpi);
+        let sizes = measure(hdc, &st.fonts, &st.rows, st.dpi);
         ReleaseDC(hwnd, hdc);
+        let w = sizes.iter().map(|r| r.width).max().unwrap_or(0);
+        let h = sizes.iter().map(|r| r.height).sum::<i32>()
+            + st.px(ROW_GAP) * (sizes.len() as i32 - 1).max(0);
         let (px, py, m) = (st.px(PAD_X), st.px(PAD_Y), st.px(MARGIN));
-        Some((w + px * 2, h + py * 2, st.cfg.corner, m))
+        Some(Some((w + px * 2, h + py * 2, st.cfg.corner, m)))
     });
-    let Some((w, h, corner, margin)) = layout else { return };
+    let Some(layout) = layout else { return };
+    let Some((w, h, corner, margin)) = layout else {
+        ShowWindow(hwnd, SW_HIDE);
+        return;
+    };
+    if IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
     let (x, y) = match corner {
         Corner::TopLeft => (r.left + margin, r.top + margin),
         Corner::TopRight => (r.right - w - margin, r.top + margin),
@@ -526,21 +680,27 @@ unsafe fn paint(hwnd: HWND) {
     STATE.with(|s| {
         let s = s.borrow();
         let Some(st) = s.as_ref() else { return };
-        let (widths, _, line_h) = measure(mem, &st.fonts, &st.pieces, st.dpi);
+        let sizes = measure(mem, &st.fonts, &st.rows, st.dpi);
         let (pad_x, pad_y) = (st.px(PAD_X), st.px(PAD_Y));
-        let mut x = pad_x;
-        for (p, pw) in st.pieces.iter().zip(widths) {
-            x += st.px(p.gap_before);
-            SelectObject(mem, st.fonts[p.font as usize] as HGDIOBJ);
-            let mut sz = SIZE { cx: 0, cy: 0 };
-            let t = wide(&p.text);
-            GetTextExtentPoint32W(mem, t.as_ptr(), (t.len() - 1) as i32, &mut sz);
-            // Bottom-align so small units sit on the value baseline.
-            let y = pad_y + (line_h - sz.cy) - if matches!(p.font, Font::Small) { st.px(1) } else { 0 };
-            SetTextColor(mem, p.color);
-            // Right-align inside the fixed-width slot.
-            TextOutW(mem, x + (pw - sz.cx).max(0), y, t.as_ptr(), (t.len() - 1) as i32);
-            x += pw;
+        let mut top = pad_y;
+        for (pieces, size) in st.rows.iter().zip(&sizes) {
+            let mut x = pad_x;
+            for (p, &pw) in pieces.iter().zip(&size.widths) {
+                x += st.px(p.gap_before);
+                SelectObject(mem, st.fonts[p.font as usize] as HGDIOBJ);
+                let mut sz = SIZE { cx: 0, cy: 0 };
+                let t = wide(&p.text);
+                GetTextExtentPoint32W(mem, t.as_ptr(), (t.len() - 1) as i32, &mut sz);
+                // Bottom-align so small units sit on the value baseline.
+                let y = top + (size.height - sz.cy) - if matches!(p.font, Font::Small) { st.px(1) } else { 0 };
+                SetTextColor(mem, p.color);
+                // Values are right-aligned inside their fixed-width slot;
+                // labels start at the left edge of theirs.
+                let dx = if matches!(p.font, Font::Label) { 0 } else { (pw - sz.cx).max(0) };
+                TextOutW(mem, x + dx, y, t.as_ptr(), (t.len() - 1) as i32);
+                x += pw;
+            }
+            top += size.height + st.px(ROW_GAP);
         }
     });
 
@@ -557,6 +717,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tick(hwnd);
             0
         }
+        WM_TIMER if wp == WATCH_ID => {
+            watch();
+            0
+        }
         WM_PAINT => {
             paint(hwnd);
             0
@@ -565,7 +729,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let cfg = STATE.with(|s| s.borrow().as_ref().map(|st| st.cfg));
             if let Some(mut cfg) = cfg {
                 cfg.enabled = !cfg.enabled;
-                set_config(cfg);
+                set_config(cfg, true);
                 if let Some(cb) = TOGGLED.lock().ok().and_then(|g| *g) {
                     cb(cfg.enabled);
                 }

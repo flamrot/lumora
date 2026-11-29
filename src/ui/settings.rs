@@ -1,27 +1,56 @@
-use super::{card, section_heading, ACCENT, MUTED};
+use super::{card, section_heading, selectable_button, widgets, ACCENT, INSET, MUTED, TEXT};
 use crate::config::RamKit;
-use crate::overlay::{self, Corner, OverlayConfig};
+use crate::overlay::{self, Corner, Layout, OverlayConfig, When};
 use crate::shared::Handle;
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, RichText, Ui, WidgetInfo, WidgetType};
+
+const LABEL_WIDTH: f32 = 64.0;
 
 pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
     let mut overlay = before;
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        section_heading(ui, "Performance overlay");
-        ui.checkbox(&mut overlay.enabled, "Show performance overlay");
-        if overlay::hotkey_registered() {
-            ui.label(
-                RichText::new(format!("Toggle with {}", overlay::HOTKEY_LABEL))
-                    .small()
-                    .color(MUTED),
-            );
+        ui.horizontal(|ui| {
+            section_heading(ui, "Performance overlay");
+            if overlay::hotkey_registered() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(overlay::HOTKEY_LABEL).small().color(MUTED))
+                        .on_hover_text("Toggle overlay");
+                });
+            }
+        });
+        let show = overlay.enabled.then_some(overlay.when);
+        if let Some(show) = segments(
+            ui,
+            "Show",
+            show,
+            &[
+                ("Never", None),
+                ("In games", Some(When::InGames)),
+                ("Always", Some(When::Always)),
+            ],
+        ) {
+            overlay.enabled = show.is_some();
+            if let Some(when) = show {
+                overlay.when = when;
+            }
         }
-        ui.separator();
+        if let Some(layout) = segments(
+            ui,
+            "Layout",
+            overlay.layout,
+            &[
+                ("Horizontal", Layout::Horizontal),
+                ("Vertical", Layout::Vertical),
+            ],
+        ) {
+            overlay.layout = layout;
+        }
 
         ui.horizontal(|ui| {
-            let label = ui.label("Corner");
+            let label = label_column(ui, egui::Label::new("Corner"));
             egui::ComboBox::from_id_salt("overlay_corner")
+                .width(120.0)
                 .selected_text(corner_label(overlay.corner))
                 .show_ui(ui, |ui| {
                     for corner in [
@@ -37,16 +66,8 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
                 .labelled_by(label.id);
         });
 
-        ui.label(RichText::new("Stats to show").small().color(MUTED));
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut overlay.show_fps, "FPS");
-            ui.checkbox(&mut overlay.show_cpu, "CPU");
-            ui.checkbox(&mut overlay.show_gpu, "GPU");
-            ui.checkbox(&mut overlay.show_ram, "RAM");
-        });
-
         ui.horizontal(|ui| {
-            let label = ui.label("Opacity");
+            let label = label_column(ui, egui::Label::new("Opacity"));
             ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(24.0);
             ui.visuals_mut().selection.bg_fill = ACCENT;
             ui.add(
@@ -64,6 +85,36 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
             )
             .labelled_by(label.id);
         });
+
+        ui.separator();
+        ui.label(RichText::new("Stats").small().color(MUTED));
+        stat_row(
+            ui,
+            "FPS",
+            &mut overlay.show_fps,
+            &mut [("Low/high", &mut overlay.fps_range)],
+        );
+        stat_row(
+            ui,
+            "CPU",
+            &mut overlay.show_cpu,
+            &mut [
+                ("Usage", &mut overlay.cpu_usage),
+                ("Temp", &mut overlay.cpu_temp),
+                ("Clock", &mut overlay.cpu_clock),
+            ],
+        );
+        stat_row(
+            ui,
+            "GPU",
+            &mut overlay.show_gpu,
+            &mut [
+                ("Usage", &mut overlay.gpu_usage),
+                ("Temp", &mut overlay.gpu_temp),
+                ("VRAM", &mut overlay.gpu_vram),
+            ],
+        );
+        stat_row(ui, "RAM", &mut overlay.show_ram, &mut []);
     });
 
     if overlay != before {
@@ -77,6 +128,72 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
             cfg.overlay = OverlayConfig { enabled, ..overlay };
         });
     }
+}
+
+fn label_column(ui: &mut Ui, widget: impl egui::Widget) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(LABEL_WIDTH);
+            ui.add(widget)
+        },
+    )
+    .inner
+}
+
+fn segments<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
+    current: T,
+    options: &[(&str, T)],
+) -> Option<T> {
+    ui.horizontal(|ui| {
+        let label = label_column(ui, egui::Label::new(label));
+        let width = widgets::column_width(ui, options.len());
+        let mut picked = None;
+        for &(name, value) in options {
+            let selected = value == current;
+            let text = RichText::new(name).color(if selected { ACCENT } else { TEXT });
+            let response = ui
+                .add(
+                    selectable_button(text, selected)
+                        .min_size(egui::vec2(width, 0.0))
+                        .truncate(),
+                )
+                .labelled_by(label.id);
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, name)
+            });
+            if response.clicked() {
+                picked = Some(value);
+            }
+        }
+        picked
+    })
+    .inner
+}
+
+fn stat_row(ui: &mut Ui, name: &str, show: &mut bool, details: &mut [(&str, &mut bool)]) {
+    ui.horizontal(|ui| {
+        let group = label_column(ui, egui::Checkbox::new(show, name));
+        for (label, value) in details {
+            let selected = **value;
+            let color = if *show && selected { ACCENT } else { MUTED };
+            let text = RichText::new(*label).small().color(color);
+            let mut chip = selectable_button(text, selected);
+            if selected && !*show {
+                chip = chip.fill(INSET).stroke(egui::Stroke::new(1.0_f32, MUTED));
+            }
+            let response = ui.add_enabled(*show, chip).labelled_by(group.id);
+            if response.clicked() {
+                **value = !selected;
+            }
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::Checkbox, response.enabled(), **value, *label)
+            });
+        }
+    });
 }
 
 pub fn ram_lighting(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
@@ -102,7 +219,7 @@ pub fn ram_kit(ui: &mut Ui, current: RamKit) -> Option<RamKit> {
     egui::ComboBox::from_id_salt("ram_kit")
         .selected_text(kit_label(kit))
         .show_ui(ui, |ui| {
-            for option in [RamKit::None, RamKit::PatriotViperSteel] {
+            for option in [RamKit::Auto, RamKit::None, RamKit::PatriotViperSteel] {
                 ui.selectable_value(&mut kit, option, kit_label(option));
             }
         })
@@ -122,7 +239,8 @@ fn corner_label(corner: Corner) -> &'static str {
 
 fn kit_label(kit: RamKit) -> &'static str {
     match kit {
-        RamKit::None => "None",
+        RamKit::Auto => "Automatic",
+        RamKit::None => "Off",
         RamKit::PatriotViperSteel => "Patriot Viper Steel RGB",
     }
 }

@@ -15,6 +15,7 @@ static PIIX4_MODULE: &[u8] = include_bytes!("../assets/pawnio/SmbusPIIX4.bin");
 const SMBUS_READ: u64 = 1;
 const SMBUS_WRITE: u64 = 0;
 const PROTO_QUICK: u64 = 0;
+const PROTO_BYTE: u64 = 1;
 const PROTO_BYTE_DATA: u64 = 2;
 const PROTO_WORD_DATA: u64 = 3;
 const PROTO_BLOCK_DATA: u64 = 5;
@@ -115,6 +116,43 @@ impl Smbus {
         self.exec("ioctl_smbus_xfer", &input, &mut out)
             .with_context(|| format!("SPD 0x{addr:02X} byte {offset}"))?;
         Ok(out[0] as u8)
+    }
+
+    /// Read bytes from page 1 of a DDR4 SPD (bytes 256..511: module maker
+    /// and maker-specific data, which identifies RGB kits). Selects page 1
+    /// with the standard set-page command (a one-byte write to 0x37, as CPU-Z
+    /// and the vendor apps do), reads, and always selects page 0 again, all
+    /// under one lock so no other SMBus user sees page 1. Read-only on the
+    /// EEPROM itself.
+    pub fn read_spd_page1(&self, addr: u8, offsets: &[u8]) -> Result<Vec<u8>> {
+        if !(0x50..=0x57).contains(&addr) {
+            bail!("0x{addr:02X} is not an SPD address");
+        }
+        let _g = self.lock()?;
+        // The module wants a data word and an output slot for every transfer
+        // except quick commands.
+        let set_page = |page_addr: u8| {
+            let mut out = [0u64; 1];
+            self.exec("ioctl_smbus_xfer", &[page_addr as u64, SMBUS_WRITE, 0, PROTO_BYTE, 0], &mut out)
+                .with_context(|| format!("SPD set page via 0x{page_addr:02X}"))
+        };
+        // Some EEPROMs switch pages without acknowledging, so whatever the
+        // page command returned, page 0 is selected again before unlocking.
+        let read = set_page(0x37).and_then(|_| {
+            offsets
+                .iter()
+            .map(|&o| {
+                let mut out = [0u64; 1];
+                self.exec("ioctl_smbus_xfer", &[addr as u64, SMBUS_READ, o as u64, PROTO_BYTE_DATA], &mut out)
+                    .map(|_| out[0] as u8)
+                    .with_context(|| format!("SPD 0x{addr:02X} page 1 byte {o}"))
+            })
+            .collect::<Result<Vec<u8>>>()
+        });
+        let back = set_page(0x36).or_else(|_| set_page(0x36));
+        let bytes = read?;
+        back?;
+        Ok(bytes)
     }
 
     pub fn read_byte_data(&self, addr: u8, cmd: u8) -> Result<u8> {

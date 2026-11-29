@@ -78,7 +78,10 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-pub fn selectable_button(label: &str, selected: bool) -> egui::Button<'_> {
+pub fn selectable_button(
+    label: impl Into<egui::WidgetText>,
+    selected: bool,
+) -> egui::Button<'static> {
     // egui 0.31's selected Button ignores the theme radius without an explicit override.
     egui::Button::new(label)
         .selected(selected)

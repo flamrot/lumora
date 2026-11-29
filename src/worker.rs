@@ -144,7 +144,12 @@ impl Worker {
                 })
                 .collect();
             idx += n;
-            if self.last[i].as_ref() == Some(&colors) {
+            // Unchanged colours are skipped, except for devices that want a
+            // periodic refresh (controllers that sleep or other apps reset).
+            let stale = d
+                .refresh_interval()
+                .is_some_and(|r| self.last_write[i].is_none_or(|w| w.elapsed() >= r));
+            if self.last[i].as_ref() == Some(&colors) && !stale {
                 continue;
             }
             // Slow controllers: skip this frame if the last write was too
@@ -229,6 +234,10 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 } else {
                     None
                 };
+                // Devices that want their colours re-sent now and then.
+                if let Some(r) = w.devs.iter().filter_map(|d| d.refresh_interval()).min() {
+                    wait = Some(wait.map_or(r, |x| x.min(r)));
+                }
                 // Every device wrote fine: reset the reconnect back-off.
                 if w.failed.is_empty() {
                     w.reconnect_delay = RECONNECT_MIN;

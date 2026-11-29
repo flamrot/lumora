@@ -89,8 +89,12 @@ pub fn builtin_scenes() -> Vec<Scene> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RamKit {
+    /// Recognise supported kits from the sticks' SPD chips.
     #[default]
+    Auto,
+    /// Never touch RAM lighting.
     None,
+    /// Auto, plus the Viper Steel protocol even when the SPD doesn't say so.
     PatriotViperSteel,
 }
 
@@ -101,7 +105,7 @@ impl Default for Config {
             effect: Effect::default(),
             devices: HashMap::new(),
             overlay: OverlayConfig::default(),
-            ram_kit: RamKit::None,
+            ram_kit: RamKit::Auto,
             lights_off_in_games: false,
             fan_names: Default::default(),
             fan_control: Default::default(),

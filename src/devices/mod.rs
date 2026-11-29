@@ -4,6 +4,7 @@
 pub mod ene_ram;
 pub mod logitech;
 pub mod msi;
+pub mod patriot_viper;
 pub mod patriot_viper_steel;
 
 use anyhow::Result;
@@ -62,6 +63,12 @@ pub trait RgbDevice: Send {
     fn min_interval(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
+
+    /// Re-send unchanged colours this often (None = only on change), for
+    /// controllers that lose their state on sleep or to other apps.
+    fn refresh_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Probe every backend and return the devices that answered.
@@ -87,15 +94,35 @@ pub fn discover_all(ram_kit: crate::config::RamKit) -> (Vec<Box<dyn RgbDevice>>,
         Err(e) => warnings.push(format!("HID init failed: {e:#}")),
     }
 
-    // RAM lighting is brand-specific and written blind (the controllers don't
-    // identify themselves), so it's only used when the kit is set explicitly.
-    match ram_kit {
-        crate::config::RamKit::None => {}
-        crate::config::RamKit::PatriotViperSteel => match patriot_viper_steel::ViperSteel::open() {
-            Ok(d) => devices.push(Box::new(d)),
-            Err(e) => warnings.push(format!("RAM: {e:#}")),
+    // RAM lighting controllers can't be asked who they are (reading them can
+    // hang the bus), so the kit is recognised from the sticks' SPD chips.
+    // Without a match, the Viper Steel protocol is only used when the user
+    // chose that kit.
+    if ram_kit == crate::config::RamKit::None {
+        return (devices, warnings); // RAM lighting turned off
+    }
+    let chosen_steel = ram_kit == crate::config::RamKit::PatriotViperSteel;
+    match crate::smbus::Smbus::open() {
+        Ok(bus) => match patriot_viper::identify(&bus) {
+            Some(patriot_viper::Kit::Viper) => match patriot_viper::Viper::open(bus) {
+                Ok(d) => devices.push(Box::new(d)),
+                Err(e) => warnings.push(format!("RAM: {e:#}")),
+            },
+            Some(patriot_viper::Kit::ViperSteel) => open_steel(&mut devices, &mut warnings),
+            None if chosen_steel => open_steel(&mut devices, &mut warnings),
+            None => {}
         },
+        // No PawnIO or not elevated: only worth a warning if a kit was chosen.
+        Err(e) if chosen_steel => warnings.push(format!("RAM: {e:#}")),
+        Err(_) => {}
     }
 
     (devices, warnings)
+}
+
+fn open_steel(devices: &mut Vec<Box<dyn RgbDevice>>, warnings: &mut Vec<String>) {
+    match patriot_viper_steel::ViperSteel::open() {
+        Ok(d) => devices.push(Box::new(d)),
+        Err(e) => warnings.push(format!("RAM: {e:#}")),
+    }
 }

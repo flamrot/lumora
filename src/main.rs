@@ -313,6 +313,78 @@ fn main() -> anyhow::Result<()> {
             println!("LED 1 set to red");
             return Ok(());
         }
+        Some("--ram-id") => {
+            // Which RGB kit are the sticks? Reads SPD page 1 (read-only):
+            // module maker (bytes 320-321) and maker data (353-360), where
+            // Patriot puts "MICSYS_D" (Viper RGB) or "PDA1" (Viper Steel RGB).
+            let bus = smbus::Smbus::open()?;
+            for a in 0x50..=0x57u8 {
+                match bus.read_spd_byte(a, 2) {
+                    Ok(0x0C) => {}
+                    Ok(t) => {
+                        println!("SPD 0x{a:02X}: memory type 0x{t:02X}, not DDR4");
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+                let offs: Vec<u8> = [0x40, 0x41].into_iter().chain(0x61..=0x68).collect();
+                match bus.read_spd_page1(a, &offs) {
+                    Ok(b) => {
+                        let text: String = b[2..].iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '.' }).collect();
+                        let kind = if &b[2..] == b"MICSYS_D" {
+                            "Viper RGB (ViperRGB app protocol)"
+                        } else if &b[2..6] == b"PDA1" {
+                            "Viper Steel RGB (OpenRGB protocol)"
+                        } else {
+                            "unknown"
+                        };
+                        println!("SPD 0x{a:02X}: maker {:02X}{:02X}, data {:02X?} \"{text}\" -> {kind}", b[0], b[1], &b[2..]);
+                    }
+                    Err(e) => println!("SPD 0x{a:02X}: page 1 read failed: {e:#}"),
+                }
+            }
+            return Ok(());
+        }
+        Some("--viper-app") => {
+            // Replays what Patriot's ViperRGB app (MsIo32_Patriot.dll) sends
+            // for a static colour, write-only to 0x77: SetPattern(0) =
+            // start frame, static, palette 0x36..0x3A, mode 0; then
+            // SetRGB = colour registers 0x3B..0x3F. Each register write is
+            // (reg, R) then (G, B). `lumora --viper-app [r g b]`.
+                        let rest: Vec<u8> = std::env::args().skip(2).filter_map(|s| s.parse().ok()).collect();
+            let (r, g, b) = match rest[..] {
+                [r, g, b] => (r, g, b),
+                _ => (0, 255, 0),
+            };
+            let bus = smbus::Smbus::open()?;
+            // Both Patriot controllers ACK 0x77: only send this protocol to
+            // sticks whose SPD says they are Viper RGB.
+            anyhow::ensure!(
+                devices::patriot_viper::identify(&bus) == Some(devices::patriot_viper::Kit::Viper),
+                "no Patriot Viper RGB sticks found (lumora --ram-id shows what is installed)"
+            );
+            anyhow::ensure!(bus.probe(0x77), "quick write to 0x77: no ack");
+            let w = |reg: u8, v0: u8, v1: u8, v2: u8| bus.write_byte_data_pair(0x77, (reg, v0), (v1, v2));
+            w(0xFF, 0xFF, 0xFF, 0xFF)?; // start frame
+            w(0x01, 0x04, 0x00, 0x00)?; // static
+            for led in 0..5u8 {
+                w(0x36 + led, r, g, b)?; // pattern palette
+            }
+            // Mode 0 is "dark"; 7 is direct (per-LED colours).
+            let mode: u8 = std::env::var("VIPER_MODE").ok().and_then(|m| m.parse().ok()).unwrap_or(7);
+            w(0x03, mode, 0x00, 0x00)?;
+            for led in 0..5u8 {
+                w(0x3B + led, r, g, b)?; // SetRGB
+            }
+            if std::env::var("VIPER_APPLY").is_ok() {
+                for led in 0..5u8 {
+                    w(0x30 + led, r, g, b)?; // direct colour registers
+                }
+                w(0x35, 0x01, 0x00, 0x00)?; // apply
+            }
+            println!("sent colour {r},{g},{b} the ViperRGB app's way");
+            return Ok(());
+        }
         Some("--viper-experiment") => {
             // Write-only experiment on the Viper controller at 0x77 (admin):
             // A) direct-mode sequence + RED via Viper Steel regs 0x17..0x1B
@@ -417,11 +489,12 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("--ram-kit") => {
-            // `lumora --ram-kit viper-steel|none`: which RAM lighting to drive.
+            // `lumora --ram-kit auto|viper-steel|none`: which RAM lighting to drive.
             let kit = match args.get(1).map(String::as_str) {
+                Some("auto") => config::RamKit::Auto,
                 Some("viper-steel") => config::RamKit::PatriotViperSteel,
                 Some("none") => config::RamKit::None,
-                _ => anyhow::bail!("usage: lumora --ram-kit viper-steel|none"),
+                _ => anyhow::bail!("usage: lumora --ram-kit auto|viper-steel|none"),
             };
             anyhow::ensure!(
                 !tray::instance_running(),

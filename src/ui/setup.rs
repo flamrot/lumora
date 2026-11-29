@@ -179,7 +179,7 @@ pub fn gear(
             .inner
         })
         .inner;
-    let kit = if kit != RamKit::None || devices.iter().any(|d| d.id.starts_with("patriot:")) {
+    let kit = if kit == RamKit::PatriotViperSteel || devices.iter().any(|d| d.id.starts_with("patriot:")) {
         ui.horizontal(|ui| settings::ram_kit(ui, kit)).inner
     } else {
         None
