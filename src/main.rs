@@ -1,24 +1,41 @@
 // Always a windowed app (debug builds too), so launching Lumora never opens
 // a console window. Command-line options attach to the terminal instead.
 #![windows_subsystem = "windows"]
+// Linux/macOS build stubs for features still to come; their unused items
+// are expected there.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;
+#[cfg_attr(not(windows), path = "platform/unix/audio.rs")]
 mod audio;
+mod audio_types;
+#[cfg_attr(not(windows), path = "platform/unix/autostart.rs")]
 mod autostart;
 mod config;
 mod devices;
 mod effects;
+mod fan_types;
+#[cfg_attr(not(windows), path = "platform/unix/fans.rs")]
 mod fans;
+#[cfg_attr(not(windows), path = "platform/unix/gaming.rs")]
 mod gaming;
 mod icon_art;
 mod log;
+#[cfg_attr(not(windows), path = "platform/unix/overlay.rs")]
 mod overlay;
+mod overlay_types;
+#[cfg_attr(not(windows), path = "platform/unix/pawnio.rs")]
 mod pawnio;
+#[cfg_attr(not(windows), path = "platform/unix/power.rs")]
 mod power;
+mod platform;
+mod power_types;
 mod sensors;
 mod shared;
 mod smbus;
+#[cfg_attr(not(windows), path = "platform/unix/toast.rs")]
 mod toast;
+#[cfg_attr(not(windows), path = "platform/unix/tray.rs")]
 mod tray;
 mod ui;
 mod worker;
@@ -80,6 +97,7 @@ fn mark_cleaned() {
     cv.notify_all();
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn on_console_ctrl(ctrl: u32) -> windows_sys::Win32::Foundation::BOOL {
     use windows_sys::Win32::System::Console::{CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
     CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -96,6 +114,7 @@ unsafe extern "system" fn on_console_ctrl(ctrl: u32) -> windows_sys::Win32::Foun
 /// Windows doesn't send console logoff/shutdown events to processes that use
 /// User32 (we do), so `--sensors` also watches for WM_ENDSESSION on a hidden
 /// top-level window and waits for the trace cleanup before allowing exit.
+#[cfg(windows)]
 fn watch_for_session_end() {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -146,6 +165,7 @@ fn main() -> anyhow::Result<()> {
 
     // No console of our own; reuse the terminal's so command-line helpers
     // can still print.
+    #[cfg(windows)]
     if args.iter().any(|a| a != "--tray") {
         use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -222,6 +242,7 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        #[cfg(windows)]
         Some("--sensors") => {
             // Print a few sensor snapshots (CPU temp/clocks need admin).
             // Own session name, so it never touches the app's overlay session.
@@ -448,6 +469,7 @@ fn main() -> anyhow::Result<()> {
             let _ = bus.select_port(0);
             return Ok(());
         }
+        #[cfg(windows)]
         Some("--fan-test") => {
             // `lumora --fan-test <fan#> <duty%>` (admin): hold one fan at a
             // duty for 10 s, printing RPM, then hand it back to the BIOS.
@@ -811,10 +833,12 @@ fn main() -> anyhow::Result<()> {
     // Only one Lumora at a time: a second launch just shows the window.
     // DPI awareness must be set before the first window is created (the
     // overlay's), or winit's per-monitor scaling can't take effect.
+    #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    #[cfg(windows)]
     if tray::legacy_running() {
         // A double-clicked release build has no console, so use a dialog.
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};

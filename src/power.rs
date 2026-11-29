@@ -12,34 +12,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use windows_sys::core::GUID;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum Mode {
-    Saver,
-    #[default]
-    Balanced,
-    Performance,
-}
-
-impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Saver, Mode::Balanced, Mode::Performance];
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::Saver => "Power saver",
-            Mode::Balanced => "Balanced",
-            Mode::Performance => "Performance",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct State {
-    /// The current mode; None = some other plan the user picked themselves.
-    pub mode: Option<Mode>,
-    /// Name of the active Windows power plan.
-    pub plan_name: String,
-    /// Switched to Performance because a game is in front.
-    pub game_boost: bool,
-}
+pub use crate::power_types::*;
 
 const BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
 const HIGH_PERFORMANCE: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);

@@ -32,7 +32,14 @@ use crate::smbus::Smbus;
 use anyhow::{bail, Result};
 use std::time::Duration;
 
+/// The motherboard maker as the firmware reports it (Linux: DMI in sysfs).
+#[cfg(not(windows))]
+fn board_vendor() -> Option<String> {
+    std::fs::read_to_string("/sys/class/dmi/id/board_vendor").ok().map(|s| s.trim().to_string())
+}
+
 /// The motherboard maker as the BIOS reports it, e.g. "ASUSTeK COMPUTER INC.".
+#[cfg(windows)]
 fn board_vendor() -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let key = crate::pawnio::wide(r"HARDWARE\DESCRIPTION\System\BIOS");

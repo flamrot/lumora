@@ -6,6 +6,7 @@
 use std::io::Write;
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 fn path() -> Option<&'static std::path::PathBuf> {
     static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -19,6 +20,32 @@ fn path() -> Option<&'static std::path::PathBuf> {
     })
     .as_ref()
 }
+
+/// Linux: $XDG_STATE_HOME/lumora/lumora.log (~/.local/state/...);
+/// macOS: ~/Library/Logs/Lumora/lumora.log.
+#[cfg(not(windows))]
+fn path() -> Option<&'static std::path::PathBuf> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = if cfg!(target_os = "macos") {
+            dirs::home_dir()?.join("Library/Logs/Lumora")
+        } else {
+            dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local/state")))?.join("lumora")
+        };
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join("lumora.log"))
+    })
+    .as_ref()
+}
+
+/// Linux/macOS: not yet (Linux/macOS support: planned).
+#[cfg(not(windows))]
+pub fn start_cpu_profiler() {}
+
+/// Linux/macOS: Rust's panic hook still logs panics; hard-crash capture is
+/// planned.
+#[cfg(not(windows))]
+pub fn install_crash_handler() {}
 
 /// Trim the log at startup so it can't grow without bound.
 pub fn init() {
@@ -50,6 +77,7 @@ pub fn line(msg: &str) {
 /// Background CPU profiler: every 15 s, if Lumora used more than 1% of the
 /// PC, log which of its threads used it (by thread name). Cheap: one
 /// thread snapshot per interval.
+#[cfg(windows)]
 pub fn start_cpu_profiler() {
     use std::collections::HashMap;
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
@@ -141,6 +169,7 @@ pub fn start_cpu_profiler() {
 
 /// Log hard crashes (access violations and the like) with where they
 /// happened, so a crash leaves more than a Windows event entry.
+#[cfg(windows)]
 pub fn install_crash_handler() {
     use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
     unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {

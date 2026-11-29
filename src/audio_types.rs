@@ -1,0 +1,75 @@
+//! Audio types (shared by every platform; the Windows audio engine lives in
+//! audio.rs).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Output,
+    Input,
+}
+
+
+#[derive(Clone, Debug, Default)]
+pub struct Device {
+    /// Windows endpoint id (stable across restarts).
+    pub id: String,
+    pub name: String,
+    /// The Windows default device for this direction.
+    pub is_default: bool,
+    /// 0.0 ..= 1.0
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct App {
+    /// Grouping key: lower-case full exe path, or "system".
+    pub key: String,
+    /// Friendly name (the exe's description, e.g. "Google Chrome").
+    pub name: String,
+    pub pids: Vec<u32>,
+    /// 0.0 ..= 1.0 (of the device volume)
+    pub volume: f32,
+    pub muted: bool,
+    /// Current output level 0.0 ..= 1.0, for a meter.
+    pub peak: f32,
+    /// Playing sound right now (others played earlier and are idle).
+    pub active: bool,
+    /// Has an open microphone stream.
+    pub uses_mic: bool,
+    /// Has a playback session (volume and mute work); false for mic-only apps.
+    pub has_output: bool,
+    /// Output / mic chosen for this app; None = Windows default.
+    pub output: Option<String>,
+    pub input: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub outputs: Vec<Device>,
+    pub inputs: Vec<Device>,
+    pub apps: Vec<App>,
+    /// Per-app device choice works on this Windows version.
+    pub routing_available: bool,
+    pub error: Option<String>,
+}
+
+impl Snapshot {
+    pub fn default_input(&self) -> Option<&Device> {
+        self.inputs.iter().find(|d| d.is_default)
+    }
+    pub fn default_output(&self) -> Option<&Device> {
+        self.outputs.iter().find(|d| d.is_default)
+    }
+}
+
+pub enum Command {
+    DeviceVolume { id: String, volume: f32 },
+    DeviceMute { id: String, muted: bool },
+    AppVolume { key: String, volume: f32 },
+    AppMute { key: String, muted: bool },
+    /// Choose the output or mic for an app (None = back to the default).
+    AppDevice { key: String, flow: Flow, device: Option<String> },
+    /// Mute/unmute the default microphone (the mic hotkey).
+    ToggleMicMute,
+}
+

@@ -3,17 +3,20 @@ name = "lumora"
 version = "0.1.0"
 edition = "2021"
 default-run = "lumora"
-description = "One app to control ARGB, Logitech and RAM lighting on Windows"
+description = "One app for gaming PC lighting, performance overlay, fans, audio and power"
 
 [dependencies]
 anyhow = "1"
 eframe = "0.31"
-hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
-ferrisetw = "1.2.0"
 raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
+ferrisetw = "1.2.0"
 tray-icon = "0.19"
 # COM audio APIs (already in the dependency tree via other crates).
 windows = { version = "0.58", features = [
@@ -26,7 +29,6 @@ windows = { version = "0.58", features = [
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -50,6 +52,14 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }
+libc = "0.2"
 
 [build-dependencies]
 winresource = "0.1"

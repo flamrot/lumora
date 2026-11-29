@@ -180,13 +180,22 @@ impl LumoraApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let width = ((ui.available_width() - 24.0) / 5.0).min(81.0);
+                    let caps = crate::platform::caps();
                     for (view, label) in [
                         (View::Lighting, "LIGHTING"),
                         (View::System, "SYSTEM"),
                         (View::Audio, "AUDIO"),
                         (View::Overlay, "OVERLAY"),
                     ] {
-                        self.nav_button(ui, view, label, width);
+                        // Tabs whose backend this system doesn't have yet are hidden.
+                        let available = match view {
+                            View::Audio => caps.audio_per_app,
+                            View::Overlay => caps.overlay,
+                            _ => true,
+                        };
+                        if available {
+                            self.nav_button(ui, view, label, width);
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.nav_button(ui, View::Settings, "SETTINGS", width);
@@ -245,12 +254,13 @@ impl LumoraApp {
         ui::section_heading(ui, "General");
         ui::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if ui
-                .checkbox(
-                    &mut self.autostart,
-                    RichText::new("Start with Windows").color(TEXT),
-                )
-                .changed()
+            if crate::platform::caps().autostart
+                && ui
+                    .checkbox(
+                        &mut self.autostart,
+                        RichText::new(crate::platform::autostart_label()).color(TEXT),
+                    )
+                    .changed()
             {
                 self.update_autostart(true);
             }
@@ -262,7 +272,9 @@ impl LumoraApp {
         });
 
         ui.add_space(10.0);
-        self.ram_lighting(ui, cfg);
+        if crate::platform::caps().ram_lighting {
+            self.ram_lighting(ui, cfg);
+        }
     }
 
     fn ram_lighting(&mut self, ui: &mut Ui, cfg: &Config) {
@@ -285,17 +297,17 @@ impl LumoraApp {
         match autostart::set(self.autostart) {
             Ok(()) => {
                 // Switch to the elevated copy right away when changed from Settings.
-                if activate_now && self.autostart && !autostart::is_elevated() {
+                if activate_now && self.autostart && cfg!(windows) && !autostart::is_elevated() {
                     if let Err(e) = autostart::run_task_now() {
                         self.report_error(
                             ErrorSource::Autostart,
-                            format!("Start with Windows: {e:#}"),
+                            format!("{}: {e:#}", crate::platform::autostart_label()),
                         );
                     }
                 }
             }
             Err(e) => {
-                self.report_error(ErrorSource::Autostart, format!("Start with Windows: {e:#}"));
+                self.report_error(ErrorSource::Autostart, format!("{}: {e:#}", crate::platform::autostart_label()));
                 self.autostart = autostart::any_enabled();
             }
         }
@@ -330,15 +342,17 @@ impl LumoraApp {
             setup::Step::Look => scenes::pick(ui, cfg, &self.shared, &self.devices),
             setup::Step::Extras => {
                 let mut overlay = cfg.overlay.enabled;
-                if setup::toggle(ui, "In-game stats", "FPS and temperatures", &mut overlay) {
+                if crate::platform::caps().overlay
+                    && setup::toggle(ui, "In-game stats", "FPS and temperatures", &mut overlay)
+                {
                     self.shared
                         .lock()
                         .update(|cfg| cfg.overlay.enabled = overlay);
                 }
                 if setup::toggle(
                     ui,
-                    "Start with Windows",
-                    "Unlocks RAM lighting, fans and CPU temp",
+                    crate::platform::autostart_label(),
+                    if cfg!(windows) { "Unlocks RAM lighting, fans and CPU temp" } else { "Opens in the background" },
                     &mut self.autostart,
                 ) {
                     self.errors

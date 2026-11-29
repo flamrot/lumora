@@ -1,15 +1,17 @@
 //! System sensors for the performance overlay. The overlay thread owns a
 //! `Sampler` and calls `sample()` about twice a second while it's visible.
 
+#[cfg_attr(not(windows), path = "unix/cpu.rs")]
 mod cpu;
+#[cfg_attr(not(windows), path = "unix/fps_etw.rs")]
 mod fps_etw;
+#[cfg_attr(not(windows), path = "unix/gpu_adlx.rs")]
 mod gpu_adlx;
 pub mod live;
 pub mod superio;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 pub const INTERVAL: Duration = Duration::from_millis(500);
 
@@ -20,11 +22,17 @@ pub fn overlay_session() -> String {
     fps_session("FPS")
 }
 
+#[cfg(windows)]
 fn fps_session(stream: &str) -> String {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     let mut sid = 0u32;
     unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
     format!("Lumora-{stream}-s{sid}")
+}
+
+#[cfg(not(windows))]
+fn fps_session(stream: &str) -> String {
+    format!("Lumora-{stream}")
 }
 
 /// Stop the app's frame traces. Call before process::exit: ETW sessions
@@ -73,7 +81,9 @@ pub struct Snapshot {
     pub taken_at: Option<Instant>,
 }
 
+#[cfg(windows)]
 fn memory() -> Option<(f32, f32)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
@@ -81,6 +91,25 @@ fn memory() -> Option<(f32, f32)> {
     }
     let gb = |b: u64| b as f32 / (1024.0 * 1024.0 * 1024.0);
     Some((gb(m.ullTotalPhys - m.ullAvailPhys), gb(m.ullTotalPhys)))
+}
+
+/// (used, total) RAM in GB from /proc/meminfo.
+#[cfg(target_os = "linux")]
+fn memory() -> Option<(f32, f32)> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| -> Option<f32> {
+        info.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
+    };
+    let total = kb("MemTotal:")?;
+    let avail = kb("MemAvailable:")?;
+    let gb = |k: f32| k / (1024.0 * 1024.0);
+    Some((gb(total - avail), gb(total)))
+}
+
+/// macOS: not yet (Linux/macOS support: planned).
+#[cfg(target_os = "macos")]
+fn memory() -> Option<(f32, f32)> {
+    None
 }
 
 pub struct Sampler {
