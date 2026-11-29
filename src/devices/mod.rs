@@ -3,14 +3,19 @@
 
 pub mod asrock_polychrome_usb;
 pub mod asus_aura_usb;
+pub mod corsair_peripheral;
 pub mod ene_ram;
 pub mod gigabyte_fusion2;
 pub mod hid_descriptor;
+pub mod hyperx;
 pub mod lamparray;
 pub mod logitech;
 pub mod msi;
 pub mod patriot_viper;
 pub mod patriot_viper_steel;
+pub mod razer;
+pub mod smbus_boards;
+pub mod steelseries;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -105,6 +110,10 @@ pub fn discover_all(ram_kit: crate::config::RamKit) -> (Vec<Box<dyn RgbDevice>>,
                 ("ASUS", asus_aura_usb::discover(&api)),
                 ("Gigabyte", gigabyte_fusion2::discover(&api)),
                 ("ASRock", asrock_polychrome_usb::discover(&api)),
+                ("Razer", razer::discover(&api)),
+                ("Corsair", corsair_peripheral::discover(&api)),
+                ("SteelSeries", steelseries::discover(&api)),
+                ("HyperX", hyperx::discover(&api)),
             ] {
                 match found {
                     Ok(found) => devices.extend(found),
@@ -129,6 +138,11 @@ pub fn discover_all(ram_kit: crate::config::RamKit) -> (Vec<Box<dyn RgbDevice>>,
         }
         Err(e) => warnings.push(format!("HID init failed: {e:#}")),
     }
+
+    // Older motherboards that drive their lights over SMBus (admin only).
+    let (found, warns) = smbus_boards::discover();
+    devices.extend(found);
+    warnings.extend(warns);
 
     // RAM lighting controllers can't be asked who they are (reading them can
     // hang the bus), so the kit is recognised from the sticks' SPD chips.

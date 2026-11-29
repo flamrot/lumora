@@ -920,7 +920,9 @@ fn main() -> anyhow::Result<()> {
     // must hand fans back and stop the machine-wide frame trace.
     fans::shutdown();
     power::shutdown();
+    worker::shutdown(std::time::Duration::from_secs(3));
     devices::lamparray::release_all();
+    devices::smbus_boards::release_all();
     overlay::shutdown();
     sensors::stop_overlay_trace();
     result.map_err(|e| anyhow::anyhow!("UI failed: {e}"))

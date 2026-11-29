@@ -25,6 +25,23 @@ pub struct DeviceMeta {
 pub enum Command {
     Apply(Config),
     Rescan,
+    /// Release every device (each hands its lights back) and stop; the
+    /// sender is signalled once done.
+    Shutdown(mpsc::Sender<()>),
+}
+
+/// The running worker's command channel, for `shutdown` from quit paths.
+static WORKER: std::sync::Mutex<Option<Sender<Command>>> = std::sync::Mutex::new(None);
+
+/// Stop the worker and wait (up to `timeout`) until it has released its
+/// devices. Call before `process::exit`, which skips their Drop.
+pub fn shutdown(timeout: Duration) {
+    let tx = WORKER.lock().ok().and_then(|g| g.clone());
+    let Some(tx) = tx else { return };
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if tx.send(Command::Shutdown(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(timeout);
+    }
 }
 
 pub enum Event {
@@ -269,11 +286,20 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 };
 
                 let mut rescan = false;
+                let mut stop = None;
                 for cmd in first.into_iter().chain(cmd_rx.try_iter()) {
                     match cmd {
                         Command::Apply(cfg) => w.state = cfg,
                         Command::Rescan => rescan = true,
+                        Command::Shutdown(ack) => stop = Some(ack),
                     }
+                }
+                if let Some(ack) = stop {
+                    // Dropping the devices hands each one back to its own effects.
+                    w.devs.clear();
+                    crate::log::line("lighting worker stopped; devices released");
+                    let _ = ack.send(());
+                    return;
                 }
                 if rescan {
                     // A manual rescan starts over (e.g. a RAM kit change may
@@ -286,5 +312,8 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
         })
         .expect("failed to start worker thread");
 
+    if let Ok(mut g) = WORKER.lock() {
+        *g = Some(cmd_tx.clone());
+    }
     (cmd_tx, evt_rx)
 }

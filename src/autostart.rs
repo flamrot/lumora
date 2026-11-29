@@ -182,15 +182,40 @@ fn install_copy() -> Result<PathBuf> {
     let target = dir.join("lumora.exe");
     let me = std::env::current_exe()?;
     if !same_file(&me, &target) {
-        std::fs::copy(&me, &target).with_context(|| {
-            format!("could not install to {} (quit the running Lumora first)", target.display())
-        })?;
+        replace_file(&me, &target)
+            .with_context(|| format!("could not install to {}", target.display()))?;
         let cli = me.with_file_name("lumora-cli.exe");
         if cli.exists() {
+            // Best effort, never quits Lumora (only the main exe does that).
             let _ = std::fs::copy(&cli, dir.join("lumora-cli.exe"));
         }
+        crate::log::line(&format!("installed {} -> {}", me.display(), target.display()));
     }
     Ok(target)
+}
+
+/// Copy `src` over `dst`. If `dst` is in use (Lumora still running from
+/// it), ask that copy to quit cleanly and retry for a few seconds.
+fn replace_file(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    match std::fs::copy(src, dst) {
+        Ok(_) => return Ok(()),
+        // 32 = ERROR_SHARING_VIOLATION: the installed exe is running. Any
+        // other failure (disk full, blocked by security software) is
+        // reported as is, without touching the running Lumora.
+        Err(e) if e.raw_os_error() != Some(32) => return Err(e.into()),
+        Err(_) => {}
+    }
+    crate::tray::ask_running_to_quit(10);
+    let mut last = None;
+    for _ in 0..30 {
+        match std::fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(last.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("copy failed")))
+        .context("the installed copy is still in use (quit Lumora from the tray and try again)")
 }
 
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {

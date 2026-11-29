@@ -78,6 +78,28 @@ impl Smbus {
         self.xfer_locked(addr, SMBUS_WRITE, second.0, PROTO_BYTE_DATA, &[second.1 as u64], &mut [])
     }
 
+    /// A word write then a byte-data write, under one lock (register-select
+    /// protocols such as ENE: select, then write, with nobody in between).
+    pub fn write_word_then_byte(&self, addr: u8, word: (u8, u16), byte: (u8, u8)) -> Result<()> {
+        let _g = self.lock()?;
+        self.xfer_locked(addr, SMBUS_WRITE, word.0, PROTO_WORD_DATA, &[word.1 as u64], &mut [])?;
+        self.xfer_locked(addr, SMBUS_WRITE, byte.0, PROTO_BYTE_DATA, &[byte.1 as u64], &mut [])
+    }
+
+    /// A word write then a block write, under one lock (see above).
+    pub fn write_word_then_block(&self, addr: u8, word: (u8, u16), block_cmd: u8, data: &[u8]) -> Result<()> {
+        if data.is_empty() || data.len() > 32 {
+            bail!("SMBus block must be 1..=32 bytes");
+        }
+        let mut bytes = [0u8; 40];
+        bytes[0] = data.len() as u8;
+        bytes[1..=data.len()].copy_from_slice(data);
+        let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let _g = self.lock()?;
+        self.xfer_locked(addr, SMBUS_WRITE, word.0, PROTO_WORD_DATA, &[word.1 as u64], &mut [])?;
+        self.xfer_locked(addr, SMBUS_WRITE, block_cmd, PROTO_BLOCK_DATA, &words, &mut [])
+    }
+
     /// Returns (controller name, I/O base).
     pub fn identity(&self) -> Result<(String, u64)> {
         let mut out = [0u64; 3];
@@ -164,26 +186,11 @@ impl Smbus {
         Ok(out[0] as u8)
     }
 
-    pub fn write_byte_data(&self, addr: u8, cmd: u8, val: u8) -> Result<()> {
-        self.xfer(addr, SMBUS_WRITE, cmd, PROTO_BYTE_DATA, &[val as u64], &mut [])
-    }
 
     pub fn write_word_data(&self, addr: u8, cmd: u8, val: u16) -> Result<()> {
         self.xfer(addr, SMBUS_WRITE, cmd, PROTO_WORD_DATA, &[val as u64], &mut [])
     }
 
-    pub fn write_block_data(&self, addr: u8, cmd: u8, data: &[u8]) -> Result<()> {
-        if data.is_empty() || data.len() > 32 {
-            bail!("SMBus block must be 1..=32 bytes");
-        }
-        // The module unpacks 33 bytes (length + data) from 5 little-endian u64s.
-        let mut bytes = [0u8; 40];
-        bytes[0] = data.len() as u8;
-        bytes[1..=data.len()].copy_from_slice(data);
-        let words: Vec<u64> =
-            bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-        self.xfer(addr, SMBUS_WRITE, cmd, PROTO_BLOCK_DATA, &words, &mut [])
-    }
 }
 
 // PawnIo and GlobalMutex close their handles in their own Drop impls.

@@ -127,7 +127,9 @@ pub fn quit(shared: &Handle) -> ! {
     // Hand any fans Lumora controls back to the BIOS. If that fails, say so
     // rather than quietly leaving a fan at a fixed speed.
     crate::power::shutdown();
+    crate::worker::shutdown(std::time::Duration::from_secs(3));
     crate::devices::lamparray::release_all();
+    crate::devices::smbus_boards::release_all();
     if !crate::fans::shutdown() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
         let text = wide(
@@ -222,6 +224,29 @@ fn mutex_exists(name: &str) -> bool {
 /// Atomically claim the single-instance slot. Returns false if another
 /// Lumora already owns it; in that case its window is asked to show.
 /// The mutex handle is intentionally leaked: it must live for the process.
+/// Ask a running Lumora to quit cleanly (it saves, hands fans back and
+/// exits, as for a takeover) and wait up to `secs` for it to be gone.
+/// True when no instance is running any more.
+pub fn ask_running_to_quit(secs: u64) -> bool {
+    if !instance_running() {
+        return true;
+    }
+    unsafe {
+        let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(QUIT_EVENT).as_ptr());
+        if !ev.is_null() {
+            SetEvent(ev);
+            windows_sys::Win32::Foundation::CloseHandle(ev);
+        }
+    }
+    for _ in 0..secs * 10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !instance_running() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn claim_single_instance(takeover: bool) -> bool {
     unsafe {
         let m = CreateMutexW(shared_object_attributes(), 0, wide(INSTANCE_MUTEX).as_ptr());
@@ -334,7 +359,9 @@ fn listen_for_quit(shared: Handle) {
             shared.lock().save_now();
             crate::fans::shutdown();
             crate::power::shutdown();
+            crate::worker::shutdown(std::time::Duration::from_secs(3));
             crate::devices::lamparray::release_all();
+            crate::devices::smbus_boards::release_all();
             crate::overlay::shutdown();
             crate::sensors::stop_overlay_trace();
             std::process::exit(0);

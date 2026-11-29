@@ -28,16 +28,15 @@ pub fn read_reg(bus: &Smbus, addr: u8, reg: u16) -> Result<u8> {
     bus.read_byte_data(addr, 0x81)
 }
 
-#[allow(dead_code)]
+/// Select + write under one bus lock, so no other SMBus user can change
+/// the selected register in between.
 pub fn write_reg(bus: &Smbus, addr: u8, reg: u16, val: u8) -> Result<()> {
-    select(bus, addr, reg)?;
-    bus.write_byte_data(addr, 0x01, val)
+    bus.write_word_then_byte(addr, (0x00, reg.swap_bytes()), (0x01, val))
 }
 
-#[allow(dead_code)]
+/// Select + block write under one bus lock (see `write_reg`).
 pub fn write_block(bus: &Smbus, addr: u8, reg: u16, data: &[u8]) -> Result<()> {
-    select(bus, addr, reg)?;
-    bus.write_block_data(addr, 0x03, data)
+    bus.write_word_then_block(addr, (0x00, reg.swap_bytes()), 0x03, data)
 }
 
 /// Read-only signature check: ENE controllers answer raw reads of
