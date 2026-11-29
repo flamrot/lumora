@@ -860,6 +860,7 @@ fn main() -> anyhow::Result<()> {
     }
     log::init();
     log::install_crash_handler();
+    log::start_cpu_profiler();
     autostart::migrate_legacy();
     // Fans first: if an earlier run was killed while controlling fans, hand
     // them back to the BIOS before anything else; then start the controller.
