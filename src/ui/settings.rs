@@ -1,6 +1,6 @@
 use super::{card, section_heading, selectable_button, widgets, ACCENT, INSET, MUTED, TEXT};
 use crate::config::RamKit;
-use crate::overlay::{self, Corner, Layout, OverlayConfig, When};
+use crate::overlay::{self, Corner, Layout, OverlayConfig, Size, When};
 use crate::shared::Handle;
 use eframe::egui::{self, RichText, Ui, WidgetInfo, WidgetType};
 
@@ -45,6 +45,14 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
             ],
         ) {
             overlay.layout = layout;
+        }
+        if let Some(size) = segments(
+            ui,
+            "Size",
+            overlay.size,
+            &[("Small", Size::Small), ("Medium", Size::Medium), ("Large", Size::Large)],
+        ) {
+            overlay.size = size;
         }
 
         ui.horizontal(|ui| {

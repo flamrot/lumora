@@ -15,6 +15,18 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+/// Developer screenshot mode (`lumora --shots <dir>`): the app shows each
+/// view in turn, saves a PNG of it to this folder, then exits. Used to review
+/// the UI design.
+pub static SHOT_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[derive(Default)]
+struct Shots {
+    index: usize,
+    frames: u32,
+    requested: bool,
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum ErrorSource {
     Device(String),
@@ -26,6 +38,7 @@ enum View {
     Lighting,
     System,
     Audio,
+    Overlay,
     Settings,
 }
 
@@ -44,6 +57,7 @@ pub struct LumoraApp {
     new_error: bool,
     autostart: bool,
     view: View,
+    shots: Shots,
     setup_step: Option<setup::Step>,
     scenes: scenes::ScenesPanel,
     sensors: LiveSensors,
@@ -88,6 +102,7 @@ impl LumoraApp {
             new_error: false,
             autostart: autostart::any_enabled(),
             view: View::Lighting,
+            shots: Shots::default(),
             setup_step: None,
             scenes: scenes::ScenesPanel::default(),
             sensors: LiveSensors::new(),
@@ -149,6 +164,7 @@ impl LumoraApp {
                         (View::Lighting, "Lighting"),
                         (View::System, "System"),
                         (View::Audio, "Audio"),
+                        (View::Overlay, "Overlay"),
                     ] {
                         self.nav_button(ui, view, label);
                     }
@@ -206,7 +222,7 @@ impl LumoraApp {
                 ui.ctx().request_repaint();
             }
         });
-        settings::overlay(ui, cfg.overlay, &self.shared);
+
         self.ram_lighting(ui, cfg);
     }
 
@@ -725,7 +741,7 @@ impl eframe::App for LumoraApp {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let animate = !minimized && !self.hide_pending && self.window.is_visible();
 
-        let needs_setup = self.setup_step.is_some() || !cfg.setup_done;
+        let needs_setup = (self.setup_step.is_some() || !cfg.setup_done) && SHOT_DIR.get().is_none();
         let setup_step = if needs_setup && animate && !hiding_on_start {
             Some(*self.setup_step.get_or_insert_default())
         } else {
@@ -778,6 +794,7 @@ impl eframe::App for LumoraApp {
                             View::Lighting => "lighting",
                             View::System => "system",
                             View::Audio => "audio",
+                            View::Overlay => "overlay",
                             View::Settings => "settings",
                         })
                         .auto_shrink([false, false])
@@ -786,6 +803,7 @@ impl eframe::App for LumoraApp {
                             ui.set_width((ui.available_width() - scrollbar_width).max(0.0));
                             match self.view {
                                 View::Settings => return self.settings(ui, &cfg),
+                                View::Overlay => return settings::overlay(ui, cfg.overlay, &self.shared),
                                 View::System => {
                                     if let Some(snapshot) = &snapshot {
                                         self.system.show(ui, snapshot, &cfg, &self.shared);
@@ -857,5 +875,62 @@ impl eframe::App for LumoraApp {
         } else {
             Duration::from_millis(250)
         });
+        if let Some(dir) = SHOT_DIR.get() {
+            self.take_shots(ctx, dir);
+        }
+    }
+}
+
+impl LumoraApp {
+    /// Screenshot mode: show each view, wait for live data, save a PNG.
+    fn take_shots(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
+        const VIEWS: [(View, &str); 5] = [
+            (View::Lighting, "lighting"),
+            (View::System, "system"),
+            (View::Audio, "audio"),
+            (View::Overlay, "overlay"),
+            (View::Settings, "settings"),
+        ];
+        let images: Vec<std::sync::Arc<egui::ColorImage>> = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for image in images {
+            if let Some((_, name)) = VIEWS.get(self.shots.index) {
+                let [w, h] = image.size;
+                let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+                let path = dir.join(format!("{name}.png"));
+                match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|img| img.save(&path)) {
+                    Some(Ok(())) => crate::log::line(&format!("shot saved: {}", path.display())),
+                    other => crate::log::line(&format!("shot failed for {name}: {other:?}")),
+                }
+            }
+            self.shots.index += 1;
+            self.shots.frames = 0;
+            self.shots.requested = false;
+        }
+        let Some(&(view, _)) = VIEWS.get(self.shots.index) else {
+            crate::overlay::shutdown();
+            crate::sensors::stop_overlay_trace();
+            std::process::exit(0);
+        };
+        if self.shots.index == 0 && self.shots.frames == 0 {
+            // Tall enough to show most of each view.
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(520.0, 1000.0)));
+        }
+        self.view = view;
+        self.shots.frames += 1;
+        // Give sensors and audio a few seconds to fill in.
+        if self.shots.frames > 120 && !self.shots.requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            self.shots.requested = true;
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
     }
 }

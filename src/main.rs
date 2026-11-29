@@ -717,6 +717,17 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
+    // Developer screenshot mode: `lumora --shots <dir>` replaces a running
+    // instance, saves a PNG of each view to <dir> and exits.
+    let mut args = args;
+    if let Some(i) = args.iter().position(|a| a == "--shots") {
+        let dir = args.get(i + 1).cloned().ok_or_else(|| anyhow::anyhow!("usage: lumora --shots <dir>"))?;
+        std::fs::create_dir_all(&dir)?;
+        let _ = app::SHOT_DIR.set(std::path::PathBuf::from(dir));
+        args.drain(i..=i + 1);
+        args.push("--takeover".into());
+    }
+
     // GUI options: --tray (start hidden), --takeover (replace a running
     // instance, used when switching to the elevated scheduled task).
     if let Some(other) = args.iter().find(|a| !matches!(a.as_str(), "--tray" | "--takeover")) {

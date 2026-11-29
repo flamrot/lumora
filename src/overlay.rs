@@ -46,6 +46,25 @@ pub enum Layout {
     Vertical,
 }
 
+/// How big the bar is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Size {
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
+impl Size {
+    pub fn scale(self) -> f32 {
+        match self {
+            Size::Small => 0.8,
+            Size::Medium => 1.0,
+            Size::Large => 1.25,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
@@ -53,6 +72,7 @@ pub struct OverlayConfig {
     pub enabled: bool,
     pub when: When,
     pub layout: Layout,
+    pub size: Size,
     pub corner: Corner,
     pub show_fps: bool,
     pub show_cpu: bool,
@@ -76,6 +96,7 @@ impl Default for OverlayConfig {
             enabled: false,
             when: When::InGames,
             layout: Layout::Horizontal,
+            size: Size::Small,
             corner: Corner::TopLeft,
             show_fps: true,
             show_cpu: true,
@@ -621,8 +642,10 @@ unsafe fn tick(hwnd: HWND) {
         if !st.visible {
             return None;
         }
-        if st.dpi != dx {
-            st.dpi = dx;
+        // The size setting scales everything, like a different DPI.
+        let dpi = (dx as f32 * st.cfg.size.scale()).round() as u32;
+        if st.dpi != dpi {
+            st.dpi = dpi;
             st.set_fonts();
         }
         if let Some(sm) = st.sampler.as_mut() {

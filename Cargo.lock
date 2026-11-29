@@ -2160,6 +2160,7 @@ dependencies = [
  "eframe",
  "ferrisetw",
  "hidapi",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",
