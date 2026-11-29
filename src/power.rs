@@ -251,21 +251,42 @@ static TRANSITION: Mutex<()> = Mutex::new(());
 static GAME_SWITCH: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Turn "Performance while gaming" on or off (starts the watcher once).
+/// The mode the current boost switched to (with BOOST set).
+static BOOST_MODE: Mutex<Option<Mode>> = Mutex::new(None);
+/// Set by shutdown(): no more game switches after that.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Turn "Performance while gaming" on or off, and (re)check whether game
+/// profiles choose power modes; starts the watcher once when needed.
 pub fn set_game_switch(on: bool) {
     GAME_SWITCH.store(on, Ordering::SeqCst);
-    if on && !STARTED.swap(true, Ordering::SeqCst) {
+    let needed = on || crate::profiles::any_power_choice();
+    if needed && !STARTED.swap(true, Ordering::SeqCst) {
         let _ = std::thread::Builder::new().name("lumora-power".into()).spawn(|| loop {
             let gaming = crate::gaming::fullscreen_app_in_front();
+            // The game's profile decides; otherwise "Performance while gaming".
+            let profile_mode = if gaming { crate::profiles::active().and_then(|p| p.power) } else { None };
             {
                 let _t = TRANSITION.lock().unwrap();
-                // Checked under the lock: after shutdown() this stays false.
-                let want = GAME_SWITCH.load(Ordering::SeqCst) && gaming;
-                let boosted = BOOST.lock().unwrap().is_some();
-                if want && !boosted {
-                    start_boost();
-                } else if !want && boosted {
-                    end_boost();
+                // Checked under the lock: after shutdown() nothing switches.
+                let want = if STOPPED.load(Ordering::SeqCst) || !gaming {
+                    None
+                } else {
+                    profile_mode.or(GAME_SWITCH.load(Ordering::SeqCst).then_some(Mode::Performance))
+                };
+                // A boost restored from disk at startup has no recorded mode.
+                let boosted = if BOOST.lock().unwrap().is_some() {
+                    BOOST_MODE.lock().unwrap().or(Some(Mode::Performance))
+                } else {
+                    None
+                };
+                if want != boosted {
+                    if boosted.is_some() {
+                        end_boost();
+                    }
+                    if let Some(mode) = want {
+                        start_boost(mode);
+                    }
                 }
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -274,18 +295,19 @@ pub fn set_game_switch(on: bool) {
 }
 
 /// Caller holds TRANSITION.
-fn start_boost() {
+fn start_boost(mode: Mode) {
     let Some(plan) = active_plan() else { return };
-    if current().mode == Some(Mode::Performance) {
+    if current().mode == Some(mode) {
         return; // already there; nothing to undo later
     }
     let overlay = current_overlay();
-    if set_locked(Mode::Performance) {
+    if set_locked(mode) {
         let saved = Saved { plan, overlay, boosted_plan: active_plan(), boosted_overlay: current_overlay() };
         // On disk too: if Lumora is killed mid-game, the next start puts it back.
         persist(Some(&saved));
         *BOOST.lock().unwrap() = Some(saved);
-        crate::log::line("power: game in front, switched to Performance");
+        *BOOST_MODE.lock().unwrap() = Some(mode);
+        crate::log::line(&format!("power: game in front, switched to {mode:?}"));
     }
 }
 
@@ -347,6 +369,7 @@ pub fn recover() {
 
 /// Caller holds TRANSITION.
 fn end_boost() {
+    *BOOST_MODE.lock().unwrap() = None;
     let Some(saved) = BOOST.lock().unwrap().take() else { return };
     persist(None);
     // Only undo it if the user hasn't changed the plan or the power mode
@@ -370,5 +393,6 @@ fn end_boost() {
 pub fn shutdown() {
     let _t = TRANSITION.lock().unwrap();
     GAME_SWITCH.store(false, Ordering::SeqCst);
+    STOPPED.store(true, Ordering::SeqCst);
     end_boost();
 }

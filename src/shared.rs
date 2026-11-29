@@ -39,7 +39,13 @@ impl Shared {
         if self.config.fan_control != fans_before {
             crate::fans::apply(self.config.fan_control.clone());
         }
+        crate::profiles::set(&self.config.game_profiles);
         crate::power::set_game_switch(self.config.performance_while_gaming);
+        if self.config.overlay == overlay_before {
+            // A profile's overlay choice may have changed: let the overlay
+            // re-check (cheap; no preview).
+            crate::overlay::recheck();
+        }
         self.dirty_since.get_or_insert_with(Instant::now);
     }
 
@@ -47,10 +53,14 @@ impl Shared {
         let _ = self.tx.send(Command::Rescan);
     }
 
-    /// Save at most every ~0.8 s while the user drags sliders/pickers.
-    pub fn save_if_due(&mut self) {
-        if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_millis(800)) {
+    /// Save when due, or return the time until the pending save.
+    pub fn save_if_due(&mut self) -> Option<Duration> {
+        let remaining = Duration::from_millis(800).saturating_sub(self.dirty_since?.elapsed());
+        if remaining.is_zero() {
             self.save_now();
+            None
+        } else {
+            Some(remaining)
         }
     }
 

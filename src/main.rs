@@ -15,6 +15,7 @@ mod log;
 mod overlay;
 mod pawnio;
 mod power;
+mod profiles;
 mod sensors;
 mod shared;
 mod smbus;
@@ -886,6 +887,7 @@ fn main() -> anyhow::Result<()> {
     audio::spawn();
     log::line("startup: audio ok");
     power::recover();
+    profiles::set(&startup.game_profiles);
     power::set_game_switch(startup.performance_while_gaming);
     // Mic hotkey (Ctrl+Shift+F10) and its on-screen "Mic muted" notice.
     log::line("startup: power ok");

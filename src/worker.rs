@@ -62,6 +62,8 @@ struct Worker {
     events: Sender<Event>,
     /// A fullscreen app was in front at the last render.
     gaming: bool,
+    /// The profile of the game in front at the last render, if any.
+    profile: Option<crate::config::GameProfile>,
     last_write: Vec<Option<Instant>>,
     /// A device write was skipped (too soon); render again shortly.
     catch_up: bool,
@@ -134,6 +136,11 @@ impl Worker {
         }
     }
 
+    /// Does any game profile choose its own lighting scene?
+    fn profiles_set_scenes(&self) -> bool {
+        self.state.game_profiles.iter().any(|p| p.scene.is_some())
+    }
+
     fn render(&mut self) {
         self.catch_up = false;
         let t = self.epoch.elapsed().as_secs_f32();
@@ -141,10 +148,12 @@ impl Worker {
         // While a fullscreen app is in front: "lights off while gaming" makes
         // everything dark, otherwise the chosen game scene is shown. The
         // normal colours come back when it isn't in front.
-        let watch = self.state.lights_off_in_games || self.state.game_scene().is_some();
+        // A game profile with its own scene wins over the general one.
+        let watch = self.state.lights_off_in_games || self.state.game_scene().is_some() || self.profiles_set_scenes();
         self.gaming = watch && crate::gaming::fullscreen_app_in_front();
+        self.profile = if self.gaming { crate::profiles::active() } else { None };
         let dark = self.gaming && self.state.lights_off_in_games;
-        let scene = if self.gaming && !dark { self.state.game_scene() } else { None };
+        let scene = if self.gaming && !dark { self.state.scene_for_game(self.profile.as_ref()) } else { None };
         let (sync_all, effect) = match scene {
             Some(s) => (s.sync_all, s.effect),
             None => (self.state.sync_all, self.state.effect),
@@ -252,6 +261,7 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 last_error: Vec::new(),
                 events: evt_tx,
                 gaming: false,
+                profile: None,
                 last_write: Vec::new(),
                 catch_up: false,
                 reconnect_at: None,
@@ -263,7 +273,7 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 w.render();
 
                 // The look on screen right now (the game scene while gaming).
-                let look = match w.state.game_scene() {
+                let look = match w.state.scene_for_game(w.profile.as_ref()) {
                     Some(s) if w.gaming && !w.state.lights_off_in_games => (s.sync_all, s.effect),
                     _ if w.gaming && w.state.lights_off_in_games => (true, crate::effects::Effect::default()),
                     _ => (w.state.sync_all, w.state.effect),
@@ -273,7 +283,7 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                 // check of what's in front; otherwise just wait.
                 let mut wait = if animated || w.catch_up {
                     Some(FRAME)
-                } else if w.state.lights_off_in_games || w.state.game_scene().is_some() {
+                } else if w.state.lights_off_in_games || w.state.game_scene().is_some() || w.profiles_set_scenes() {
                     Some(GAME_CHECK)
                 } else {
                     None
