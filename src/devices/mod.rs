@@ -8,6 +8,7 @@ pub mod ene_ram;
 pub mod gigabyte_fusion2;
 pub mod hid_descriptor;
 pub mod hyperx;
+pub mod key_layout;
 pub mod lamparray;
 pub mod logitech;
 pub mod msi;
@@ -36,6 +37,42 @@ impl Rgb {
 #[derive(Clone, Debug)]
 pub struct Zone {
     pub name: String,
+}
+
+/// One individually addressable LED (a key, a mouse light, a strip LED).
+/// Position and size are fractions of the device's layout box (0..1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Led {
+    /// Stable name, used to store per-key colours ("W", "Esc", "Logo").
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// A device's per-LED layout, for spatial effects and the per-key editor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedLayout {
+    pub leds: Vec<Led>,
+    /// The zone each LED belongs to (zone colours fill their LEDs).
+    pub zone_of: Vec<usize>,
+    /// Width / height of the layout box, for drawing it in proportion.
+    pub aspect: f32,
+}
+
+impl LedLayout {
+    /// Build from rectangles in any unit (e.g. key units); normalised here.
+    pub fn from_rects(rects: Vec<(String, f32, f32, f32, f32, usize)>) -> Self {
+        let max_x = rects.iter().map(|r| r.1 + r.3).fold(0.0f32, f32::max).max(1e-3);
+        let max_y = rects.iter().map(|r| r.2 + r.4).fold(0.0f32, f32::max).max(1e-3);
+        let leds = rects
+            .iter()
+            .map(|(n, x, y, w, h, _)| Led { name: n.clone(), x: x / max_x, y: y / max_y, w: w / max_x, h: h / max_y })
+            .collect();
+        let zone_of = rects.iter().map(|r| r.5).collect();
+        Self { leds, zone_of, aspect: max_x / max_y }
+    }
 }
 
 pub trait RgbDevice: Send {
@@ -78,6 +115,18 @@ pub trait RgbDevice: Send {
     /// controllers that lose their state on sleep or to other apps.
     fn refresh_interval(&self) -> Option<std::time::Duration> {
         None
+    }
+
+    /// Per-LED layout, for devices that can colour each LED (keyboards with
+    /// per-key lighting, mice with several LEDs). None = zones only.
+    fn led_layout(&self) -> Option<&LedLayout> {
+        None
+    }
+
+    /// Set every LED at once, in `led_layout().leds` order. Only called
+    /// when `led_layout()` is Some.
+    fn set_leds(&mut self, _colors: &[Rgb]) -> Result<()> {
+        anyhow::bail!("this device has no per-LED control")
     }
 
     /// True for backends written from protocol documentation but not yet

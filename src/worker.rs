@@ -20,6 +20,8 @@ pub struct DeviceMeta {
     pub zones: Vec<String>,
     /// Backend not yet confirmed on real hardware of this model.
     pub experimental: bool,
+    /// Per-LED layout (per-key keyboards etc.), for the key editor.
+    pub layout: Option<devices::LedLayout>,
 }
 
 pub enum Command {
@@ -118,6 +120,7 @@ impl Worker {
                 name: d.name(),
                 zones: d.zones().iter().map(|z| z.name.clone()).collect(),
                 experimental: d.experimental(),
+                layout: d.led_layout().cloned(),
             })
             .collect();
         let _ = self.events.send(Event::Devices { devices: meta, warnings });
@@ -150,19 +153,39 @@ impl Worker {
         for (i, d) in self.devs.iter_mut().enumerate() {
             let id = &self.ids[i];
             let n = d.zones().len();
-            let colors: Vec<Rgb> = (0..n)
-                .map(|z| {
-                    if dark {
-                        Rgb::new(0, 0, 0)
-                    } else if sync_all {
-                        effect.color_at(t, (idx + z) as f32 / total as f32)
-                    } else if let Some(s) = scene {
-                        s.zone_color(id, z)
-                    } else {
-                        self.state.zone_color(id, z)
-                    }
-                })
-                .collect();
+            let zone_color = |z: usize, pos: f32| {
+                if dark {
+                    Rgb::new(0, 0, 0)
+                } else if sync_all {
+                    effect.color_at(t, pos)
+                } else if let Some(s) = scene {
+                    s.zone_color(id, z)
+                } else {
+                    self.state.zone_color(id, z)
+                }
+            };
+            // Per-LED devices: the effect runs across the LEDs' real
+            // positions (a wave flows over the keyboard), zone colours fill
+            // their LEDs, and painted keys sit on top.
+            let per_led = d.led_layout().map(|layout| {
+                let painted = self.state.key_colors.get(id);
+                layout
+                    .leds
+                    .iter()
+                    .zip(&layout.zone_of)
+                    .map(|(led, &z)| {
+                        let pos = (idx as f32 + led.x * n.max(1) as f32) / total as f32;
+                        match painted.and_then(|p| p.get(&led.name)) {
+                            Some(&c) if !dark => c,
+                            _ => zone_color(z, pos),
+                        }
+                    })
+                    .collect::<Vec<Rgb>>()
+            });
+            let colors: Vec<Rgb> = match per_led {
+                Some(c) => c,
+                None => (0..n).map(|z| zone_color(z, (idx + z) as f32 / total as f32)).collect(),
+            };
             idx += n;
             // Unchanged colours are skipped, except for devices that want a
             // periodic refresh (controllers that sleep or other apps reset).
@@ -180,7 +203,8 @@ impl Worker {
                 continue;
             }
             self.last_write[i] = Some(now);
-            match d.set_zones(&colors) {
+            let result = if d.led_layout().is_some() { d.set_leds(&colors) } else { d.set_zones(&colors) };
+            match result {
                 Ok(()) => {
                     self.last[i] = Some(colors);
                     self.last_error[i] = None;

@@ -39,6 +39,9 @@ pub struct Config {
     /// Switch to the Performance power mode while a fullscreen game is in
     /// front, and back afterwards.
     pub performance_while_gaming: bool,
+    /// Per-key colours painted in the key editor: device id -> LED name ->
+    /// colour. Drawn on top of every scene (not while lights are off).
+    pub key_colors: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Rgb>>,
 }
 
 /// A saved lighting look: everything that decides the colours.
@@ -114,6 +117,7 @@ impl Default for Config {
             setup_done: false,
             active_scene: None,
             performance_while_gaming: false,
+            key_colors: Default::default(),
         }
     }
 }
