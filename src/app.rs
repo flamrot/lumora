@@ -5,8 +5,8 @@ use crate::sensors::{Snapshot, INTERVAL};
 use crate::shared::Handle;
 use crate::tray::{self, Window};
 use crate::ui::{
-    self, audio, scenes, settings, setup, system, widgets, ACCENT, ERROR, MUTED, SURFACE, TEXT,
-    WARNING,
+    self, audio, keys, scenes, settings, setup, system, widgets, ACCENT, ERROR, MUTED, SURFACE,
+    TEXT, WARNING,
 };
 use crate::worker::{self, DeviceMeta, Event};
 use eframe::egui::{self, vec2, Align, Frame, Layout, Margin, RichText, Ui};
@@ -51,6 +51,8 @@ pub struct LumoraApp {
     /// Started with --tray: hide once eframe has shown the first frame.
     hide_pending: bool,
     devices: Vec<DeviceMeta>,
+    #[cfg(debug_assertions)]
+    fake_keyboard: keys::FakeKeyboard,
     scanning: bool,
     warnings: Vec<String>,
     errors: Vec<(ErrorSource, String)>,
@@ -98,6 +100,8 @@ impl LumoraApp {
             epoch,
             hide_pending: start_hidden && tray::is_active(),
             devices: Vec::new(),
+            #[cfg(debug_assertions)]
+            fake_keyboard: keys::FakeKeyboard::new(),
             scanning: true,
             warnings: Vec::new(),
             errors: Vec::new(),
@@ -615,7 +619,42 @@ impl LumoraApp {
                                     });
                                 }
                             }
-                            count > 0 && ui.is_rect_visible(tiles.response.rect)
+                            let mut preview_visible =
+                                count > 0 && ui.is_rect_visible(tiles.response.rect);
+                            if let Some(layout) = &device.layout {
+                                let editor = ui.scope(|ui| {
+                                    keys::expander(
+                                        ui,
+                                        layout,
+                                        cfg.key_colors.get(&device.id),
+                                        cfg.effect.color,
+                                        |index, led| {
+                                            if cfg.sync_all {
+                                                let pos = (offset as f32
+                                                    + led.x * count.max(1) as f32)
+                                                    / total.max(1) as f32;
+                                                cfg.effect.color_at(time, pos)
+                                            } else {
+                                                cfg.zone_color(
+                                                    &device.id,
+                                                    layout.zone_of.get(index).copied().unwrap_or(0),
+                                                )
+                                            }
+                                        },
+                                    )
+                                });
+                                preview_visible |= ui.is_rect_visible(editor.response.rect);
+                                if let Some(painted) = editor.inner {
+                                    self.shared.lock().update(|cfg| {
+                                        if painted.is_empty() {
+                                            cfg.key_colors.remove(&device.id);
+                                        } else {
+                                            cfg.key_colors.insert(device.id.clone(), painted);
+                                        }
+                                    });
+                                }
+                            }
+                            preview_visible
                         })
                         .inner
                 })
@@ -913,6 +952,8 @@ impl eframe::App for LumoraApp {
                                     });
                                     ui.add_space(12.0);
                                 });
+                                #[cfg(debug_assertions)]
+                                self.fake_keyboard.show(ui, cfg.effect.color);
                                 return;
                             }
 
@@ -926,6 +967,8 @@ impl eframe::App for LumoraApp {
                                 ui.label(ui::numeric(zone_count(total), 12.0).color(MUTED));
                             });
                             self.device_cards(ui, &cfg, total, time, animate);
+                            #[cfg(debug_assertions)]
+                            self.fake_keyboard.show(ui, cfg.effect.color);
                             if cfg.sync_all {
                                 ui.add_space(10.0);
                                 ui::section_heading(ui, "Live preview");

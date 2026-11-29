@@ -1,0 +1,21 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (release)
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumora-windows
+          path: |
+            target/release/lumora.exe
+            target/release/lumora-cli.exe

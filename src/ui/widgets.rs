@@ -22,7 +22,7 @@ const PRESETS: &[(&str, Rgb)] = &[
     ("Off", Rgb::new(0, 0, 0)),
 ];
 
-fn color32(color: Rgb) -> Color32 {
+pub(super) fn color32(color: Rgb) -> Color32 {
     Color32::from_rgb(color.r, color.g, color.b)
 }
 

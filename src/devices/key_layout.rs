@@ -3,7 +3,6 @@
 //! protocol addresses keys by HID usage (Logitech per-key, LampArray input
 //! bindings) or by a known index order build their `LedLayout` from it.
 
-use super::LedLayout;
 
 /// (name, HID usage on page 0x07, x, y, width) in key units; height is 1.
 pub const ANSI: &[(&str, u8, f32, f32, f32)] = &[
@@ -58,31 +57,3 @@ pub fn by_usage(usage: u8) -> Option<&'static (&'static str, u8, f32, f32, f32)>
     ANSI.iter().find(|k| k.1 == usage)
 }
 
-/// Layout for a device whose keys are given as HID usages (in the device's
-/// own LED order). Unknown usages are placed in an extra row below.
-pub fn from_usages(usages: &[u8], zone: usize) -> LedLayout {
-    let mut extra = 0.0f32;
-    let rects = usages
-        .iter()
-        .map(|&u| match by_usage(u) {
-            Some(&(name, _, x, y, w)) => (name.to_string(), x, y, w, 1.0, zone),
-            None => {
-                let r = (format!("Key 0x{u:02X}"), extra, 6.5, 1.0, 1.0, zone);
-                extra += 1.0;
-                r
-            }
-        })
-        .collect();
-    LedLayout::from_rects(rects)
-}
-
-/// A plain grid (rows x cols), e.g. a Razer key matrix without a key map.
-pub fn grid(rows: usize, cols: usize, zone_of: impl Fn(usize, usize) -> usize) -> LedLayout {
-    let mut rects = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        for c in 0..cols {
-            rects.push((format!("R{}C{}", r + 1, c + 1), c as f32, r as f32, 1.0, 1.0, zone_of(r, c)));
-        }
-    }
-    LedLayout::from_rects(rects)
-}

@@ -19,7 +19,7 @@
 //! Discovery only reads the serial number (class 0x00 cmd 0x82); nothing is
 //! changed until the first colour write.
 
-use super::{Rgb, RgbDevice, Zone};
+use super::{key_layout, LedLayout, Rgb, RgbDevice, Zone};
 use anyhow::{bail, Context, Result};
 use hidapi::{HidApi, HidDevice};
 use std::time::Duration;
@@ -238,6 +238,293 @@ fn query(dev: &HidDevice, r: &mut [u8; REPORT_LEN]) -> Result<[u8; REPORT_LEN]> 
     bail!("no answer from the Razer device")
 }
 
+// ---------------------------------------------------------------------------
+// Per-key layouts. Razer keyboards address keys by matrix (row, column). The
+// key at each cell follows OpenRGB's keyboard layout scheme: a standard
+// keymap (rows 0-5, columns as on a full-size board) edited per model by
+// insert-and-shift / swap / remove operations. Rebuilt here independently.
+
+#[derive(Clone, Copy)]
+enum Size {
+    Full,
+    Tkl,
+    SeventyFive,
+    Sixty,
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    /// Insert at (row, col) and shift the rest of the row right; an empty
+    /// name only shifts.
+    Ins(usize, usize, &'static str),
+    /// Replace the key at (row, col); an empty name removes it.
+    Swap(usize, usize, &'static str),
+    /// Remove the key at (row, col) and shift the rest of the row left.
+    Rem(usize, usize),
+}
+use Op::{Ins, Rem, Swap};
+
+#[rustfmt::skip]
+const MAIN_KEYS: &[(usize, usize, &str)] = &[
+    (1,0,"`"),(1,1,"1"),(1,2,"2"),(1,3,"3"),(1,4,"4"),(1,5,"5"),(1,6,"6"),(1,7,"7"),(1,8,"8"),(1,9,"9"),(1,10,"0"),(1,11,"-"),(1,12,"="),(1,13,"Backspace"),
+    (2,0,"Tab"),(2,1,"Q"),(2,2,"W"),(2,3,"E"),(2,4,"R"),(2,5,"T"),(2,6,"Y"),(2,7,"U"),(2,8,"I"),(2,9,"O"),(2,10,"P"),(2,11,"["),(2,12,"]"),(2,13,"\\"),
+    (3,0,"Caps"),(3,1,"A"),(3,2,"S"),(3,3,"D"),(3,4,"F"),(3,5,"G"),(3,6,"H"),(3,7,"J"),(3,8,"K"),(3,9,"L"),(3,10,";"),(3,11,"'"),(3,12,"#"),(3,13,"Enter"),
+    (4,0,"Left Shift"),(4,1,"ISO \\"),(4,2,"Z"),(4,3,"X"),(4,4,"C"),(4,5,"V"),(4,6,"B"),(4,7,"N"),(4,8,"M"),(4,9,","),(4,10,"."),(4,11,"/"),(4,13,"Right Shift"),
+    (5,0,"Left Ctrl"),(5,1,"Left Win"),(5,2,"Left Alt"),(5,6,"Space"),(5,10,"Right Alt"),(5,11,"Fn"),(5,12,"Menu"),(5,13,"Right Ctrl"),
+];
+#[rustfmt::skip]
+const FN_KEYS: &[(usize, usize, &str)] = &[
+    (0,0,"Esc"),(0,2,"F1"),(0,3,"F2"),(0,4,"F3"),(0,5,"F4"),(0,6,"F5"),(0,7,"F6"),(0,8,"F7"),(0,9,"F8"),(0,10,"F9"),(0,11,"F10"),(0,12,"F11"),(0,13,"F12"),
+];
+#[rustfmt::skip]
+const EXTRA_KEYS: &[(usize, usize, &str)] = &[
+    (0,14,"PrtSc"),(0,15,"ScrLk"),(0,16,"Pause"),(1,14,"Insert"),(1,15,"Home"),(1,16,"PgUp"),
+    (2,14,"Delete"),(2,15,"End"),(2,16,"PgDn"),(4,15,"Up"),(5,14,"Left"),(5,15,"Down"),(5,16,"Right"),
+];
+#[rustfmt::skip]
+const NUMPAD_KEYS: &[(usize, usize, &str)] = &[
+    (1,17,"NumLock"),(1,18,"Num /"),(1,19,"Num *"),(1,20,"Num -"),(2,17,"Num 7"),(2,18,"Num 8"),(2,19,"Num 9"),(2,20,"Num +"),
+    (3,17,"Num 4"),(3,18,"Num 5"),(3,19,"Num 6"),(4,17,"Num 1"),(4,18,"Num 2"),(4,19,"Num 3"),(4,20,"Num Enter"),(5,18,"Num 0"),(5,19,"Num ."),
+];
+
+const SHIFT_ALL_ROWS: &[Op] = &[Ins(0, 0, ""), Ins(1, 0, ""), Ins(2, 0, ""), Ins(3, 0, ""), Ins(4, 0, ""), Ins(5, 0, "")];
+
+/// Per-key layout of each keyboard PID (from OpenRGB's Razer table).
+#[rustfmt::skip]
+fn keyboard_layout(pid: u16) -> Option<(Size, &'static [Op])> {
+    Some(match pid {
+        0x024E => (Size::Full, &[Ins(0,0,""),Ins(1,0,""),Ins(2,0,""),Ins(3,0,""),Ins(4,0,""),Ins(5,0,""),
+                                  Swap(5,6,"Space"),Swap(5,7,""),Swap(5,10,"Right Alt"),Swap(5,11,"Logo")]),
+        0x025A => (Size::Full, &[Ins(0,18,"Previous"),Ins(0,19,"Play/Pause"),Ins(0,20,"Next"),Ins(0,21,"Mute"),Swap(3,14,"Logo")]),
+        0x0A24 | 0x0243 | 0x0227 => (if pid == 0x0227 { Size::Full } else { Size::Tkl }, SHIFT_ALL_ROWS),
+        0x0258 => (Size::Sixty, &[Swap(0,0,"Esc"),Ins(0,13,""),Swap(0,15,"Delete"),Swap(1,15,"PgUp"),Swap(2,15,"PgDn"),
+                                   Swap(3,14,"Insert"),Swap(3,15,"Up"),Swap(4,7,"Logo"),Swap(4,12,"Right Ctrl"),
+                                   Swap(4,13,"Left"),Swap(4,14,"Down"),Swap(4,15,"Right")]),
+        0x0287 => (Size::Full, &[Ins(0,0,""),Ins(0,1,"M6"),Ins(0,19,"Previous"),Ins(0,20,"Play/Pause"),Ins(0,21,"Next"),Ins(0,22,"Mute"),
+                                  Ins(1,0,""),Ins(1,1,"M5"),Ins(2,0,""),Ins(2,1,"M4"),Ins(3,0,""),Ins(3,1,"M3"),
+                                  Ins(4,0,""),Ins(4,1,"M2"),Ins(5,0,""),Ins(5,1,"M1")]),
+        0x028D => (Size::Full, &[Ins(0,0,""),Ins(0,1,"Dial"),Ins(0,19,"Previous"),Ins(0,20,"Play/Pause"),Ins(0,21,"Next"),Ins(0,22,"Mute"),
+                                  Ins(1,0,""),Ins(1,1,"M5"),Ins(2,0,""),Ins(2,1,"M4"),Ins(3,0,""),Ins(3,1,"M3"),
+                                  Ins(4,0,""),Ins(4,1,"M2"),Ins(5,0,""),Ins(5,1,"M1")]),
+        0x02A5 => (Size::SeventyFive, &[Ins(0,0,"Left Underglow 0"),Rem(0,2),Swap(0,14,"Left Underglow 1"),Swap(0,15,"Left Underglow 5"),
+                                         Swap(0,16,"Left Underglow 8"),Ins(0,17,"Right Underglow 0"),Ins(1,0,"Left Underglow 2"),Ins(1,14,""),
+                                         Ins(1,16,"Delete"),Ins(1,17,"Right Underglow 2"),Ins(2,0,"Left Underglow 3"),Ins(2,16,"PgUp"),
+                                         Ins(2,17,"Right Underglow 3"),Ins(3,0,"Left Underglow 4"),Ins(3,16,"PgDn"),Ins(3,17,"Right Underglow 4"),
+                                         Ins(4,0,"Left Underglow 6"),Ins(4,15,"Up"),Ins(4,16,"Insert"),Ins(4,17,"Right Underglow 6"),
+                                         Ins(5,0,"Left Underglow 7"),Swap(5,5,"Right Underglow 1"),Swap(5,6,"Right Underglow 5"),
+                                         Swap(5,8,"Right Underglow 8"),Rem(5,13),Ins(5,14,"Left"),Ins(5,15,"Down"),Ins(5,16,"Right"),
+                                         Ins(5,17,"Right Underglow 7")]),
+        0x0293 => (Size::Full, &[Ins(0,0,"M6"),Ins(1,0,"M5"),Ins(2,0,"M4"),Ins(3,0,"M3"),Ins(4,0,"M2"),Ins(5,0,"M1")]),
+        0x02D7 => (Size::Tkl, &[Ins(0,10,""),Ins(1,14,""),Ins(2,14,""),Ins(4,14,""),Ins(5,5,"")]),
+        0x022A => (Size::Full, &[Ins(0,0,""),Ins(1,0,""),Ins(2,0,""),Ins(3,0,""),Ins(4,0,""),Ins(5,0,""),Swap(0,20,"Logo")]),
+        0x025E => (Size::Full, &[Ins(0,0,""),Ins(1,0,""),Ins(2,0,""),Ins(3,0,""),Ins(4,0,""),Ins(5,0,""),
+                                  Swap(0,18,"Previous"),Swap(0,19,"Play/Pause"),Swap(0,20,"Next"),Swap(0,21,"Mute"),
+                                  Swap(4,15,"Volume Up"),Swap(4,17,"Volume Down")]),
+        0x0226 | 0x0266 => (Size::Full, &[Ins(0,0,""),Ins(0,18,"Previous"),Ins(0,19,"Play/Pause"),Ins(0,20,"Next"),Ins(0,21,"Mute"),
+                                          Ins(1,0,""),Ins(2,0,""),Ins(3,0,""),Ins(4,0,""),Ins(5,0,"")]),
+        0x0257 | 0x0282 => (Size::Sixty, &[Ins(0,0,""),Ins(1,0,""),Ins(2,0,""),Ins(3,0,""),Ins(4,0,"")]),
+        0x026B => (Size::Tkl, &[]),
+        0x026C => (Size::Full, &[Ins(0,17,"Previous"),Ins(0,18,"Play/Pause"),Ins(0,19,"Next"),Ins(0,20,"Mute")]),
+        0x02A6 => (Size::Full, &[Ins(0,0,""),Ins(0,18,"Media group"),Ins(0,20,"Volume Dial"),Ins(1,0,""),Ins(2,0,""),
+                                  Ins(3,0,""),Ins(4,0,""),Ins(5,0,""),Rem(5,17)]),
+        _ => return None,
+    })
+}
+
+/// Keymap as (row, col, name), kept sorted by row then column.
+struct Keymap(Vec<(usize, usize, String)>);
+
+impl Keymap {
+    fn new(size: Size) -> Self {
+        let mut k = Keymap(Vec::new());
+        let (fn_row, extras, numpad) = match size {
+            Size::Full => (true, true, true),
+            Size::Tkl => (true, true, false),
+            Size::SeventyFive => (true, false, false),
+            Size::Sixty => (false, false, false),
+        };
+        let mut base: Vec<&(usize, usize, &str)> = MAIN_KEYS.iter().collect();
+        if fn_row {
+            base.extend(FN_KEYS);
+        }
+        if extras {
+            base.extend(EXTRA_KEYS);
+        }
+        if numpad {
+            base.extend(NUMPAD_KEYS);
+        }
+        for &&(r, c, n) in &base {
+            k.insert(r, c, n);
+        }
+        // ISO '#' and ISO backslash: kept (named), so ISO boards keep
+        // them lit; on ANSI boards these cells are simply unused.
+        k.swap(3, 12, "ISO #");
+        k.swap(4, 1, "ISO \\");
+        if let Size::Sixty = size {
+            // No function row: rows move up and Esc takes the backtick's place.
+            k.0.retain(|e| e.0 != 0);
+            for e in &mut k.0 {
+                e.0 -= 1;
+            }
+            k.swap(0, 0, "Esc");
+        }
+        k
+    }
+
+    fn insert(&mut self, r: usize, c: usize, name: &str) {
+        let mut i = self.0.iter().position(|e| r < e.0 || (r == e.0 && c <= e.1)).unwrap_or(self.0.len());
+        if i == self.0.len() {
+            if !name.is_empty() {
+                self.0.push((r, c, name.to_string()));
+            }
+            return;
+        }
+        if !name.is_empty() {
+            self.0.insert(i, (r, c, name.to_string()));
+            i += 1;
+        }
+        for e in &mut self.0[i..] {
+            if e.0 > r {
+                break;
+            }
+            if e.0 == r && e.1 >= c {
+                e.1 += 1;
+            }
+        }
+    }
+
+    fn swap(&mut self, r: usize, c: usize, name: &str) {
+        if let Some(i) = self.0.iter().position(|e| e.0 == r && e.1 == c) {
+            if name.is_empty() {
+                self.0.remove(i);
+            } else {
+                self.0[i].2 = name.to_string();
+            }
+        } else if !name.is_empty() {
+            match self.0.iter().position(|e| e.0 > r || (e.0 == r && e.1 > c)) {
+                Some(i) => self.0.insert(i, (r, c, name.to_string())),
+                // Nothing sorts after it (e.g. the last keys of the bottom row).
+                None => self.0.push((r, c, name.to_string())),
+            }
+        }
+    }
+
+    fn remove(&mut self, r: usize, c: usize) {
+        let mut i = match self.0.iter().position(|e| e.0 == r && e.1 >= c) {
+            Some(i) => i,
+            None => return,
+        };
+        if self.0[i].1 == c {
+            self.0.remove(i);
+        }
+        while i < self.0.len() && self.0[i].0 == r {
+            self.0[i].1 -= 1;
+            i += 1;
+        }
+    }
+
+    fn apply(&mut self, ops: &[Op]) {
+        for &op in ops {
+            match op {
+                Ins(r, c, n) => self.insert(r, c, n),
+                Swap(r, c, n) => self.swap(r, c, n),
+                Rem(r, c) => self.remove(r, c),
+            }
+        }
+    }
+}
+
+/// LED layout plus each LED's flat matrix index (row * cols + col).
+fn build_layout(spec: &Dev) -> (LedLayout, Vec<usize>) {
+    // Each zone's matrix cells: consecutive flat positions, in table order.
+    let mut zone_cells: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0usize;
+    for &(_, r, c) in spec.zones {
+        zone_cells.push(at..at + r * c);
+        at += r * c;
+    }
+    let total = spec.rows * spec.cols;
+    // (name, x, y, w, h, zone, flat index)
+    let mut rects: Vec<(String, f32, f32, f32, f32, usize, usize)> = Vec::new();
+    let mut keyboard_zone = None;
+
+    if let Some((size, ops)) = keyboard_layout(spec.pid) {
+        let mut km = Keymap::new(size);
+        km.apply(ops);
+        keyboard_zone = Some(0);
+        let kb_cells = zone_cells.first().cloned().unwrap_or(0..0);
+        // Rows of the standard layout, in key units (function row gap 0.25).
+        let row_y = |r: usize| if r == 0 { 0.0 } else { r as f32 + 0.25 };
+        let known: Vec<(usize, usize, f32)> = km
+            .0
+            .iter()
+            .filter_map(|(r, c, n)| key_layout::ANSI.iter().find(|k| k.0 == n).map(|k| (*r, *c, k.2)))
+            .collect();
+        for (r, c, name) in &km.0 {
+            let flat = r * spec.cols + c;
+            if *c >= spec.cols || !kb_cells.contains(&flat) {
+                continue;
+            }
+            let (x, y, w) = match key_layout::ANSI.iter().find(|k| k.0 == name) {
+                Some(k) => (k.2, k.3, k.4),
+                // Logos and other lights on the keyboard body get their own
+                // row above the keys, so they never sit on top of a key.
+                None if name.contains("Logo") => (*c as f32, -1.25, 1.0),
+                // ISO-only keys: their own row below, so they never overlap
+                // the wider ANSI Enter / Left Shift caps.
+                None if name.starts_with("ISO") => (*c as f32, 6.5, 1.0),
+                None => {
+                    // Not a standard key: place it next to the nearest known
+                    // key of its row, by matrix column distance.
+                    let near = known.iter().filter(|k| k.0 == *r).min_by_key(|k| k.1.abs_diff(*c));
+                    let x = near.map_or(*c as f32, |k| k.2 + (*c as f32 - k.1 as f32));
+                    (x, row_y(*r), 1.0)
+                }
+            };
+            rects.push((name.clone(), x, y, w, 1.0, 0, flat));
+        }
+    }
+
+    // Everything else (mice, mats, docks, underglow and extra zones): one LED
+    // per matrix cell, laid out by matrix position below the keys.
+    let y0 = if keyboard_zone.is_some() { 7.0 } else { 0.0 };
+    for (z, cells) in zone_cells.iter().enumerate() {
+        if Some(z) == keyboard_zone {
+            continue;
+        }
+        let name = spec.zones[z].0;
+        let n = cells.len();
+        for (k, flat) in cells.clone().enumerate() {
+            if flat >= total {
+                break;
+            }
+            let led_name = if n == 1 { name.to_string() } else { format!("{name} {}", k + 1) };
+            let (r, c) = (flat / spec.cols, flat % spec.cols);
+            rects.push((led_name, c as f32, y0 + r as f32, 1.0, 1.0, z, flat));
+        }
+    }
+
+    // Unique names (key colours are stored by name).
+    let mut seen: Vec<String> = Vec::new();
+    for rect in &mut rects {
+        let base = rect.0.clone();
+        let mut i = 2;
+        while seen.contains(&rect.0) {
+            rect.0 = format!("{base} {i}");
+            i += 1;
+        }
+        seen.push(rect.0.clone());
+    }
+    // Shift so the layout starts at 0,0 (from_rects scales by the far edge).
+    let min_x = rects.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+    let min_y = rects.iter().map(|r| r.2).fold(f32::INFINITY, f32::min);
+    let cells: Vec<usize> = rects.iter().map(|r| r.6).collect();
+    let layout = LedLayout::from_rects(
+        rects.into_iter().map(|(n, x, y, w, h, z, _)| (n, x - min_x, y - min_y, w, h, z)).collect(),
+    );
+    (layout, cells)
+}
+
 pub struct Razer {
     dev: HidDevice,
     spec: &'static Dev,
@@ -245,6 +532,9 @@ pub struct Razer {
     zones: Vec<Zone>,
     /// Last colour per zone (a frame always carries every zone).
     last: Vec<Rgb>,
+    layout: LedLayout,
+    /// Flat matrix index of each layout LED.
+    led_cells: Vec<usize>,
 }
 
 impl Razer {
@@ -269,7 +559,8 @@ impl Razer {
         };
         let zones: Vec<Zone> = spec.zones.iter().map(|z| Zone { name: z.0.to_string() }).collect();
         let last = vec![Rgb::default(); zones.len()];
-        Ok(Self { dev, spec, id, zones, last })
+        let (layout, led_cells) = build_layout(spec);
+        Ok(Self { dev, spec, id, zones, last, layout, led_cells })
     }
 
     /// Send one frame (one colour per zone) and select custom-frame mode.
@@ -285,7 +576,16 @@ impl Razer {
         }
         let fill = leds.last().copied().unwrap_or_default();
         leds.resize(total, fill);
+        self.write_matrix(&leds)?;
+        self.last = colors.to_vec();
+        self.last.resize(self.zones.len(), Rgb::default());
+        Ok(())
+    }
 
+    /// Send a full matrix (one colour per cell, row-major), then select
+    /// custom-frame mode.
+    fn write_matrix(&mut self, leds: &[Rgb]) -> Result<()> {
+        let s = self.spec;
         let stop = (s.cols - 1) as u8;
         for row in 0..s.rows {
             let data: Vec<u8> = leds[row * s.cols..(row + 1) * s.cols].iter().flat_map(|c| [c.r, c.g, c.b]).collect();
@@ -333,8 +633,6 @@ impl Razer {
             }
         };
         send(&self.dev, &mut m)?;
-        self.last = colors.to_vec();
-        self.last.resize(self.zones.len(), Rgb::default());
         Ok(())
     }
 }
@@ -359,6 +657,21 @@ impl RgbDevice for Razer {
     }
     fn set_zones(&mut self, colors: &[Rgb]) -> Result<()> {
         self.frame(colors)
+    }
+    fn led_layout(&self) -> Option<&LedLayout> {
+        Some(&self.layout)
+    }
+    /// One colour per layout LED; matrix cells without an LED stay black.
+    fn set_leds(&mut self, colors: &[Rgb]) -> Result<()> {
+        let s = self.spec;
+        // Matrix cells the layout doesn't list follow the scene's base colour.
+        let mut leds = vec![super::base_color(colors); s.rows * s.cols];
+        for (&cell, &c) in self.led_cells.iter().zip(colors) {
+            if let Some(slot) = leds.get_mut(cell) {
+                *slot = c;
+            }
+        }
+        self.write_matrix(&leds)
     }
     /// A frame is up to 9 row reports plus a mode report with 1 ms gaps.
     fn min_interval(&self) -> Duration {
@@ -399,4 +712,48 @@ pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
         bail!(errors.join("; "));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell_of(pid: u16, name: &str) -> Option<(usize, usize)> {
+        let (size, ops) = keyboard_layout(pid)?;
+        let mut km = Keymap::new(size);
+        km.apply(ops);
+        km.0.iter().find(|e| e.2 == name).map(|e| (e.0, e.1))
+    }
+
+    #[test]
+    fn blackwidow_v3_keys_sit_one_column_right() {
+        // Razer full-size boards leave matrix column 0 empty.
+        assert_eq!(cell_of(0x024E, "Esc"), Some((0, 1)));
+        assert_eq!(cell_of(0x024E, "W"), Some((2, 3)));
+        assert_eq!(cell_of(0x024E, "Space"), Some((5, 6)));
+        assert_eq!(cell_of(0x024E, "Logo"), Some((5, 11)));
+        assert_eq!(cell_of(0x024E, "Num 0"), Some((5, 19)));
+    }
+
+    #[test]
+    fn sixty_percent_has_esc_on_top_row() {
+        assert_eq!(cell_of(0x0258, "Esc"), Some((0, 0)));
+        assert_eq!(cell_of(0x0258, "Up"), Some((3, 15)));
+        assert_eq!(cell_of(0x0257, "Esc"), Some((0, 1)));
+    }
+
+    #[test]
+    fn every_device_builds_a_layout_inside_its_matrix() {
+        for d in DEVICES {
+            let (layout, cells) = build_layout(d);
+            assert_eq!(layout.leds.len(), cells.len(), "{}", d.name);
+            assert!(!layout.leds.is_empty(), "{}", d.name);
+            assert!(cells.iter().all(|&c| c < d.rows * d.cols), "{}", d.name);
+            let mut names: Vec<&str> = layout.leds.iter().map(|l| l.name.as_str()).collect();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), layout.leds.len(), "{} has duplicate LED names", d.name);
+            assert!(layout.leds.iter().all(|l| l.x >= 0.0 && l.y >= 0.0 && l.x <= 1.0 && l.y <= 1.0), "{}", d.name);
+        }
+    }
 }

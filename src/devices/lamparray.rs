@@ -36,6 +36,9 @@ const U_GREEN_LEVELS: u16 = 0x29;
 const U_BLUE_LEVELS: u16 = 0x2A;
 const U_INTENSITY_LEVELS: u16 = 0x2B;
 const U_IS_PROGRAMMABLE: u16 = 0x2C;
+const U_POSITION_X: u16 = 0x23;
+const U_POSITION_Y: u16 = 0x24;
+const U_INPUT_BINDING: u16 = 0x2D;
 const U_MULTI_UPDATE_REPORT: u16 = 0x50;
 const U_RED: u16 = 0x51;
 const U_GREEN: u16 = 0x52;
@@ -57,6 +60,10 @@ struct Lamp {
     levels: [u32; 4],
     /// Colour lamp (false: fixed colour, only intensity works).
     programmable: bool,
+    /// Position in micrometres (x, y).
+    pos: (u32, u32),
+    /// HID keyboard usage of the key this lamp sits under (0 = none).
+    key: u32,
 }
 
 /// Devices Lumora currently controls (HID path, control report), so they can
@@ -86,6 +93,8 @@ pub struct LampArray {
     /// When the last complete update was sent (the device's minimum
     /// interval applies between complete updates).
     last_complete: Option<std::time::Instant>,
+    /// Per-lamp layout (from the lamps' own positions and key bindings).
+    layout: Option<super::LedLayout>,
 }
 
 /// The report for a LampArray collection, as feature (or, for updates,
@@ -168,6 +177,61 @@ fn purpose_name(bit: u32) -> &'static str {
     }
 }
 
+/// Per-lamp layout from the lamps' own positions (micrometres) and key
+/// bindings. None for single-lamp devices or when no positions are given.
+fn lamp_layout(lamps: &[Lamp], zone_lamps: &[Vec<u16>]) -> Option<super::LedLayout> {
+    if lamps.len() < 2 || lamps.iter().all(|l| l.pos == (0, 0)) {
+        return None;
+    }
+    let mut zone_of = vec![0usize; lamps.len()];
+    for (z, ids) in zone_lamps.iter().enumerate() {
+        for &i in ids {
+            zone_of[i as usize] = z;
+        }
+    }
+    // A key cap is about 18 mm wide; lamps are drawn as such caps around
+    // their position (in key units: 19.05 mm pitch).
+    const KEY_UM: f32 = 19_050.0;
+    let min_x = lamps.iter().map(|l| l.pos.0).min().unwrap_or(0) as f32;
+    let min_y = lamps.iter().map(|l| l.pos.1).min().unwrap_or(0) as f32;
+    // Size the paint targets to the real spacing (dense strips get small
+    // dots, keyboards get key-sized caps), so each lamp is its own target.
+    let pts: Vec<(f32, f32)> = lamps
+        .iter()
+        .map(|l| ((l.pos.0 as f32 - min_x) / KEY_UM, (l.pos.1 as f32 - min_y) / KEY_UM))
+        .collect();
+    let mut nearest = f32::MAX;
+    for (i, a) in pts.iter().enumerate() {
+        for b in &pts[i + 1..] {
+            let d = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+            if d > 0.01 {
+                nearest = nearest.min(d);
+            }
+        }
+    }
+    let size = if nearest == f32::MAX { 0.9 } else { (nearest * 0.85).clamp(0.15, 0.9) };
+    // Lamps at the same spot (differing only in depth) are spread out in a
+    // row so each can still be painted.
+    let mut placed: Vec<(f32, f32)> = Vec::new();
+    let rects = lamps
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let name = super::key_layout::by_usage(l.key as u8)
+                .filter(|_| l.key > 0 && l.key < 0x100)
+                .map(|k| k.0.to_string())
+                .unwrap_or_else(|| format!("Light {}", i + 1));
+            let (mut x, y) = pts[i];
+            while placed.iter().any(|p| (p.0 - x).abs() < size && (p.1 - y).abs() < size) {
+                x += size * 1.1;
+            }
+            placed.push((x, y));
+            (name, x, y, size, size, zone_of[i])
+        })
+        .collect();
+    Some(super::LedLayout::from_rects(rects))
+}
+
 /// Scale 0..=255 to 0..=levels (a level count of N allows values 0..=N).
 fn scale(v: u8, levels: u32) -> u32 {
     (v as u32 * levels + 127) / 255
@@ -215,11 +279,13 @@ impl LampArray {
                     val(U_INTENSITY_LEVELS).unwrap_or(0),
                 ],
                 programmable: val(U_IS_PROGRAMMABLE).unwrap_or(1) != 0,
+                pos: (val(U_POSITION_X).unwrap_or(0), val(U_POSITION_Y).unwrap_or(0)),
+                key: val(U_INPUT_BINDING).unwrap_or(0),
             });
         }
 
         // Zones: one per lamp when few, else by purpose.
-        let (zones, zone_lamps) = if lamps.len() <= LAMPS_PER_ZONE_LIMIT {
+        let (zones, zone_lamps): (Vec<Zone>, Vec<Vec<u16>>) = if lamps.len() <= LAMPS_PER_ZONE_LIMIT {
             let z = (0..lamps.len()).map(|i| Zone { name: format!("Light {}", i + 1) }).collect();
             (z, (0..lamps.len() as u16).map(|i| vec![i]).collect())
         } else {
@@ -236,6 +302,8 @@ impl LampArray {
             let z = groups.iter().map(|g| Zone { name: purpose_name(g.0).to_string() }).collect();
             (z, groups.into_iter().map(|g| g.1).collect())
         };
+
+        let layout = lamp_layout(&lamps, &zone_lamps);
 
         let product = info.product_string().unwrap_or("").trim().to_string();
         let maker = info.manufacturer_string().unwrap_or("").trim().to_string();
@@ -262,6 +330,7 @@ impl LampArray {
             taken: false,
             keep: false,
             last_complete: None,
+            layout,
         })
     }
 
@@ -405,6 +474,14 @@ impl RgbDevice for LampArray {
     }
     fn min_interval(&self) -> Duration {
         self.min_interval
+    }
+    fn led_layout(&self) -> Option<&super::LedLayout> {
+        self.layout.as_ref()
+    }
+    /// One colour per lamp, in lamp order.
+    fn set_leds(&mut self, colors: &[Rgb]) -> Result<()> {
+        let items: Vec<(u16, Rgb)> = colors.iter().take(self.lamps.len()).enumerate().map(|(i, &c)| (i as u16, c)).collect();
+        self.send_colors(&items)
     }
     /// One-shot changes (`lumora --set`) keep our colours after exit; the
     /// device returns to its own effect when it restarts.

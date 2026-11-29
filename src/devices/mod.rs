@@ -61,14 +61,36 @@ pub struct LedLayout {
     pub aspect: f32,
 }
 
+/// The most common colour in a frame (the scene's base colour), for lights
+/// a backend writes but its layout doesn't list: they follow the scene
+/// instead of going dark.
+pub fn base_color(colors: &[Rgb]) -> Rgb {
+    let mut counts: Vec<(Rgb, usize)> = Vec::new();
+    for &c in colors {
+        match counts.iter_mut().find(|e| e.0 == c) {
+            Some(e) => e.1 += 1,
+            None => counts.push((c, 1)),
+        }
+    }
+    counts.into_iter().max_by_key(|e| e.1).map_or(Rgb::default(), |e| e.0)
+}
+
 impl LedLayout {
     /// Build from rectangles in any unit (e.g. key units); normalised here.
     pub fn from_rects(rects: Vec<(String, f32, f32, f32, f32, usize)>) -> Self {
         let max_x = rects.iter().map(|r| r.1 + r.3).fold(0.0f32, f32::max).max(1e-3);
         let max_y = rects.iter().map(|r| r.2 + r.4).fold(0.0f32, f32::max).max(1e-3);
+        // LED names are the keys painted colours are stored under, so they
+        // must be unique: a repeated name gets " 2", " 3", ...
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let leds = rects
             .iter()
-            .map(|(n, x, y, w, h, _)| Led { name: n.clone(), x: x / max_x, y: y / max_y, w: w / max_x, h: h / max_y })
+            .map(|(n, x, y, w, h, _)| {
+                let count = seen.entry(n.clone()).or_insert(0);
+                *count += 1;
+                let name = if *count == 1 { n.clone() } else { format!("{n} {count}") };
+                Led { name, x: x / max_x, y: y / max_y, w: w / max_x, h: h / max_y }
+            })
             .collect();
         let zone_of = rects.iter().map(|r| r.5).collect();
         Self { leds, zone_of, aspect: max_x / max_y }

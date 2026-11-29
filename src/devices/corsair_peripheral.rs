@@ -33,7 +33,7 @@
 //! reads; software mode starts with the first colour write, and devices go
 //! back to hardware mode when Lumora lets go of them.
 
-use super::{Rgb, RgbDevice, Zone};
+use super::{LedLayout, Rgb, RgbDevice, Zone};
 use anyhow::{bail, Context, Result};
 use hidapi::{HidApi, HidDevice};
 use std::time::Duration;
@@ -216,6 +216,30 @@ impl V1 {
         self.write(&p)
     }
 
+    /// Send the three 168-byte colour planes (R, G, B) of a full keyboard.
+    fn send_planes(&mut self, planes: &[[u8; 168]; 3]) -> Result<()> {
+        self.enter_software()?;
+        let last = if matches!(self.layout, Some(KbLayout::K95 | KbLayout::K95Plat)) { 48 } else { 24 };
+        for (ch, plane) in planes.iter().enumerate() {
+            self.stream(1, &plane[0..60])?;
+            self.stream(2, &plane[60..120])?;
+            self.stream(3, &plane[120..120 + last])?;
+            let finish = if ch == 2 { 2 } else { 1 };
+            self.write(&[0x07, 0x28, ch as u8 + 1, 0x03, finish])?;
+        }
+        Ok(())
+    }
+
+    /// Mouse LEDs as (led id, colour).
+    fn send_mouse(&mut self, leds: &[(u8, Rgb)]) -> Result<()> {
+        self.enter_software()?;
+        let mut p = vec![0x07, 0x22, leds.len() as u8, 0x00];
+        for &(id, c) in leds {
+            p.extend_from_slice(&[id, c.r, c.g, c.b]);
+        }
+        self.write(&p)
+    }
+
     fn send(&mut self, colors: &[Rgb]) -> Result<()> {
         self.enter_software()?;
         match self.zones.clone() {
@@ -229,14 +253,7 @@ impl V1 {
                     planes[1][i] = c.g;
                     planes[2][i] = c.b;
                 }
-                let last = if matches!(self.layout, Some(KbLayout::K95 | KbLayout::K95Plat)) { 48 } else { 24 };
-                for (ch, plane) in planes.iter().enumerate() {
-                    self.stream(1, &plane[0..60])?;
-                    self.stream(2, &plane[60..120])?;
-                    self.stream(3, &plane[120..120 + last])?;
-                    let finish = if ch == 2 { 2 } else { 1 };
-                    self.write(&[0x07, 0x28, ch as u8 + 1, 0x03, finish])?;
-                }
+                self.send_planes(&planes)?;
             }
             V1Zones::K55 => {
                 let mut p = vec![0x07, 0x25, 0x00, 0x00];
@@ -251,11 +268,7 @@ impl V1 {
                 for (ids, c) in zones.iter().zip(colors) {
                     leds.extend(ids.iter().map(|&id| (id, *c)));
                 }
-                let mut p = vec![0x07, 0x22, leds.len() as u8, 0x00];
-                for (id, c) in leds {
-                    p.extend_from_slice(&[id, c.r, c.g, c.b]);
-                }
-                self.write(&p)?;
+                self.send_mouse(&leds)?;
             }
         }
         Ok(())
@@ -441,7 +454,6 @@ impl V2 {
     }
 
     fn send(&mut self, colors: &[Rgb]) -> Result<()> {
-        self.enter_software()?;
         // Colour per LED slot.
         let mut leds: Vec<Rgb> = Vec::with_capacity(self.slots());
         match self.info.kind {
@@ -453,9 +465,15 @@ impl V2 {
                 }
             }
         }
+        self.send_buffer(&leds)
+    }
+
+    /// Send one colour per LED slot (`slots()` long).
+    fn send_buffer(&mut self, leds: &[Rgb]) -> Result<()> {
+        self.enter_software()?;
         let data: Vec<u8> = if self.info.hardware && self.endpoint == 2 {
             let mut d = vec![0x12, 0x00];
-            for c in &leds {
+            for c in leds {
                 d.extend_from_slice(&[c.r, c.g, c.b]);
             }
             d
@@ -510,6 +528,307 @@ impl Drop for V2 {
     }
 }
 
+// ---------------------------------------------------- per-LED layouts ---
+//
+// Key positions come from the standard ANSI table (key_layout::ANSI) by
+// key name; extras (media keys, logos, G-keys, light bars) get their own
+// spots around the keyboard. ISO-only keys sit in a row below so ISO boards
+// still light every key. LED -> buffer slot maps follow OpenRGB's tables.
+
+/// (name, x, y, w, h, zone, slot) before normalisation.
+type Entry = (String, f32, f32, f32, f32, usize, u16);
+
+fn ansi_pos(name: &str) -> Option<(f32, f32, f32)> {
+    super::key_layout::ANSI.iter().find(|k| k.0 == name).map(|k| (k.2, k.3, k.4))
+}
+
+/// Shift everything so the top-left LED sits at 0,0; returns the layout and
+/// the slot of each LED in layout order.
+fn build(entries: Vec<Entry>) -> (LedLayout, Vec<u16>) {
+    let min_x = entries.iter().map(|e| e.1).fold(f32::INFINITY, f32::min);
+    let min_y = entries.iter().map(|e| e.2).fold(f32::INFINITY, f32::min);
+    let slots = entries.iter().map(|e| e.6).collect();
+    let rects = entries.into_iter().map(|(n, x, y, w, h, z, _)| (n, x - min_x, y - min_y, w, h, z)).collect();
+    (LedLayout::from_rects(rects), slots)
+}
+
+/// Adds keys by name: ANSI position when known, else the next spot in the
+/// row below the keyboard.
+struct Keys {
+    entries: Vec<Entry>,
+    extra_x: f32,
+}
+
+impl Keys {
+    fn new() -> Self {
+        Self { entries: Vec::new(), extra_x: 0.0 }
+    }
+    fn key(&mut self, name: &str, slot: u16) {
+        match ansi_pos(name) {
+            Some((x, y, w)) => self.entries.push((name.to_string(), x, y, w, 1.0, 0, slot)),
+            None => self.extra(name, slot),
+        }
+    }
+    fn at(&mut self, name: &str, x: f32, y: f32, w: f32, h: f32, zone: usize, slot: u16) {
+        self.entries.push((name.to_string(), x, y, w, h, zone, slot));
+    }
+    /// Below the keyboard (ISO keys, anything without a known spot).
+    fn extra(&mut self, name: &str, slot: u16) {
+        self.entries.push((name.to_string(), self.extra_x, 6.5, 1.0, 1.0, 0, slot));
+        self.extra_x += 1.0;
+    }
+}
+
+/// V1: the 111 keys every full layout shares, in OpenRGB's LED order, with
+/// their colour-plane slot. Media keys, brightness and Windows lock carry
+/// their own positions in the row above the function keys.
+const V1_BASE: [(&str, u8); 111] = [
+    ("Esc", 0x00), ("`", 0x01), ("Tab", 0x02), ("Caps", 0x03), ("Left Shift", 0x04), ("Left Ctrl", 0x05),
+    ("F12", 0x06), ("=", 0x07), ("Win Lock", 0x08), ("Num 7", 0x09), ("F1", 0x0C), ("1", 0x0D), ("Q", 0x0E),
+    ("A", 0x0F), ("Left Win", 0x11), ("PrtSc", 0x12), ("Mute", 0x14), ("Num 8", 0x15), ("F2", 0x18),
+    ("2", 0x19), ("W", 0x1A), ("S", 0x1B), ("Z", 0x1C), ("Left Alt", 0x1D), ("ScrLk", 0x1E),
+    ("Backspace", 0x1F), ("Stop", 0x20), ("Num 9", 0x21), ("F3", 0x24), ("3", 0x25), ("E", 0x26), ("D", 0x27),
+    ("X", 0x28), ("Pause", 0x2A), ("Delete", 0x2B), ("Previous", 0x2C), ("F4", 0x30), ("4", 0x31), ("R", 0x32),
+    ("F", 0x33), ("C", 0x34), ("Space", 0x35), ("Insert", 0x36), ("End", 0x37), ("Play/Pause", 0x38),
+    ("Num 4", 0x39), ("F5", 0x3C), ("5", 0x3D), ("T", 0x3E), ("G", 0x3F), ("V", 0x40), ("Home", 0x42),
+    ("PgDn", 0x43), ("Next", 0x44), ("Num 5", 0x45), ("F6", 0x48), ("6", 73), ("Y", 74), ("H", 75), ("B", 76),
+    ("PgUp", 78), ("Right Shift", 79), ("NumLock", 80), ("Num 6", 81), ("F7", 84), ("7", 85), ("U", 86),
+    ("J", 87), ("N", 88), ("Right Alt", 89), ("]", 90), ("Right Ctrl", 91), ("Num /", 92), ("Num 1", 93),
+    ("F8", 96), ("8", 97), ("I", 98), ("K", 99), ("M", 100), ("Right Win", 101), ("\\", 102), ("Up", 103),
+    ("Num *", 104), ("Num 2", 105), ("F9", 108), ("9", 109), ("O", 110), ("L", 111), (",", 112), ("Menu", 113),
+    ("Left", 115), ("Num -", 116), ("Num 3", 117), ("F10", 120), ("0", 121), ("P", 122), (";", 123),
+    (".", 124), ("Enter", 126), ("Down", 127), ("Num +", 128), ("Num 0", 129), ("F11", 132), ("-", 133),
+    ("[", 134), ("'", 135), ("/", 136), ("Brightness", 137), ("Right", 139), ("Num Enter", 140), ("Num .", 141),
+];
+
+/// Spots for the V1 keys that aren't on a plain ANSI board.
+fn v1_special(name: &str) -> Option<(f32, f32)> {
+    Some(match name {
+        "Brightness" => (15.25, -1.25),
+        "Win Lock" => (16.25, -1.25),
+        "Mute" => (21.5, -1.25),
+        "Stop" => (18.5, 0.0),
+        "Previous" => (19.5, 0.0),
+        "Play/Pause" => (20.5, 0.0),
+        "Next" => (21.5, 0.0),
+        _ => return None,
+    })
+}
+
+fn v1_keyboard_layout(layout: KbLayout) -> Option<(LedLayout, Vec<u16>)> {
+    if layout == KbLayout::K55 {
+        return None; // three zones, no per-key control
+    }
+    let mut k = Keys::new();
+    for &(name, slot) in &V1_BASE {
+        match v1_special(name) {
+            Some((x, y)) => k.at(name, x, y, 1.0, 1.0, 0, slot as u16),
+            None => k.key(name, slot as u16),
+        }
+    }
+    // ISO keys (unlit on ANSI boards, but ISO boards need them).
+    k.extra("ISO /", 0x10);
+    k.extra("ISO \\", 114);
+    match layout {
+        KbLayout::K70Mk2 => {
+            k.at("Profile", 3.0, -1.25, 1.0, 1.0, 0, 125);
+            k.at("Logo Left", 8.0, -1.25, 1.0, 1.0, 0, 47);
+            k.at("Logo Right", 9.0, -1.25, 1.0, 1.0, 0, 59);
+        }
+        KbLayout::K95Plat => {
+            for (i, slot) in [0x0Au16, 0x16, 0x22, 0x2E, 0x3A, 0x46].into_iter().enumerate() {
+                let y = if i == 0 { 0.0 } else { 0.25 + i as f32 };
+                k.at(&format!("G{}", i + 1), -1.5, y, 1.0, 1.0, 0, slot);
+            }
+            k.at("Preset", -1.5, -1.25, 1.0, 1.0, 0, 125);
+            for (i, &slot) in K95_PLAT_LIGHTBAR.iter().enumerate() {
+                let x = i as f32 * 22.5 / 18.0;
+                k.at(&format!("Light bar {}", i + 1), x, -2.25, 0.8, 0.5, 1, slot as u16);
+            }
+        }
+        KbLayout::K95 => {
+            let g: [u16; 18] = [0x0A, 0x16, 0x22, 0x2E, 0x3A, 0x46, 0x52, 0x5E, 0x6A, 0x76, 0x3B, 0x47, 0x53, 0x5F, 0x6B, 0x77, 0x83, 0x8F];
+            for (i, &slot) in g.iter().enumerate() {
+                let (col, row) = (i / 6, i % 6);
+                let y = if row == 0 { 0.0 } else { 0.25 + row as f32 };
+                k.at(&format!("G{}", i + 1), -4.5 + col as f32, y, 1.0, 1.0, 0, slot);
+            }
+            for (i, (name, slot)) in [("MR", 0x0Bu16), ("M1", 0x17), ("M2", 0x23), ("M3", 0x2F)].into_iter().enumerate() {
+                k.at(name, 3.0 + i as f32, -1.25, 1.0, 1.0, 0, slot);
+            }
+        }
+        _ => {}
+    }
+    Some(build(k.entries))
+}
+
+/// V2 key values (buffer slots). Most are HID keyboard usages; modifiers,
+/// Fn and the ISO keys use Corsair's own values.
+const V2_FULL: &[u16] = &[
+    41, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
+    53, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 42, 73, 74, 75, 83, 84, 85, 86,
+    43, 20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 49, 76, 77, 78, 95, 96, 97, 87,
+    57, 4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52, 50, 40, 92, 93, 94,
+    106, 100, 29, 27, 6, 25, 5, 17, 16, 54, 55, 56, 110, 82, 89, 90, 91, 88,
+    105, 108, 107, 44, 111, 122, 101, 109, 80, 81, 79, 98, 99,
+];
+const V2_TKL: &[u16] = &[
+    41, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
+    53, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 42, 73, 74, 75,
+    43, 20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 49, 76, 77, 78,
+    57, 4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52, 50, 40,
+    106, 100, 29, 27, 6, 25, 5, 17, 16, 54, 55, 56, 110, 82,
+    105, 108, 107, 44, 111, 122, 101, 109, 80, 81, 79,
+];
+const V2_SIXTY: &[u16] = &[
+    41, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 42,
+    43, 20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 49,
+    57, 4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52, 50, 40,
+    106, 100, 29, 27, 6, 25, 5, 17, 16, 54, 55, 56, 110,
+    105, 108, 107, 44, 111, 122, 101, 109,
+];
+
+/// Name for a V2 key value.
+fn v2_key_name(value: u16) -> Option<String> {
+    let usage = match value {
+        105 => 0xE0, // Left Ctrl
+        106 => 0xE1, // Left Shift
+        107 => 0xE2, // Left Alt
+        108 => 0xE3, // Left Win
+        109 => 0xE4, // Right Ctrl
+        110 => 0xE5, // Right Shift
+        111 => 0xE6, // Right Alt
+        112 => 0xE7, // Right Win
+        122 => return Some("Fn".into()),
+        100 => return Some("ISO \\".into()),
+        50 => return Some("ISO #".into()),
+        v if v <= 0xFF => v as u8,
+        _ => return None,
+    };
+    super::key_layout::by_usage(usage).map(|k| k.0.to_string())
+}
+
+#[derive(Clone, Copy)]
+enum V2Base {
+    Full,
+    Tkl,
+    Sixty,
+}
+
+fn v2_keyboard_layout(pid: u16, slots: u16) -> Option<(LedLayout, Vec<u16>)> {
+    // K55 RGB PRO: six lighting zones in a row, slots 0..5.
+    if pid == 0x1BA4 {
+        let entries = (0..6u16).map(|i| (format!("Zone {}", i + 1), i as f32 * 3.0, 0.0, 3.0, 1.0, 0, i)).collect();
+        return Some(build(entries));
+    }
+    let base = match pid {
+        0x1BAF | 0x1BB6 | 0x1BD3 => V2Base::Sixty,
+        0x1BC7 | 0x1BED | 0x2B01 | 0x1B73 | 0x1BB9 => V2Base::Tkl,
+        _ => V2Base::Full,
+    };
+    let values = match base {
+        V2Base::Full => V2_FULL,
+        V2Base::Tkl => V2_TKL,
+        V2Base::Sixty => V2_SIXTY,
+    };
+    let mut k = Keys::new();
+    let swap_right_win = pid == 0x1B89; // K95 Platinum XT: Right Win instead of Fn
+    let core_tkl = pid == 0x2B01; // K70 Core TKL: PrtSc -> Mute, no ScrLk, Pause -> Volume Up
+    for &v in values {
+        if core_tkl && v == 71 {
+            continue;
+        }
+        if core_tkl && v == 70 {
+            k.at("Mute", 15.25, 0.0, 1.0, 1.0, 0, 70);
+            continue;
+        }
+        if core_tkl && v == 72 {
+            k.at("Volume Up", 17.25, 0.0, 1.0, 1.0, 0, 72);
+            continue;
+        }
+        let v = if swap_right_win && v == 122 { 112 } else { v };
+        let Some(name) = v2_key_name(v) else { continue };
+        match (name.as_str(), base) {
+            // 60%: Esc sits where ` is.
+            ("Esc", V2Base::Sixty) => k.at("Esc", 0.0, 1.25, 1.0, 1.0, 0, v),
+            ("Fn", _) => k.at("Fn", 11.25, 5.25, 1.25, 1.0, 0, v),
+            ("ISO \\" | "ISO #", _) => k.extra(&name, v),
+            _ => k.key(&name, v),
+        }
+    }
+    let media = |k: &mut Keys| {
+        for (i, (name, slot)) in [("Stop", 123u16), ("Previous", 126), ("Play/Pause", 124), ("Next", 125)].into_iter().enumerate() {
+            k.at(name, 18.5 + i as f32, 0.0, 1.0, 1.0, 0, slot);
+        }
+    };
+    let top = |k: &mut Keys, items: &[(&str, f32, u16)]| {
+        for &(name, x, slot) in items {
+            k.at(name, x, -1.25, 1.0, 1.0, 0, slot);
+        }
+    };
+    let g_keys = |k: &mut Keys| {
+        for i in 0..6u16 {
+            let y = if i == 0 { 0.0 } else { 0.25 + i as f32 };
+            k.at(&format!("G{}", i + 1), -1.5, y, 1.0, 1.0, 0, 131 + i);
+        }
+    };
+    match pid {
+        // K70 RGB PRO / PRO V2
+        0x1BC4 | 0x1BB3 => {
+            media(&mut k);
+            top(&mut k, &[("Profile", 0.0, 128), ("Light", 1.0, 113), ("Lock", 2.0, 114), ("Logo", 10.0, 138), ("Mute", 21.5, 102)]);
+            k.at("Space left", 3.75, 6.25, 3.0, 0.4, 0, 140);
+            k.at("Space right", 7.0, 6.25, 3.0, 0.4, 0, 141);
+        }
+        // K70 RGB TKL (Champion Series)
+        0x1B73 | 0x1BB9 => {
+            for (i, (name, slot)) in [("Stop", 123u16), ("Previous", 126), ("Play/Pause", 124), ("Next", 125)].into_iter().enumerate() {
+                k.at(name, 1.0 + i as f32, -1.25, 1.0, 1.0, 0, slot);
+            }
+            top(&mut k, &[("Logo left", 7.0, 1), ("Logo right", 8.0, 3), ("Profile", 11.0, 128), ("Light", 12.0, 113), ("Lock", 13.0, 114), ("Mute", 14.0, 102)]);
+        }
+        // K95 RGB Platinum XT
+        0x1B89 => {
+            media(&mut k);
+            top(&mut k, &[("Profile", 4.0, 128), ("Light", 5.0, 113), ("Lock", 6.0, 114), ("Mute", 21.5, 102)]);
+            g_keys(&mut k);
+            for i in 0..19u16 {
+                k.at(&format!("Top bar {}", i + 1), i as f32 * 22.5 / 18.0, -2.25, 0.8, 0.5, 0, 137 + i);
+            }
+        }
+        // K100
+        0x1B7C | 0x1BC5 | 0x1B7D => {
+            media(&mut k);
+            top(&mut k, &[("Profile", 1.0, 128), ("iCUE", 2.0, 137), ("Lock", 3.0, 114), ("Logo left", 10.0, 190), ("Logo middle", 11.0, 191), ("Logo right", 12.0, 192), ("Mute", 21.5, 102)]);
+            g_keys(&mut k);
+            // 44 underglow LEDs around the edge, drawn as a strip below.
+            for i in 0..44u16 {
+                k.at(&format!("Underglow {}", i + 1), i as f32 * 22.5 / 43.0, 7.75, 0.45, 0.4, 0, 138 + i);
+            }
+        }
+        // K65 Mini / K70 PRO MINI: spacebar underglow
+        0x1BAF | 0x1BB6 | 0x1BD3 => {
+            k.at("Space underglow left", 3.75, 6.25, 3.0, 0.4, 0, 0);
+            k.at("Space underglow right", 7.0, 6.25, 3.0, 0.4, 0, 1);
+        }
+        _ => {}
+    }
+    // Never address past the device's colour buffer.
+    k.entries.retain(|e| e.6 < slots);
+    Some(build(k.entries))
+}
+
+/// Mice: one LED per entry, laid out in a row (zone i = entry i), so
+/// spatial effects still sweep across them.
+fn mouse_layout(items: &[(String, usize, u16)]) -> (LedLayout, Vec<u16>) {
+    let entries = items
+        .iter()
+        .enumerate()
+        .map(|(i, (name, zone, slot))| (name.clone(), i as f32 * 2.0, 0.0, 2.0, 1.0, *zone, *slot))
+        .collect();
+    build(entries)
+}
+
 // ------------------------------------------------------------- device ---
 
 enum Proto {
@@ -525,6 +844,10 @@ pub struct CorsairDevice {
     /// Last colour per zone (whole-device packets need all of them).
     colors: Vec<Rgb>,
     min_interval: Duration,
+    /// Per-LED layout and each LED's slot (V1 keyboards: colour-plane
+    /// index; V1 mice: LED id; V2: colour-buffer index).
+    layout: Option<LedLayout>,
+    slots: Vec<u16>,
 }
 
 impl CorsairDevice {
@@ -559,6 +882,46 @@ impl RgbDevice for CorsairDevice {
     }
     fn min_interval(&self) -> Duration {
         self.min_interval
+    }
+    fn led_layout(&self) -> Option<&LedLayout> {
+        self.layout.as_ref()
+    }
+    fn set_leds(&mut self, colors: &[Rgb]) -> Result<()> {
+        if self.layout.is_none() {
+            bail!("this device has no per-LED control");
+        }
+        let pairs = self.slots.iter().zip(colors).map(|(&s, &c)| (s, c));
+        // Slots the layout doesn't list (e.g. the K100 wheel) follow the
+        // scene's base colour instead of going dark.
+        let base = super::base_color(colors);
+        match &mut self.proto {
+            Proto::V1(d) => {
+                if d.layout.is_some() {
+                    let mut planes = [[base.r; 168], [base.g; 168], [base.b; 168]];
+                    for (slot, c) in pairs {
+                        let i = slot as usize;
+                        if i < 168 {
+                            planes[0][i] = c.r;
+                            planes[1][i] = c.g;
+                            planes[2][i] = c.b;
+                        }
+                    }
+                    d.send_planes(&planes)
+                } else {
+                    let leds: Vec<(u8, Rgb)> = pairs.map(|(s, c)| (s as u8, c)).collect();
+                    d.send_mouse(&leds)
+                }
+            }
+            Proto::V2(d) => {
+                let mut buf = vec![base; d.slots()];
+                for (slot, c) in pairs {
+                    if let Some(b) = buf.get_mut(slot as usize) {
+                        *b = c;
+                    }
+                }
+                d.send_buffer(&buf)
+            }
+        }
     }
     /// V2 devices drop back to their own effect if not refreshed.
     fn refresh_interval(&self) -> Option<Duration> {
@@ -597,6 +960,27 @@ fn open_v1(api: &HidApi, info: &hidapi::DeviceInfo, model: &str, kind: V1Kind) -
         }
         _ => bail!("unexpected device type 0x{ty:02X}"),
     };
+    let leds = match (&zones, layout) {
+        (_, Some(l)) => v1_keyboard_layout(l),
+        (V1Zones::Mouse(ids), None) => {
+            // Each named LED is its own zone; the generic 15-id mouse is one zone.
+            let items: Vec<(String, usize, u16)> = if ids.len() == 1 && ids[0].len() > 1 {
+                ids[0].iter().map(|&id| (format!("Mouse LED {}", id + 1), 0, id as u16)).collect()
+            } else {
+                ids.iter()
+                    .enumerate()
+                    .flat_map(|(z, list)| list.iter().map(move |&id| (z, id)))
+                    .map(|(z, id)| (names[z].clone(), z, id as u16))
+                    .collect()
+            };
+            Some(mouse_layout(&items))
+        }
+        _ => None,
+    };
+    let (layout_leds, slots) = match leds {
+        Some((l, s)) => (Some(l), s),
+        None => (None, Vec::new()),
+    };
     let count = names.len();
     Ok(CorsairDevice {
         proto: Proto::V1(V1 { dev, layout, physical_iso: physical == LAYOUT_ISO, zones, software: false }),
@@ -605,6 +989,8 @@ fn open_v1(api: &HidApi, info: &hidapi::DeviceInfo, model: &str, kind: V1Kind) -
         zones: names.into_iter().map(|name| Zone { name }).collect(),
         colors: vec![Rgb::default(); count],
         min_interval: Duration::from_millis(interval),
+        layout: layout_leds,
+        slots,
     })
 }
 
@@ -616,6 +1002,24 @@ fn open_v2(api: &HidApi, info: &hidapi::DeviceInfo, d: &'static V2Info) -> Resul
         V2Kind::Keyboard(_) => vec!["Keyboard".into()],
         V2Kind::Mouse(z) => z.iter().map(|(n, _)| n.to_string()).collect(),
     };
+    let leds = match d.kind {
+        V2Kind::Keyboard(n) => v2_keyboard_layout(d.pid, n),
+        V2Kind::Mouse(zones) => {
+            let mut items: Vec<(String, usize, u16)> = Vec::new();
+            for (z, (name, count)) in zones.iter().enumerate() {
+                for j in 0..*count {
+                    let led = if *count > 1 { format!("{name} {}", j + 1) } else { name.to_string() };
+                    let slot = items.len() as u16;
+                    items.push((led, z, slot));
+                }
+            }
+            Some(mouse_layout(&items))
+        }
+    };
+    let (layout, slots) = match leds {
+        Some((l, s)) => (Some(l), s),
+        None => (None, Vec::new()),
+    };
     let count = names.len();
     Ok(CorsairDevice {
         proto: Proto::V2(V2 { dev, info: d, endpoint: 2, software: false }),
@@ -624,6 +1028,8 @@ fn open_v2(api: &HidApi, info: &hidapi::DeviceInfo, d: &'static V2Info) -> Resul
         zones: names.into_iter().map(|name| Zone { name }).collect(),
         colors: vec![Rgb::default(); count],
         min_interval: Duration::from_millis(if matches!(d.kind, V2Kind::Keyboard(_)) { 50 } else { 33 }),
+        layout,
+        slots,
     })
 }
 

@@ -3,7 +3,8 @@
 //!
 //! Lighting features, tried in this order:
 //! - 0x8081 PerKeyLighting v2 (G915/G815/G513 keyboards): one "Keyboard"
-//!   zone; all keys set with a range update, then a frame end.
+//!   zone, plus a per-key layout from the key bitmap (GetInfo pages);
+//!   per-key frames use range and individual updates, then a frame end.
 //! - 0x8070 ColorLedEffects (most G mice, e.g. the G502 HERO): read each
 //!   zone's effect list, pick "fixed colour", `setZoneEffect` with RGB.
 //! - 0x8071 RGBEffects (newer devices, e.g. G502 X): the same per cluster,
@@ -126,9 +127,75 @@ enum Lights {
     Zones8070 { feature: u8, zones: Vec<LedZone> },
     /// 0x8071 clusters; software control is claimed on the first write.
     Clusters8071 { feature: u8, clusters: Vec<LedZone>, claimed: bool },
-    /// 0x8081 per-key keyboard, all keys one colour. `rgb` is the 0x8071
-    /// index used to claim software control, when the device has it.
-    PerKey8081 { feature: u8, rgb: Option<u8>, claimed: bool },
+    /// 0x8081 per-key keyboard. `rgb` is the 0x8071 index used to claim
+    /// software control, when the device has it. `keys`: the key (zone) ids
+    /// the keyboard reports, in `led_layout` order (empty if unknown).
+    PerKey8081 { feature: u8, rgb: Option<u8>, claimed: bool, keys: Vec<u8> },
+}
+
+/// 0x8081 key ids present on the keyboard: GetInfo pages 0..3, each a
+/// 14-byte LSB-first bitmap of 112 ids (id = page * 112 + bit; id 0 unused).
+/// Ids above 255 can't be addressed by the Set* functions and are dropped.
+fn keys_8081(hid: &HidPP, feature: u8) -> Vec<u8> {
+    let mut keys = Vec::new();
+    for page in 0u8..3 {
+        // getInfo(typeOfInfo = page) -> [type_hi, type_lo, bitmap x14]
+        // A page that can't be read: no per-key layout at all (the keyboard
+        // stays on full-keyboard writes rather than leave keys unmanaged).
+        let Ok(r) = hid.request(feature, 0, &[0x00, page, 0x00]) else { return Vec::new() };
+        for bit in usize::from(page == 0)..112 {
+            if r[2 + bit / 8] & (1 << (bit % 8)) != 0 {
+                let id = page as usize * 112 + bit;
+                if id <= 255 {
+                    keys.push(id as u8);
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Name and position of a 0x8081 key id (Solaar's KEYCODES numbering): ids
+/// 1..=103 are HID keyboard usages minus 3, 104..=111 the modifiers (usage
+/// 0xE0..=0xE7); the rest are Logitech extras.
+fn key_8081(id: u8) -> (String, Option<(f32, f32, f32)>) {
+    let usage = match id {
+        1..=103 => Some(id + 3),
+        104..=111 => Some(id - 104 + 0xE0),
+        _ => None,
+    };
+    if let Some(&(name, _, x, y, w)) = usage.and_then(super::key_layout::by_usage) {
+        return (name.to_string(), Some((x, y, w)));
+    }
+    let name = match id {
+        153 => "Brightness".to_string(),
+        155 => "Play/Pause".to_string(),
+        156 => "Mute".to_string(),
+        157 => "Next".to_string(),
+        158 => "Previous".to_string(),
+        180..=184 => format!("G{}", id - 179),
+        210 => "Logo".to_string(),
+        _ => format!("Key {id}"),
+    };
+    (name, None)
+}
+
+/// Per-key layout for the reported 0x8081 key ids (all in zone 0). Keys
+/// without a standard position (G-keys, media, logo, ...) go in a row below.
+fn layout_8081(keys: &[u8]) -> super::LedLayout {
+    let mut extra_x = 0.0f32;
+    let rects = keys
+        .iter()
+        .map(|&id| match key_8081(id) {
+            (name, Some((x, y, w))) => (name, x, y, w, 1.0, 0),
+            (name, None) => {
+                let r = (name, extra_x, 6.5, 1.0, 1.0, 0);
+                extra_x += 1.0;
+                r
+            }
+        })
+        .collect();
+    super::LedLayout::from_rects(rects)
 }
 
 pub struct LogitechMouse {
@@ -137,6 +204,8 @@ pub struct LogitechMouse {
     name: String,
     lights: Lights,
     zones: Vec<Zone>,
+    /// Per-key layout (0x8081 keyboards whose key list could be read).
+    layout: Option<super::LedLayout>,
     /// Write to flash too (one-shot CLI changes). The app keeps this off:
     /// it re-applies colours itself and animations must not wear flash.
     persist: bool,
@@ -207,9 +276,15 @@ fn clusters_8071(hid: &HidPP, feature: u8) -> Result<(Vec<LedZone>, Vec<Zone>)> 
 impl LogitechMouse {
     /// `wireless`: reached through a receiver (experimental).
     fn open(hid: HidPP, info: &hidapi::DeviceInfo, id: String, wireless: bool) -> Result<Option<Self>> {
+        let mut layout = None;
         let (lights, zones, new_path) = if let Some(f) = hid.feature_index(FEATURE_PER_KEY_V2)? {
             let rgb = hid.feature_index(FEATURE_RGB_EFFECTS).ok().flatten();
-            (Lights::PerKey8081 { feature: f, rgb, claimed: false }, vec![Zone { name: "Keyboard".into() }], true)
+            // Read-only: which keys exist (for the per-key layout).
+            let keys = keys_8081(&hid, f);
+            if !keys.is_empty() {
+                layout = Some(layout_8081(&keys));
+            }
+            (Lights::PerKey8081 { feature: f, rgb, claimed: false, keys }, vec![Zone { name: "Keyboard".into() }], true)
         } else if let Some(f) = hid.feature_index(FEATURE_COLOR_LED_EFFECTS)? {
             let (led, zones) = zones_8070(&hid, f)?;
             (Lights::Zones8070 { feature: f, zones: led }, zones, false)
@@ -229,7 +304,20 @@ impl LogitechMouse {
             .unwrap_or_else(|| format!("Logitech {:04x}", info.product_id()));
         // Back to the normal timeout once the device has answered.
         let hid = HidPP { timeout: TIMEOUT, ..hid };
-        Ok(Some(Self { hid, id, name, lights, zones, persist: false, experimental: wireless || new_path }))
+        Ok(Some(Self { hid, id, name, lights, zones, layout, persist: false, experimental: wireless || new_path }))
+    }
+
+    /// 0x8081: claim software control (via 0x8071, if present) once.
+    fn claim_8081(&mut self) -> Result<()> {
+        if let Lights::PerKey8081 { rgb, claimed: false, .. } = self.lights {
+            if let Some(f) = rgb {
+                self.sw_control(f, true)?;
+            }
+            if let Lights::PerKey8081 { claimed, .. } = &mut self.lights {
+                *claimed = true;
+            }
+        }
+        Ok(())
     }
 
     /// 0x8071 software control: [set, mode, flags]. Mode 3 with flags 5
@@ -312,25 +400,61 @@ impl RgbDevice for LogitechMouse {
                 p[12] = persist;
                 self.hid.request(feature, 1, &p)?;
             }
-            Lights::PerKey8081 { feature, rgb, claimed } => {
-                let (feature, rgb, claimed) = (*feature, *rgb, *claimed);
+            Lights::PerKey8081 { feature, .. } => {
+                let feature = *feature;
                 if zone != 0 {
                     bail!("no zone {zone}");
                 }
-                if !claimed {
-                    if let Some(f) = rgb {
-                        self.sw_control(f, true)?;
-                    }
-                    if let Lights::PerKey8081 { claimed, .. } = &mut self.lights {
-                        *claimed = true;
-                    }
-                }
+                self.claim_8081()?;
                 // setRangeRgbZones: [first key, last key, R, G, B]; key ids
                 // start at 1. Then frameEnd shows the frame.
                 self.hid.request(feature, 5, &[0x01, 0xFF, c.r, c.g, c.b])?;
                 self.hid.request(feature, 7, &[0u8; 4])?;
             }
         }
+        Ok(())
+    }
+
+    fn led_layout(&self) -> Option<&super::LedLayout> {
+        self.layout.as_ref()
+    }
+
+    /// 0x8081 per-key frame: runs of 3+ keys (in layout order) with the same
+    /// colour use setRangeRgbZones [first, last, R, G, B] (ids in between
+    /// that aren't in the run are absent keys, so the range is safe); the
+    /// rest go 4 keys per setIndividualRgbZones [id, R, G, B] x4. Then
+    /// frameEnd shows the frame.
+    fn set_leds(&mut self, colors: &[Rgb]) -> Result<()> {
+        let (feature, keys) = match &self.lights {
+            Lights::PerKey8081 { feature, keys, .. } if !keys.is_empty() => (*feature, keys.clone()),
+            _ => bail!("this device has no per-key control"),
+        };
+        self.claim_8081()?;
+        let items: Vec<(u8, Rgb)> = keys.iter().copied().zip(colors.iter().copied()).collect();
+        let mut singles: Vec<(u8, Rgb)> = Vec::new();
+        let mut i = 0;
+        while i < items.len() {
+            let c = items[i].1;
+            let mut j = i + 1;
+            while j < items.len() && items[j].1 == c {
+                j += 1;
+            }
+            if j - i >= 3 {
+                let (first, last) = (items[i].0, items[j - 1].0);
+                self.hid.request(feature, 5, &[first, last, c.r, c.g, c.b])?;
+            } else {
+                singles.extend_from_slice(&items[i..j]);
+            }
+            i = j;
+        }
+        for chunk in singles.chunks(4) {
+            let mut p = [0u8; 16];
+            for (k, &(id, c)) in chunk.iter().enumerate() {
+                p[k * 4..k * 4 + 4].copy_from_slice(&[id, c.r, c.g, c.b]);
+            }
+            self.hid.request(feature, 1, &p[..chunk.len() * 4])?;
+        }
+        self.hid.request(feature, 7, &[0u8; 4])?;
         Ok(())
     }
 }
