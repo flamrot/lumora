@@ -188,7 +188,15 @@ fn stop_session(timeout: Duration) {
 
 /// Does this setting change need a new capture session?
 fn needs_restart(a: &ClipsConfig, b: &ClipsConfig) -> bool {
-    a.fps != b.fps || a.quality != b.quality || a.resolution != b.resolution || a.codec != b.codec || a.game_audio != b.game_audio || a.mic != b.mic
+    a.fps != b.fps
+        || a.quality != b.quality
+        || a.resolution != b.resolution
+        || a.codec != b.codec
+        || a.game_audio != b.game_audio
+        || a.mic != b.mic
+        || a.sound != b.sound
+        || a.output_device != b.output_device
+        || a.mic_device != b.mic_device
 }
 
 /// Decides when the replay buffer runs.
@@ -291,7 +299,7 @@ fn game_name() -> String {
 }
 
 /// Fullscreen apps that aren't games (fullscreen video).
-const NOT_GAMES: &[&str] = &[
+pub(crate) const NOT_GAMES: &[&str] = &[
     "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "opera_gx.exe", "brave.exe", "vivaldi.exe",
     "vlc.exe", "mpc-hc64.exe", "mpc-be64.exe", "mpv.exe", "potplayermini64.exe", "wmplayer.exe",
     "video.ui.exe", "microsoft.media.player.exe", "applicationframehost.exe", "powerpnt.exe",
@@ -401,7 +409,13 @@ fn run_session(cfg: &ClipsConfig, rx: &Receiver<Cmd>, record_now: bool) -> Resul
     let audio_type: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let audio_thread = if cfg.game_audio || cfg.mic {
         let (ring, stop, at) = (ring.clone(), stop_audio.clone(), audio_type.clone());
-        let opts = audio::AudioOptions { game: cfg.game_audio, mic: cfg.mic };
+        let opts = audio::AudioOptions {
+            game: cfg.game_audio,
+            mic: cfg.mic,
+            sound: cfg.sound.clone(),
+            output_device: cfg.output_device.clone(),
+            mic_device: cfg.mic_device.clone(),
+        };
         std::thread::Builder::new()
             .name("clips-audio".into())
             .spawn(move || {
@@ -737,10 +751,10 @@ fn spawn_hotkeys() {
 }
 
 /// Development check: record `secs` seconds and save it (`lumora --clip-test`).
-pub fn self_test(secs: u64, hevc: bool) -> Result<PathBuf> {
+pub fn self_test(secs: u64, hevc: bool, sound: crate::clips_types::SoundSource) -> Result<PathBuf> {
     TEST_MODE.store(true, Ordering::Relaxed);
     let codec = if hevc { ClipCodec::Hevc } else { ClipCodec::H264 };
-    let cfg = ClipsConfig { mode: ReplayMode::Always, codec, ..Default::default() };
+    let cfg = ClipsConfig { mode: ReplayMode::Always, codec, sound, ..Default::default() };
     apply(&cfg);
     let until = Instant::now() + Duration::from_secs(20);
     while !status().running && Instant::now() < until {

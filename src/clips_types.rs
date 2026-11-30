@@ -39,6 +39,18 @@ pub enum ClipCodec {
     Hevc,
 }
 
+/// Which sound goes into clips.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SoundSource {
+    /// Everything playing on the output device.
+    #[default]
+    All,
+    /// Only the game in front (and its child processes).
+    Game,
+    /// Only this program (lower-case exe name, e.g. "spotify.exe").
+    App(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipsConfig {
@@ -51,6 +63,12 @@ pub struct ClipsConfig {
     pub codec: ClipCodec,
     pub game_audio: bool,
     pub mic: bool,
+    /// Which sound to record (when game_audio is on).
+    pub sound: SoundSource,
+    /// Output device to record from (endpoint id); None = Windows default.
+    pub output_device: Option<String>,
+    /// Microphone (endpoint id); None = Windows default.
+    pub mic_device: Option<String>,
     /// Where clips go; None = Videos\Lumora.
     pub folder: Option<String>,
 }
@@ -66,6 +84,9 @@ impl Default for ClipsConfig {
             codec: ClipCodec::H264,
             game_audio: true,
             mic: false,
+            sound: SoundSource::All,
+            output_device: None,
+            mic_device: None,
             folder: None,
         }
     }

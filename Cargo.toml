@@ -18,8 +18,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 ferrisetw = "1.2.0"
 tray-icon = "0.19"
+windows-core = "0.58"
 # COM audio APIs (already in the dependency tree via other crates).
 windows = { version = "0.58", features = [
+    "implement",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -31,8 +33,10 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

@@ -15,3 +15,19 @@ pub fn foreground_game_exe() -> Option<String> {
 pub fn process_running(_exe: &str) -> bool {
     false
 }
+
+pub fn foreground_game_pid() -> Option<u32> {
+    None
+}
+
+pub fn pid_running(_pid: u32) -> bool {
+    false
+}
+
+pub fn find_process(_exe: &str) -> Option<u32> {
+    None
+}
+
+pub fn pid_exe(_pid: u32) -> Option<String> {
+    None
+}

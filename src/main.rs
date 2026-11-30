@@ -342,7 +342,14 @@ fn main() -> anyhow::Result<()> {
         Some("--clip-test") => {
             // Record a few seconds of the screen and save them as a clip.
             let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
-            let path = clips::self_test(secs, args.get(2).is_some_and(|a| a == "hevc"))?;
+            let hevc = args.iter().any(|a| a == "hevc");
+            // `app:<exe>` records only that program's sound.
+            let sound = args
+                .iter()
+                .find_map(|a| a.strip_prefix("app:"))
+                .map(|e| clips_types::SoundSource::App(e.to_lowercase()))
+                .unwrap_or_default();
+            let path = clips::self_test(secs, hevc, sound)?;
             println!("saved {}", path.display());
             return Ok(());
         }

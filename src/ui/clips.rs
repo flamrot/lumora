@@ -2,11 +2,14 @@ use super::{
     card, label_font, numeric, numeric_job, section_heading, section_strip, selectable_button,
     semibold, widgets, ACCENT, CONTROL_RADIUS, ERROR, INSET, MUTED, TEXT,
 };
+use crate::audio::{self, Device, Snapshot};
 use crate::clips::{self, library, Status};
-use crate::clips_types::{ClipCodec, ClipQuality, ClipResolution, ClipsConfig, ReplayMode};
+use crate::clips_types::{
+    ClipCodec, ClipQuality, ClipResolution, ClipsConfig, ReplayMode, SoundSource,
+};
 use crate::config::Config;
 use crate::shared::Handle;
-use eframe::egui::{self, vec2, Align, Layout, RichText, Ui};
+use eframe::egui::{self, vec2, Align, ComboBox, Layout, RichText, Ui};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -17,7 +20,9 @@ const CONFIRM_TIME: Duration = Duration::from_secs(3);
 const ROW_LIMIT: usize = 30;
 const THUMB_SIZE: egui::Vec2 = vec2(96.0, 54.0);
 const LABEL_WIDTH: f32 = 72.0;
+const AUDIO_PICKER_WIDTH: f32 = 216.0;
 const FOLDER_BUTTON_WIDTH: f32 = 56.0;
+const GAME_SOUND_TOOLTIP: &str = "Only the game in front; voice chat and music are left out";
 const SAVE_KEY: &str = "Ctrl+Shift+F8";
 const RECORD_KEY: &str = "Ctrl+Shift+F7";
 
@@ -69,7 +74,8 @@ impl ClipsPanel {
         let mut settings = cfg.clips.clone();
         replay_card(ui, &mut settings, &status);
         ui.add_space(10.0);
-        quality_card(ui, &mut settings, &folder);
+        let audio = audio::latest();
+        quality_card(ui, &mut settings, &folder, audio.as_deref());
         if settings != cfg.clips {
             shared.lock().update(|cfg| cfg.clips = settings);
         }
@@ -428,7 +434,7 @@ fn encoder_label(encoder: &str) -> String {
     format!("{vendor} {codec}")
 }
 
-fn quality_card(ui: &mut Ui, cfg: &mut ClipsConfig, folder: &Path) {
+fn quality_card(ui: &mut Ui, cfg: &mut ClipsConfig, folder: &Path, audio: Option<&Snapshot>) {
     section_heading(ui, "Capture quality");
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -459,12 +465,9 @@ fn quality_card(ui: &mut Ui, cfg: &mut ClipsConfig, folder: &Path) {
             &mut cfg.codec,
             &[("H.264", ClipCodec::H264), ("HEVC", ClipCodec::Hevc)],
         );
-        ui.horizontal(|ui| {
-            label_column(ui, "Audio");
-            ui.checkbox(&mut cfg.game_audio, "PC sound")
-                .on_hover_text("Everything you hear, including voice chat");
-            ui.checkbox(&mut cfg.mic, "Microphone");
-        });
+        // Source changes apply to the next capture: lock them while recording.
+        let locked = crate::clips::status().recording_since.is_some();
+        audio_rows(ui, cfg, audio, locked);
         ui.horizontal(|ui| {
             label_column(ui, "Folder");
             let path = folder.to_string_lossy();
@@ -488,6 +491,161 @@ fn quality_card(ui: &mut Ui, cfg: &mut ClipsConfig, folder: &Path) {
             }
         });
     });
+}
+
+fn audio_rows(ui: &mut Ui, cfg: &mut ClipsConfig, audio: Option<&Snapshot>, locked: bool) {
+    ui.horizontal(|ui| {
+        let label = label_column(ui, "Sound");
+        ui.add_enabled_ui(cfg.game_audio && !locked, |ui| {
+            sound_picker(ui, &mut cfg.sound, audio).labelled_by(label.id);
+        });
+        ui.checkbox(&mut cfg.game_audio, "On").labelled_by(label.id);
+    });
+    if cfg.sound == SoundSource::All {
+        ui.horizontal(|ui| {
+            let label = label_column(ui, "Output");
+            ui.add_enabled_ui(cfg.game_audio && !locked, |ui| {
+                let devices = audio.map_or(&[][..], |audio| audio.outputs.as_slice());
+                device_picker(ui, "output", &mut cfg.output_device, devices).labelled_by(label.id);
+            });
+        });
+    }
+    ui.horizontal(|ui| {
+        let label = label_column(ui, "Mic");
+        ui.add_enabled_ui(cfg.mic && !locked, |ui| {
+            let devices = audio.map_or(&[][..], |audio| audio.inputs.as_slice());
+            device_picker(ui, "mic", &mut cfg.mic_device, devices).labelled_by(label.id);
+        });
+        ui.checkbox(&mut cfg.mic, "On").labelled_by(label.id);
+    });
+}
+
+fn sound_picker(
+    ui: &mut Ui,
+    selected: &mut SoundSource,
+    audio: Option<&Snapshot>,
+) -> egui::Response {
+    let mut apps: Vec<_> = audio
+        .into_iter()
+        .flat_map(|audio| &audio.apps)
+        .filter(|app| app.has_output && app.key != "system")
+        .filter_map(|app| {
+            let exe = app.key.rsplit(['\\', '/']).next()?;
+            (!exe.is_empty()).then_some((exe, app))
+        })
+        .collect();
+    // Keep the menu order independent of which apps are currently playing.
+    apps.sort_by_key(|(_, app)| (&app.name, &app.key));
+    let (name, missing_app) = match &*selected {
+        SoundSource::All => ("All PC sound", false),
+        SoundSource::Game => ("Game only", false),
+        SoundSource::App(exe) => apps
+            .iter()
+            .find(|(name, _)| name == exe)
+            .map_or((exe.as_str(), true), |(_, app)| (app.name.as_str(), false)),
+    };
+    let mut next = None;
+    let response = audio_picker(ui, "sound", name, |ui| {
+        if ui
+            .selectable_label(*selected == SoundSource::All, "All PC sound")
+            .clicked()
+        {
+            next = Some(SoundSource::All);
+        }
+        if ui
+            .selectable_label(*selected == SoundSource::Game, "Game only")
+            .on_hover_text(GAME_SOUND_TOOLTIP)
+            .clicked()
+        {
+            next = Some(SoundSource::Game);
+        }
+        if missing_app {
+            ui.selectable_label(true, name).on_hover_text(name);
+        }
+        for (exe, app) in apps {
+            let current = matches!(&*selected, SoundSource::App(saved) if saved == exe);
+            let response = ui.push_id(&app.key, |ui| ui.selectable_label(current, &app.name));
+            if response.inner.on_hover_text(&app.name).clicked() {
+                next = Some(SoundSource::App(exe.to_owned()));
+            }
+        }
+    })
+    .on_hover_text(if *selected == SoundSource::Game {
+        GAME_SOUND_TOOLTIP
+    } else {
+        name
+    });
+    if let Some(next) = next {
+        *selected = next;
+    }
+    response
+}
+
+fn device_picker(
+    ui: &mut Ui,
+    id: &str,
+    selected: &mut Option<String>,
+    devices: &[Device],
+) -> egui::Response {
+    let default = devices.iter().find(|device| device.is_default).map_or_else(
+        || "Default".to_owned(),
+        |device| format!("Default ({})", device.name),
+    );
+    let mut next = selected.as_deref();
+    let name = next.map_or(default.as_str(), |id| {
+        devices
+            .iter()
+            .find(|device| device.id == id)
+            .map_or("Unavailable", |device| device.name.as_str())
+    });
+    let response = audio_picker(ui, id, name, |ui| {
+        if ui
+            .selectable_label(next.is_none(), &default)
+            .on_hover_text(&default)
+            .clicked()
+        {
+            next = None;
+        }
+        for device in devices {
+            let id = Some(device.id.as_str());
+            let response = ui.push_id(&device.id, |ui| {
+                ui.selectable_label(next == id, &device.name)
+            });
+            if response.inner.on_hover_text(&device.name).clicked() {
+                next = id;
+            }
+        }
+    })
+    .on_hover_text(name);
+    if next != selected.as_deref() {
+        *selected = next.map(str::to_owned);
+    }
+    response
+}
+
+fn audio_picker(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    options: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        vec2(AUDIO_PICKER_WIDTH, ui.spacing().interact_size.y),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ComboBox::from_id_salt(id)
+                .width(AUDIO_PICKER_WIDTH)
+                .truncate()
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    ui.set_width(AUDIO_PICKER_WIDTH);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    options(ui);
+                })
+                .response
+        },
+    )
+    .inner
 }
 
 fn label_column(ui: &mut Ui, label: &str) -> egui::Response {
@@ -658,23 +816,54 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH,
             seconds: Some(9_999.0),
         };
-        let mut cfg = ClipsConfig::default();
-        for status in [
-            Status::default(),
-            Status {
-                running: true,
-                encoder: long_name.clone(),
-                height: 2160,
-                fps: 60.0,
-                recording_since: Some(Instant::now()),
-                saving: 1,
-                hotkeys_ok: true,
-                ..Status::default()
-            },
-            Status {
-                error: Some(long_name.clone()),
-                ..Status::default()
-            },
+        let device = Device {
+            id: "endpoint".to_owned(),
+            name: long_name.clone(),
+            is_default: true,
+            ..Device::default()
+        };
+        let audio = Snapshot {
+            outputs: vec![device.clone()],
+            inputs: vec![device],
+            apps: vec![audio::App {
+                key: r"c:\apps\player.exe".to_owned(),
+                name: long_name.clone(),
+                has_output: true,
+                ..audio::App::default()
+            }],
+            ..Snapshot::default()
+        };
+        for (status, mut cfg) in [
+            (Status::default(), ClipsConfig::default()),
+            (
+                Status {
+                    running: true,
+                    encoder: long_name.clone(),
+                    height: 2160,
+                    fps: 60.0,
+                    recording_since: Some(Instant::now()),
+                    saving: 1,
+                    hotkeys_ok: true,
+                    ..Status::default()
+                },
+                ClipsConfig {
+                    sound: SoundSource::App("player.exe".to_owned()),
+                    mic: true,
+                    mic_device: Some("endpoint".to_owned()),
+                    ..ClipsConfig::default()
+                },
+            ),
+            (
+                Status {
+                    error: Some(long_name.clone()),
+                    ..Status::default()
+                },
+                ClipsConfig {
+                    sound: SoundSource::App("other.exe".to_owned()),
+                    game_audio: false,
+                    ..ClipsConfig::default()
+                },
+            ),
         ] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -695,7 +884,7 @@ mod tests {
                                 let width = ui.available_width() - gutter;
                                 ui.set_width(width);
                                 replay_card(ui, &mut cfg, &status);
-                                quality_card(ui, &mut cfg, Path::new(&long_name));
+                                quality_card(ui, &mut cfg, Path::new(&long_name), Some(&audio));
                                 clip_row(ui, &clip, None, status.running, false);
                                 let actual = ui.min_rect().width();
                                 assert!(

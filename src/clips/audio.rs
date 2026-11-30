@@ -24,17 +24,38 @@ const DELAY: Duration = Duration::from_millis(60);
 /// AAC frame size.
 const FRAME: usize = 1024;
 
+/// What one capture stream records.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    /// An endpoint: loopback of an output (what plays on it) or a microphone.
+    /// `id` None = the Windows default.
+    Device { loopback: bool, id: Option<String> },
+    /// Only this process and its children (Windows 10 2004+ process loopback).
+    Process(u32),
+}
+
 struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     queue: VecDeque<i16>,
-    loopback: bool,
+    target: Target,
+    /// Resolved endpoint id (or "pid:N"), to notice when the default changes.
     device: String,
+    event: Option<windows::Win32::Foundation::HANDLE>,
 }
 
-fn default_device(loopback: bool) -> Result<IMMDevice> {
+fn endpoint(loopback: bool, id: &Option<String>) -> Result<IMMDevice> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        if let Some(id) = id {
+            // A chosen device that is unplugged stays silent until it is
+            // back (never a different mic than the one picked).
+            let d = en.GetDevice(&windows::core::HSTRING::from(id.as_str()))?;
+            if d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE) {
+                return Ok(d);
+            }
+            return Err(anyhow!("chosen device not connected"));
+        }
         Ok(en.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?)
     }
 }
@@ -52,11 +73,61 @@ fn device_id(d: &IMMDevice) -> String {
     }
 }
 
+/// Signals when Windows has finished activating a process-loopback client.
+#[windows::core::implement(IActivateAudioInterfaceCompletionHandler, windows::Win32::System::Com::IAgileObject)]
+struct Activated(Mutex<std::sync::mpsc::Sender<()>>);
+
+impl windows::Win32::System::Com::IAgileObject_Impl for Activated_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _op: Option<&IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let _ = self.0.lock().map(|tx| tx.send(()));
+        Ok(())
+    }
+}
+
+/// An audio client that hears only `pid` (and the processes it started).
+fn process_client(pid: u32) -> Result<IAudioClient> {
+    unsafe {
+        let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        // A VT_BLOB PROPVARIANT pointing at `params` (never cleared: we own the memory).
+        let mut raw: windows::core::imp::PROPVARIANT = std::mem::zeroed();
+        raw.Anonymous.Anonymous.vt = 65; // VT_BLOB
+        raw.Anonymous.Anonymous.Anonymous.blob = windows::core::imp::BLOB {
+            cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+            pBlobData: &params as *const _ as *mut u8,
+        };
+        let pv = std::mem::ManuallyDrop::new(std::mem::transmute::<windows::core::imp::PROPVARIANT, windows::core::PROPVARIANT>(raw));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = Activated(Mutex::new(tx)).into();
+        let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*pv as *const _), &handler)?;
+        rx.recv_timeout(Duration::from_secs(2)).map_err(|_| anyhow!("process audio activation timed out"))?;
+        let mut hr = windows::core::HRESULT(0);
+        let mut unk = None;
+        op.GetActivateResult(&mut hr, &mut unk)?;
+        hr.ok()?;
+        Ok(unk.ok_or_else(|| anyhow!("no audio client"))?.cast()?)
+    }
+}
+
 impl Source {
-    fn open(loopback: bool) -> Result<Self> {
+    fn open(target: &Target) -> Result<Self> {
         unsafe {
-            let dev = default_device(loopback)?;
-            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+            let (client, device, loopback, process) = match target {
+                Target::Device { loopback, id } => {
+                    let dev = endpoint(*loopback, id)?;
+                    (dev.Activate::<IAudioClient>(CLSCTX_ALL, None)?, device_id(&dev), *loopback, false)
+                }
+                Target::Process(pid) => (process_client(*pid)?, format!("pid:{pid}"), true, true),
+            };
             let fmt = WAVEFORMATEX {
                 wFormatTag: 1, // PCM
                 nChannels: 2,
@@ -70,10 +141,29 @@ impl Source {
             if loopback {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
+            if process {
+                // Process loopback only works event-driven (we still poll).
+                flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            }
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None).context("audio client")?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            client.Start()?;
-            Ok(Source { client, capture, queue: VecDeque::new(), loopback, device: device_id(&dev) })
+            let event = if process { Some(windows::Win32::System::Threading::CreateEventW(None, false, false, None)?) } else { None };
+            let setup = (|| -> Result<IAudioCaptureClient> {
+                if let Some(h) = event {
+                    client.SetEventHandle(h)?;
+                }
+                let capture: IAudioCaptureClient = client.GetService()?;
+                client.Start()?;
+                Ok(capture)
+            })();
+            match setup {
+                Ok(capture) => Ok(Source { client, capture, queue: VecDeque::new(), target: target.clone(), device, event }),
+                Err(e) => {
+                    if let Some(h) = event {
+                        let _ = windows::Win32::Foundation::CloseHandle(h);
+                    }
+                    Err(e)
+                }
+            }
         }
     }
 
@@ -112,6 +202,9 @@ impl Drop for Source {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
+            if let Some(h) = self.event.take() {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
         }
     }
 }
@@ -226,6 +319,50 @@ pub static MIC_ON: AtomicBool = AtomicBool::new(false);
 pub struct AudioOptions {
     pub game: bool,
     pub mic: bool,
+    pub sound: crate::clips_types::SoundSource,
+    pub output_device: Option<String>,
+    pub mic_device: Option<String>,
+}
+
+/// What the "sound" stream should record right now (None = nothing, e.g.
+/// "only the game" while no game runs).
+fn sound_target(opts: &AudioOptions, current: Option<&Target>) -> Option<Target> {
+    use crate::clips_types::SoundSource;
+    match &opts.sound {
+        SoundSource::All => Some(Target::Device { loopback: true, id: opts.output_device.clone() }),
+        SoundSource::Game => match crate::gaming::foreground_game_pid()
+            .filter(|_| !crate::gaming::foreground_game_exe().is_some_and(|e| super::NOT_GAMES.contains(&e.as_str())))
+        {
+            Some(pid) => Some(Target::Process(pid)),
+            // Alt-tabbed: keep listening to the game while it still runs.
+            None => current.filter(|t| matches!(t, Target::Process(p) if crate::gaming::pid_running(*p))).cloned(),
+        },
+        SoundSource::App(exe) => app_pid(exe).map(Target::Process),
+    }
+}
+
+/// The process of `exe` that plays sound (from the Audio tab's session list),
+/// else its main process.
+fn app_pid(exe: &str) -> Option<u32> {
+    let suffix = format!("\\{exe}");
+    if let Some(snap) = crate::audio::latest() {
+        let mut apps: Vec<_> = snap.apps.iter().filter(|a| a.has_output && (a.key.ends_with(&suffix) || a.key == exe)).collect();
+        apps.sort_by_key(|a| !a.active);
+        // The list can be stale while the window is hidden: check the pid
+        // still belongs to this program.
+        if let Some(pid) = apps.first().and_then(|a| a.pids.first()).filter(|p| crate::gaming::pid_exe(**p).as_deref() == Some(exe)) {
+            return Some(*pid);
+        }
+    }
+    crate::gaming::find_process(exe)
+}
+
+/// A device stream on "the default device" whose default has changed.
+fn changed_default(s: &Source) -> bool {
+    match &s.target {
+        Target::Device { loopback, id } => endpoint(*loopback, id).ok().map(|d| device_id(&d)).is_some_and(|now| now != s.device),
+        Target::Process(_) => false,
+    }
 }
 
 /// Runs until `stop` is set. `start` is the shared clock zero (same as the
@@ -244,15 +381,18 @@ pub fn run(opts: AudioOptions, start: Instant, stop: Arc<AtomicBool>, type_out: 
     };
     *type_out.lock().unwrap_or_else(|p| p.into_inner()) = Some(blob);
 
-    let open = |loopback: bool| match Source::open(loopback) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            crate::log::line(&format!("clips: {} capture failed: {e:#}", if loopback { "game sound" } else { "microphone" }));
-            None
+    let open = |t: Option<Target>, what: &str| -> Option<Source> {
+        match Source::open(&t?) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                crate::log::line(&format!("clips: {what} capture failed: {e:#}"));
+                None
+            }
         }
     };
-    let mut game = if opts.game { open(true) } else { None };
-    let mut mic = if opts.mic { open(false) } else { None };
+    let mic_target = Target::Device { loopback: false, id: opts.mic_device.clone() };
+    let mut game = if opts.game { open(sound_target(&opts, None), "sound") } else { None };
+    let mut mic = if opts.mic { open(Some(mic_target.clone()), "microphone") } else { None };
     let mut emitted: u64 = 0;
     let mut pcm: Vec<i16> = Vec::with_capacity(FRAME * 2);
     let mut packets = Vec::new();
@@ -260,36 +400,35 @@ pub fn run(opts: AudioOptions, start: Instant, stop: Arc<AtomicBool>, type_out: 
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(20));
-        if !MIC_ON.load(Ordering::Relaxed) {
+        let game_on = opts.game && GAME_ON.load(Ordering::Relaxed);
+        let mic_on = opts.mic && MIC_ON.load(Ordering::Relaxed);
+        if !mic_on {
             mic = None;
         }
-        if !GAME_ON.load(Ordering::Relaxed) {
+        if !game_on {
             game = None;
         }
+        let mut lost = false;
         for src in [&mut game, &mut mic] {
-            if let Some(s) = src.as_mut() {
-                if s.read().is_err() {
-                    // The device went away (headset unplugged): reopen below.
-                    let lb = s.loopback;
-                    *src = None;
-                    *src = open(lb);
-                }
+            if src.as_mut().is_some_and(|s| s.read().is_err()) {
+                // Unplugged, or the recorded program exited.
+                *src = None;
+                lost = true;
             }
         }
-        // Follow the default device when it changes.
-        if last_check.elapsed() > Duration::from_secs(2) {
+        // Follow device / game changes (and retry lost sources) every 2 s.
+        if lost || last_check.elapsed() > Duration::from_secs(2) {
             last_check = Instant::now();
-            let (g, m) = (opts.game && GAME_ON.load(Ordering::Relaxed), opts.mic && MIC_ON.load(Ordering::Relaxed));
-            for (src, want, lb) in [(&mut game, g, true), (&mut mic, m, false)] {
-                if !want {
-                    continue;
+            if game_on {
+                let want = sound_target(&opts, game.as_ref().map(|s| &s.target));
+                if want != game.as_ref().map(|s| s.target.clone()) || game.as_ref().is_some_and(changed_default) {
+                    drop(game.take()); // release the old stream first
+                    game = open(want, "sound");
                 }
-                let now = default_device(lb).ok().map(|d| device_id(&d));
-                let cur = src.as_ref().map(|s| s.device.clone());
-                if now.is_some() && now != cur {
-                    *src = None;
-                    *src = open(lb);
-                }
+            }
+            if mic_on && (mic.is_none() || mic.as_ref().is_some_and(changed_default)) {
+                drop(mic.take());
+                mic = open(Some(mic_target.clone()), "microphone");
             }
         }
         let elapsed = start.elapsed().saturating_sub(DELAY);

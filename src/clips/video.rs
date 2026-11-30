@@ -121,6 +121,15 @@ impl Capture {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
+            // A game at 90-100% GPU starves other processes' GPU work, so the
+            // capture would get only a fraction of the frames. Raise our GPU
+            // scheduling priority like OBS/Sunshine: realtime on AMD/Intel,
+            // high on NVIDIA (realtime can freeze NVENC). Undone on drop.
+            let nvidia = display.adapter.GetDesc1().is_ok_and(|d| d.VendorId == 0x10DE);
+            set_gpu_priority(if nvidia { 4 } else { 5 });
+            if let Ok(dx) = device.cast::<IDXGIDevice>() {
+                let _ = dx.SetGPUThreadPriority(7);
+            }
             let vdev: ID3D11VideoDevice = device.cast()?;
             let vctx: ID3D11VideoContext = ctx.cast()?;
             let mut c = Capture {
@@ -326,6 +335,25 @@ impl Capture {
             r?;
         }
         Ok(())
+    }
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTSetProcessSchedulingPriorityClass(process: *mut core::ffi::c_void, class: i32) -> i32;
+}
+
+/// GPU scheduling class for this process (2 normal, 4 high, 5 realtime).
+fn set_gpu_priority(class: i32) {
+    unsafe {
+        let r = D3DKMTSetProcessSchedulingPriorityClass(windows_sys::Win32::System::Threading::GetCurrentProcess(), class);
+        crate::log::line(&format!("clips: GPU priority {class} -> {r:#x}"));
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        set_gpu_priority(2);
     }
 }
 

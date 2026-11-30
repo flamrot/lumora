@@ -899,7 +899,7 @@ impl eframe::App for LumoraApp {
             self.sensors.stop();
         }
 
-        let audio_active = header_active && visible && self.view == View::Audio;
+        let audio_active = header_active && visible && matches!(self.view, View::Audio | View::Clips);
         let games_active = header_active && visible && self.view == View::Games;
         self.audio.watch(audio_active);
         if !games_active {
