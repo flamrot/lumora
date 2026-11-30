@@ -39,6 +39,7 @@ enum View {
     System,
     Audio,
     Games,
+    Clips,
     Overlay,
     Settings,
 }
@@ -69,6 +70,7 @@ pub struct LumoraApp {
     system: system::SystemPanel,
     audio: audio::AudioPanel,
     games: games::GamesPanel,
+    clips: crate::ui::clips::ClipsPanel,
 }
 
 impl LumoraApp {
@@ -118,6 +120,7 @@ impl LumoraApp {
             system: system::SystemPanel::default(),
             audio: audio::AudioPanel::default(),
             games: games::GamesPanel::default(),
+            clips: crate::ui::clips::ClipsPanel::default(),
         }
     }
 
@@ -182,13 +185,14 @@ impl LumoraApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let width = widgets::column_width(ui, 6).min(81.0);
+                    let width = widgets::column_width(ui, 7).min(81.0);
                     let caps = crate::platform::caps();
                     for (view, label) in [
                         (View::Lighting, "LIGHTING"),
                         (View::System, "SYSTEM"),
                         (View::Audio, "AUDIO"),
                         (View::Games, "GAMES"),
+                        (View::Clips, "CLIPS"),
                         (View::Overlay, "OVERLAY"),
                     ] {
                         // Tabs whose backend this system doesn't have yet are hidden.
@@ -196,6 +200,7 @@ impl LumoraApp {
                             View::Audio => caps.audio_per_app,
                             View::Overlay => caps.overlay,
                             View::Games => caps.game_profiles,
+                            View::Clips => caps.clips,
                             _ => true,
                         };
                         if available {
@@ -928,6 +933,7 @@ impl eframe::App for LumoraApp {
                             View::System => "system",
                             View::Audio => "audio",
                             View::Games => "games",
+                            View::Clips => "clips",
                             View::Overlay => "overlay",
                             View::Settings => "settings",
                         })
@@ -957,6 +963,10 @@ impl eframe::App for LumoraApp {
                                     if games_active {
                                         self.games.show(ui, &cfg, &self.shared);
                                     }
+                                    return;
+                                }
+                                View::Clips => {
+                                    self.clips.show(ui, &cfg, &self.shared);
                                     return;
                                 }
                                 View::Lighting => {}
@@ -1046,11 +1056,12 @@ impl eframe::App for LumoraApp {
 impl LumoraApp {
     /// Screenshot mode: show each view, wait for live data, save a PNG.
     fn take_shots(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
-        const VIEWS: [(View, &str); 6] = [
+        const VIEWS: [(View, &str); 7] = [
             (View::Lighting, "lighting"),
             (View::System, "system"),
             (View::Audio, "audio"),
             (View::Games, "games"),
+            (View::Clips, "clips"),
             (View::Overlay, "overlay"),
             (View::Settings, "settings"),
         ];

@@ -11,6 +11,9 @@ mod audio;
 mod audio_types;
 #[cfg_attr(not(windows), path = "platform/unix/autostart.rs")]
 mod autostart;
+#[cfg_attr(not(windows), path = "platform/unix/clips.rs")]
+mod clips;
+mod clips_types;
 mod config;
 mod devices;
 mod effects;
@@ -333,6 +336,14 @@ fn main() -> anyhow::Result<()> {
             // No read: reading 0x77 hangs the bus on Viper Steel kits.
             devices::patriot_viper_steel::write_led(&bus, 0, Rgb::new(255, 0, 0))?;
             println!("LED 1 set to red");
+            return Ok(());
+        }
+        #[cfg(windows)]
+        Some("--clip-test") => {
+            // Record a few seconds of the screen and save them as a clip.
+            let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let path = clips::self_test(secs, args.get(2).is_some_and(|a| a == "hevc"))?;
+            println!("saved {}", path.display());
             return Ok(());
         }
         Some("--ram-id") => {
@@ -909,6 +920,7 @@ fn main() -> anyhow::Result<()> {
     profiles::set(&startup.game_profiles);
     // The performance overlay runs on its own thread (Ctrl+Shift+F9 toggles it).
     overlay::spawn(startup.overlay);
+    clips::apply(&startup.clips);
     log::line("startup: overlay ok");
     audio::spawn();
     log::line("startup: audio ok");
@@ -948,6 +960,7 @@ fn main() -> anyhow::Result<()> {
     // must hand fans back and stop the machine-wide frame trace.
     fans::shutdown();
     power::shutdown();
+    clips::shutdown(std::time::Duration::from_secs(5));
     worker::shutdown(std::time::Duration::from_secs(3));
     devices::lamparray::release_all();
     devices::smbus_boards::release_all();

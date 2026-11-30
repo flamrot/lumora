@@ -44,6 +44,8 @@ pub struct Config {
     pub key_colors: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Rgb>>,
     /// Per-game settings, applied while that game is the fullscreen app in front.
     pub game_profiles: Vec<GameProfile>,
+    /// Instant replay and recording.
+    pub clips: crate::clips_types::ClipsConfig,
 }
 
 /// Settings for one game. `None` means "use the normal setting".
@@ -137,6 +139,7 @@ impl Default for Config {
             performance_while_gaming: false,
             key_colors: Default::default(),
             game_profiles: Vec::new(),
+            clips: Default::default(),
         }
     }
 }

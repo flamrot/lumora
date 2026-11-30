@@ -10,3 +10,8 @@ pub fn fullscreen_app_in_front() -> bool {
 pub fn foreground_game_exe() -> Option<String> {
     None
 }
+
+/// Is a program with this name still running? (Planned for Linux/macOS.)
+pub fn process_running(_exe: &str) -> bool {
+    false
+}

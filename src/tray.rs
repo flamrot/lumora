@@ -127,6 +127,7 @@ pub fn quit(shared: &Handle) -> ! {
     // Hand any fans Lumora controls back to the BIOS. If that fails, say so
     // rather than quietly leaving a fan at a fixed speed.
     crate::power::shutdown();
+    crate::clips::shutdown(std::time::Duration::from_secs(5));
     crate::worker::shutdown(std::time::Duration::from_secs(3));
     crate::devices::lamparray::release_all();
     crate::devices::smbus_boards::release_all();
@@ -373,6 +374,7 @@ fn listen_for_quit(shared: Handle) {
             shared.lock().save_now();
             crate::fans::shutdown();
             crate::power::shutdown();
+            crate::clips::shutdown(std::time::Duration::from_secs(5));
             crate::worker::shutdown(std::time::Duration::from_secs(3));
             crate::devices::lamparray::release_all();
             crate::devices::smbus_boards::release_all();
