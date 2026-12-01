@@ -48,9 +48,33 @@ pub mod library {
         pub size: u64,
         pub modified: SystemTime,
         pub seconds: Option<f64>,
+        pub file_id: Option<FileId>,
+    }
+    pub type FileId = (u64, u128, bool);
+    pub fn strong_id(_id: &FileId) -> bool {
+        false
+    }
+    pub fn recycle_verified(_path: &Path, _size: u64, _modified: SystemTime, _id: FileId, _bulk: bool) -> Deleted {
+        Deleted::Failed
+    }
+    pub fn file_info(_path: &Path) -> Option<(u64, SystemTime, FileId)> {
+        None
     }
     pub fn list(_dir: &Path) -> Vec<Clip> {
         Vec::new()
+    }
+    pub fn local_date(time: SystemTime) -> Option<(u16, u16, u16)> {
+        let seconds = match time.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(elapsed) => i128::from(elapsed.as_secs()),
+            Err(before) => {
+                let before = before.duration();
+                -i128::from(before.as_secs()) - i128::from(before.subsec_nanos() > 0)
+            }
+        };
+        let seconds = libc::time_t::try_from(seconds).ok()?;
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        let local = unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()).as_ref()? };
+        Some(((local.tm_year + 1900).try_into().ok()?, (local.tm_mon + 1) as u16, local.tm_mday as u16))
     }
     pub fn thumbnail(_path: &Path, _width: i32) -> Option<(usize, usize, Vec<u8>)> {
         None
@@ -58,7 +82,15 @@ pub mod library {
     pub fn play(_path: &Path) {}
     pub fn reveal(_path: &Path) {}
     pub fn open_folder(_dir: &Path) {}
-    pub fn delete(_path: &Path) -> bool {
-        false
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Deleted {
+        Yes,
+        Failed,
+        Cancelled,
+        OneAtATime,
+        KeptRenamed,
+    }
+    pub fn delete(_path: &Path) -> Deleted {
+        Deleted::Failed
     }
 }
