@@ -6,8 +6,7 @@ One native Rust app for all the PC's RGB lighting on Windows, instead of separat
 |---|---|---|
 | Logitech G502 HERO | HID++ 2.0, feature 0x8070 | Working |
 | MSI MPG X570 Gaming Pro Carbon WiFi (onboard, JRGB1, JRAINBOW1/2) | Mystic Light 185-byte feature report | Working |
-| RAM (ENE / Patriot Viper) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | In progress |
-| Volkano Obsidian keyboard (28E9:3214) | Unknown vendor protocol | Parked |
+| RAM (Patriot Viper RGB, detected automatically) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | Working |
 
 ## Build
 
