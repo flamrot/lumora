@@ -1,39 +1,82 @@
 # Lumora
 
-One native Rust app for all the PC's RGB lighting on Windows, instead of separate vendor apps.
+One light, native Rust app for a gaming PC instead of a pile of vendor apps: RGB lighting, a performance overlay, instant replay clips, fans, per-app audio, power modes and per-game profiles. In the tray it uses about 15–20 MB of RAM and next to no CPU.
+
+## Features
+
+- **Lighting**: one scene across every device (static, breathing, colour cycle, rainbow wave), per-zone colours, per-key painting on keyboards and mice, and Windows Dynamic Lighting devices. Optionally lights off, or a chosen scene, while a game runs.
+- **Clips**: instant replay (Ctrl+Shift+F8 saves the last 15 s to 2 min) and manual recording (Ctrl+Shift+F7). Encoded on the graphics card (AMD AMF, NVIDIA NVENC, Intel Quick Sync) through Media Foundation into H.264 or HEVC MP4s, with no FFmpeg. Sound from the whole PC, only the game, or one app, plus a chosen microphone. The replay buffer lives on disk, not in memory.
+- **Overlay**: FPS with lows and highs, CPU and GPU usage, temperatures and memory, in games or always; horizontal or vertical, three sizes. Ctrl+Shift+F9 toggles it.
+- **Games**: per-game profiles that switch the lighting scene, power mode and overlay while that game is in front.
+- **System**: CPU, GPU and RAM readings, motherboard fan curves (handed back to the BIOS on exit), and Saver / Balanced / Performance power modes, optionally Performance while gaming.
+- **Audio**: per-app volume and mute, and per-app output or microphone.
+
+## Hardware
 
 | Device | Backend | Status |
 |---|---|---|
 | Logitech G502 HERO | HID++ 2.0, feature 0x8070 | Working |
 | MSI MPG X570 Gaming Pro Carbon WiFi (onboard, JRGB1, JRAINBOW1/2) | Mystic Light 185-byte feature report | Working |
-| RAM (Patriot Viper RGB, detected automatically) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | Working |
+| RAM: Patriot Viper RGB (detected automatically) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | Working |
+| Other Logitech HID++ devices, incl. Lightspeed receivers and per-key keyboards | HID++ 0x8070 / 0x8071 / 0x8081 | Experimental |
+| Other MSI boards with the 185-byte report | Mystic Light | Experimental |
+| ASUS Aura (USB); ASUS boards and RAM over SMBus | Aura USB HID / ENE SMBus | Experimental |
+| Gigabyte RGB Fusion 2 (USB) | Fusion 2 HID | Experimental |
+| ASRock Polychrome (USB) | Polychrome HID | Experimental |
+| Razer, Corsair, SteelSeries and HyperX mice and keyboards | Each vendor's HID protocol | Experimental |
+| Windows Dynamic Lighting devices | HID LampArray | Experimental |
+
+Experimental backends follow the published protocols but haven't been confirmed on real hardware yet; the app marks them as such.
+
+## Platforms
+
+Windows 10/11 is the main target. Lumora also builds for Linux (including SteamOS) and macOS, where USB lighting, sensors and start at login work; tabs whose backends aren't ported yet (power, fans, overlay, clips, per-app audio, games) are hidden. Those builds are compile-checked in CI but not yet tested on real machines.
 
 ## Build
 
-Needs the MSVC toolchain (pinned in `rust-toolchain.toml`) and Visual Studio Build Tools with the C++ workload.
+Windows needs the MSVC toolchain (pinned in `rust-toolchain.toml`) and Visual Studio Build Tools with the C++ workload.
 
 ```powershell
 cargo build --release
 ```
+
+GitHub Actions builds Windows, Linux and macOS on every push (`.github/workflows/build.yml`).
+
+## Running
+
+Turn on **Start with Windows** in Settings: Lumora installs itself to `C:\Program Files\Lumora` and starts at sign-in through an elevated scheduled task. Administrator rights are needed for RAM lighting (SMBus), fan control and accurate game FPS; everything else works without them. Closing the window hides Lumora to the tray.
 
 ## Command line
 
 `lumora.exe` is a windowed app (it never opens a console), so terminals don't wait for it. For scripts and terminals use `lumora-cli.exe`, which runs it with the same arguments, waits, and returns its exit code.
 
 ```
-lumora                 open the window
-lumora --tray          start hidden in the system tray
-lumora --list          list detected devices
-lumora --set RRGGBB    set every device to one colour
-lumora --msi-dump      print the board's Mystic Light state
-lumora --msi-restore   restore the board's original lighting backup
+lumora                        open the window
+lumora --tray                 start hidden in the system tray
+lumora --list                 list detected devices
+lumora --set RRGGBB           set every device to one colour
+lumora --power [saver|balanced|performance]   show or set the power mode
+lumora --audio                list audio devices and apps with sound
+lumora --sensors [PID]        print sensor readings; FPS for PID (game FPS needs admin)
+lumora --clip-test [SECS] [hevc] [app:EXE]    record and save a test clip
+
+Diagnostics (read-only unless noted):
 lumora --hid-list [VID]
-lumora --hid-probe [VID PID]   read-only HID descriptor probe
-lumora --smbus-detect [--aux]  read-only SMBus scan (admin)
-lumora --ram-scan              read-only ENE RAM scan (admin)
-lumora --sensors [PID]         print sensor readings; FPS for PID (game FPS needs admin)
+lumora --hid-probe [VID PID]  HID descriptor probe
+lumora --hid-reports VID PID  reports a device declares
+lumora --lamparray [RRGGBB]   list Dynamic Lighting devices; with a colour, light them for 5 s
+lumora --msi-dump             print the board's Mystic Light state
+lumora --msi-restore          restore the board's original lighting backup (writes)
+lumora --smbus-detect [--aux] SMBus scan (admin)
+lumora --smbus-map            map both chipset SMBus ports (admin)
+lumora --ram-id               identify the RAM's RGB kit from its SPD (admin)
+lumora --ram-kit auto|viper-steel|none   choose the RAM lighting controller
+lumora --ram-scan             ENE RAM scan (admin)
+lumora --fan-test FAN DUTY    hold one fan at a duty for 10 s, then hand it back (admin, writes)
+lumora --shots DIR            save a screenshot of every tab
 ```
 
 ## Third-party
 
-`assets/pawnio/SmbusPIIX4.bin` is from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
+- `assets/pawnio/SmbusPIIX4.bin` is from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
+- `assets/fonts/` holds the Barlow fonts, SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
