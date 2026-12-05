@@ -46,6 +46,8 @@ pub struct Config {
     pub game_profiles: Vec<GameProfile>,
     /// Instant replay and recording.
     pub clips: crate::clips_types::ClipsConfig,
+    /// Lumora Deck (phone button deck).
+    pub deck: lumora_deck::control::DeckSettings,
 }
 
 /// Settings for one game. `None` means "use the normal setting".
@@ -140,6 +142,7 @@ impl Default for Config {
             key_colors: Default::default(),
             game_profiles: Vec::new(),
             clips: Default::default(),
+            deck: Default::default(),
         }
     }
 }

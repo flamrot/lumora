@@ -129,6 +129,7 @@ pub fn quit(shared: &Handle) -> ! {
     crate::power::shutdown();
     crate::clips::shutdown(std::time::Duration::from_secs(5));
     crate::worker::shutdown(std::time::Duration::from_secs(3));
+    crate::deck_sup::shutdown();
     crate::devices::lamparray::release_all();
     crate::devices::smbus_boards::release_all();
     if !crate::fans::shutdown() {
@@ -376,6 +377,7 @@ fn listen_for_quit(shared: Handle) {
             crate::power::shutdown();
             crate::clips::shutdown(std::time::Duration::from_secs(5));
             crate::worker::shutdown(std::time::Duration::from_secs(3));
+            crate::deck_sup::shutdown();
             crate::devices::lamparray::release_all();
             crate::devices::smbus_boards::release_all();
             crate::overlay::shutdown();

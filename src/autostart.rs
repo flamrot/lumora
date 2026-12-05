@@ -20,7 +20,7 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Absolute path of a tool in System32.
-fn system_tool(name: &str) -> PathBuf {
+pub(crate) fn system_tool(name: &str) -> PathBuf {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 260];
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -28,7 +28,7 @@ fn system_tool(name: &str) -> PathBuf {
     PathBuf::from(dir).join(name)
 }
 
-fn hidden(tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+pub fn hidden(tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new(system_tool(tool)).args(args).creation_flags(CREATE_NO_WINDOW).output()
 }
 

@@ -15,6 +15,9 @@ mod autostart;
 mod clips;
 mod clips_types;
 mod config;
+mod deck_sup;
+#[cfg_attr(not(windows), path = "platform/unix/deck_unelevated.rs")]
+mod deck_unelevated;
 mod devices;
 mod effects;
 mod fan_types;
@@ -166,6 +169,11 @@ fn watch_for_session_end() {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The deck host is its own un-elevated process: nothing of the normal
+    // startup (config, single instance, logging) may run for it.
+    if args.first().map(String::as_str) == Some("--deck-host") {
+        std::process::exit(lumora_deck::host_main(&args[1..]));
+    }
 
     // No console of our own; reuse the terminal's so command-line helpers
     // can still print.
@@ -969,6 +977,7 @@ fn main() -> anyhow::Result<()> {
     power::shutdown();
     clips::shutdown(std::time::Duration::from_secs(5));
     worker::shutdown(std::time::Duration::from_secs(3));
+    deck_sup::shutdown();
     devices::lamparray::release_all();
     devices::smbus_boards::release_all();
     overlay::shutdown();

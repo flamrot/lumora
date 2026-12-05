@@ -29,6 +29,7 @@ pub fn quit(shared: &Handle) -> ! {
     crate::log::line("quit");
     shared.lock().save_now();
     crate::worker::shutdown(std::time::Duration::from_secs(3));
+    crate::deck_sup::shutdown();
     crate::devices::lamparray::release_all();
     crate::devices::smbus_boards::release_all();
     std::process::exit(0)

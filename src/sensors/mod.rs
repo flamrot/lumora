@@ -42,6 +42,7 @@ pub fn stop_overlay_trace() {
     fps_etw::forbid_new_sessions();
     fps_etw::stop_session(&overlay_session());
     fps_etw::stop_session(&fps_session("Scorebug"));
+    fps_etw::stop_session(&fps_session("Deck"));
 }
 
 /// FPS low/high are computed over this window.

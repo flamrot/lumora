@@ -32,6 +32,7 @@ impl Shared {
         let overlay_before = self.config.overlay;
         let fans_before = self.config.fan_control.clone();
         let clips_before = self.config.clips.clone();
+        let deck_before = self.config.deck.clone();
         let overlay_choices = |c: &Config| -> Vec<(String, Option<bool>)> {
             c.game_profiles.iter().map(|p| (p.exe.clone(), p.overlay)).collect()
         };
@@ -46,6 +47,9 @@ impl Shared {
         }
         if self.config.clips != clips_before {
             crate::clips::apply(&self.config.clips);
+        }
+        if self.config.deck != deck_before {
+            crate::deck_sup::apply(self.config.deck.clone());
         }
         crate::profiles::set(&self.config.game_profiles);
         crate::power::set_game_switch(self.config.performance_while_gaming);
