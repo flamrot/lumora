@@ -36,9 +36,10 @@ export function splitHotkey(keys) {
 
 const keyName = k => k.length === 1 ? k.toUpperCase() : /^f\d+$/.test(k) ? k.toUpperCase()
   : ({ esc: 'Esc', pageup: 'Page Up', pagedown: 'Page Down', printscreen: 'Print Screen', capslock: 'Caps Lock' })[k] || k[0].toUpperCase() + k.slice(1);
-export const modName = (m, platform) => m === 'win' ? (platform === 'linux' ? 'Super' : 'Win') : m[0].toUpperCase() + m.slice(1);
+export const modName = (m, platform) => platform === 'macos' && (m === 'win' || m === 'alt') ? (m === 'win' ? 'Cmd' : 'Option')
+  : m === 'win' ? (platform === 'linux' ? 'Super' : 'Win') : m[0].toUpperCase() + m.slice(1);
 
-// 'ctrl+shift+m' -> 'Ctrl + Shift + M' (Win shown as Super on Linux).
+// 'ctrl+shift+m' -> 'Ctrl + Shift + M' (Win shown as Super on Linux, Cmd on macOS; Alt as Option on macOS).
 export function hotkeyLabel(mods, key, platform) {
   const k = normKey(key);
   return [...MODIFIERS.filter(m => mods.includes(m)).map(m => modName(m, platform)), k ? keyName(k) : (key || '…')].join(' + ');

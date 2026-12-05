@@ -29,7 +29,7 @@ pub fn caps() -> Caps {
         Caps { fans: true, power: true, audio_per_app: true, overlay: true, autostart: true, ram_lighting: true, game_profiles: true, clips: true, deck: true }
     } else {
         // Linux/macOS: start at login works; the rest is planned.
-        Caps { fans: false, power: false, audio_per_app: false, overlay: false, autostart: true, ram_lighting: false, game_profiles: false, clips: false, deck: !cfg!(target_os = "macos") }
+        Caps { fans: false, power: false, audio_per_app: false, overlay: false, autostart: true, ram_lighting: false, game_profiles: false, clips: false, deck: true }
     }
 }
 

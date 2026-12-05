@@ -21,9 +21,13 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn hashed_id(identity: &str) -> String {
+    format!("app_{}", &hex(&Sha256::digest(identity.as_bytes()))[..24])
+}
+
 /// `"app_"` + 24 hex of sha256 of the stable identity (the desktop file id).
 pub fn app_id(desktop_id: &str) -> String {
-    format!("app_{}", &hex(&Sha256::digest(format!("linux:{desktop_id}").as_bytes()))[..24])
+    hashed_id(&format!("linux:{desktop_id}"))
 }
 
 // ---- hotkeys ----
@@ -544,6 +548,206 @@ pub fn parse_pictures_dir(out: &str, home: &str) -> Option<PathBuf> {
     (t.starts_with('/') && t.trim_end_matches('/') != home.trim_end_matches('/') && !t.chars().any(char::is_control)).then(|| PathBuf::from(t))
 }
 
+// ---- macOS ----
+// Every tool by absolute path, so $PATH cannot swap one in.
+
+pub const MAC_OPEN: &str = "/usr/bin/open";
+pub const MAC_OSASCRIPT: &str = "/usr/bin/osascript";
+pub const MAC_PLUTIL: &str = "/usr/bin/plutil";
+pub const MAC_SIPS: &str = "/usr/bin/sips";
+pub const MAC_ROUTE: &str = "/sbin/route";
+pub const MAC_TEXT_MAX: usize = 500;
+pub const MAC_INPUT_HINT: &str = "macOS asks once for Accessibility permission: System Settings > Privacy & Security > Accessibility, turn on Lumora.";
+pub const MAC_AUTOMATION_HINT: &str = "System Settings > Privacy & Security > Automation: allow Lumora to control System Events.";
+/// Seconds a macOS tool may run: inside the 5 s action deadline of the websocket layer.
+pub const MAC_TOOL_SECS: u64 = 4;
+/// Entries taken from one Applications folder, counted after the `.app` filter.
+pub const MAC_DIR_CAP: usize = 5000;
+
+/// macOS virtual key codes (kVK_*, US layout positions). No code exists for Print Screen, Pause, Insert or F21-F24
+/// (114, where Insert sits on a PC keyboard, is Help, so Insert is refused rather than pressing Help).
+pub fn mac_key_code(k: &str) -> Option<u16> {
+    Some(match k {
+        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7, "c" => 8, "v" => 9,
+        "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15, "y" => 16, "t" => 17,
+        "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22, "5" => 23, "=" => 24, "9" => 25, "7" => 26,
+        "-" => 27, "8" => 28, "0" => 29, "]" => 30, "o" => 31, "u" => 32, "[" => 33, "i" => 34, "p" => 35,
+        "enter" => 36, "l" => 37, "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42, "," => 43,
+        "/" => 44, "n" => 45, "m" => 46, "." => 47, "tab" => 48, "space" => 49, "`" => 50,
+        "backspace" => 51, "esc" => 53, "capslock" => 57,
+        "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97, "f7" => 98, "f8" => 100,
+        "f9" => 101, "f10" => 109, "f11" => 103, "f12" => 111, "f13" => 105, "f14" => 107, "f15" => 113,
+        "f16" => 106, "f17" => 64, "f18" => 79, "f19" => 80, "f20" => 90,
+        "home" => 115, "pageup" => 116, "delete" => 117, "end" => 119, "pagedown" => 121,
+        "left" => 123, "right" => 124, "down" => 125, "up" => 126,
+        _ => return None,
+    })
+}
+
+fn mac_modifier(k: &str) -> Option<&'static str> {
+    Some(match k {
+        "ctrl" => "control down",
+        "alt" => "option down",
+        "shift" => "shift down",
+        "win" => "command down",
+        _ => return None,
+    })
+}
+
+/// `["win","shift","4"]` -> a System Events `key code 21 using {command down, shift down}` line,
+/// built only from numbers and fixed words. Modifiers only before the last element.
+pub fn mac_hotkey_script(keys: &[String]) -> Result<String, ActionError> {
+    let Some((key, mods)) = keys.split_last() else { return Err(ActionError::new("invalid", "No keys to press.")) };
+    let code = mac_key_code(key).ok_or_else(|| bad_key(key))?;
+    let mods = mods.iter().map(|m| mac_modifier(m).ok_or_else(|| bad_key(m))).collect::<Result<Vec<_>, _>>()?;
+    let using = if mods.is_empty() { String::new() } else { format!(" using {{{}}}", mods.join(", ")) };
+    Ok(format!("tell application \"System Events\" to key code {code}{using}"))
+}
+
+/// Control-Command-Q, the system's own lock shortcut.
+pub const MAC_LOCK_SCRIPT: &str = "tell application \"System Events\" to key code 12 using {control down, command down}";
+
+/// One `-e` per line of a fixed script.
+pub fn osascript_args(lines: &[&str]) -> Vec<String> {
+    lines.iter().flat_map(|l| ["-e".to_string(), l.to_string()]).collect()
+}
+
+/// The text travels as an argument, never inside the script; `--` keeps a leading dash from reading as an option.
+pub fn mac_type_args(text: &str) -> Vec<String> {
+    let mut a = osascript_args(&["on run argv", "tell application \"System Events\" to keystroke (item 1 of argv)", "end run"]);
+    a.extend(["--".to_string(), text.to_string()]);
+    a
+}
+
+/// The same rules as the Windows adapter: tab and newline are typed, other control characters are refused.
+pub fn mac_text_check(text: &str) -> Result<(), ActionError> {
+    if text.encode_utf16().count() > MAC_TEXT_MAX {
+        return Err(ActionError::new("invalid", format!("Text is longer than {MAC_TEXT_MAX} characters.")));
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err(ActionError::new("invalid", "The text contains a control character that cannot be typed."));
+    }
+    // System Events `keystroke` is unreliable outside ASCII.
+    if !text.is_ascii() {
+        return Err(ActionError::new("invalid", "Only plain ASCII text can be typed on macOS for now."));
+    }
+    Ok(())
+}
+
+/// Fixed AppleScript for the volume keys, clamped to 0..=100 in 5% steps like Linux.
+pub fn mac_volume_script(key: MediaKey) -> Option<&'static [&'static str]> {
+    Some(match key {
+        MediaKey::VolUp => &["set v to (output volume of (get volume settings)) + 5", "if v > 100 then set v to 100", "set volume output volume v"],
+        MediaKey::VolDown => &["set v to (output volume of (get volume settings)) - 5", "if v < 0 then set v to 0", "set volume output volume v"],
+        MediaKey::Mute => &["set volume output muted (not (output muted of (get volume settings)))"],
+        _ => return None,
+    })
+}
+
+/// A failed System Events call. "not allowed" (1002) is Accessibility, -1743 is Automation consent.
+/// The codes are looked for in the whole stderr, before it is cut short for the message.
+pub fn mac_input_error(stderr: &str) -> ActionError {
+    let denied = ActionError::new("permission", "macOS did not allow Lumora to control the keyboard.");
+    if stderr.contains("-1743") {
+        return denied.hint(MAC_AUTOMATION_HINT);
+    }
+    if stderr.contains("not allowed") || stderr.contains("1002") {
+        return denied.hint(MAC_INPUT_HINT);
+    }
+    let msg: String = stderr.trim().chars().take(200).collect();
+    ActionError::failed(if msg.is_empty() { "osascript failed.".to_string() } else { format!("osascript failed: {msg}") }).hint(MAC_INPUT_HINT)
+}
+
+pub fn mac_capabilities(exists: &dyn Fn(&str) -> bool) -> Capabilities {
+    let need = |tool: &str| {
+        if exists(tool) { Cap::yes() } else { Cap::no(format!("{}-missing", tool.rsplit('/').next().unwrap_or(tool)), format!("{tool} is part of macOS but was not found.")) }
+    };
+    // Available, but macOS asks for permission the first time; the hint travels with the capability.
+    let input = || if exists(MAC_OSASCRIPT) { Cap { ok: true, reason: None, hint: Some(MAC_INPUT_HINT.into()) } } else { need(MAC_OSASCRIPT) };
+    Capabilities { app: need(MAC_OPEN), url: need(MAC_OPEN), hotkey: input(), text: input(), media: need(MAC_OSASCRIPT), system: input() }
+}
+
+/// Folders searched for `.app` bundles, one level deep, highest priority first.
+pub fn mac_app_dirs(home: &std::path::Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities"].iter().map(PathBuf::from).collect();
+    v.push(home.join("Applications"));
+    v
+}
+
+/// A bundle path this adapter could have produced.
+pub fn mac_bundle_ok(p: &str) -> bool {
+    p.starts_with('/') && p.ends_with(".app") && p.len() > 5 && !p.contains(['\0', '\n', '\r']) && !p.split('/').any(|c| c == "..")
+}
+
+/// Approved app roots before canonicalizing. Safari lives in a cryptex on macOS 13+:
+/// `/Applications/Safari.app` resolves to `/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app`.
+pub fn mac_app_roots(home: &std::path::Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = ["/Applications", "/System/Applications", "/System/Volumes/Preboot/Cryptexes/App/System/Applications"].iter().map(PathBuf::from).collect();
+    v.push(home.join("Applications"));
+    v
+}
+
+/// `path` lies strictly below `root`, compared by whole components; both must already be canonical.
+pub fn mac_inside(path: &std::path::Path, root: &std::path::Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+/// A canonical bundle path: named `*.app` and strictly below one of the canonical roots.
+pub fn mac_bundle_within(canon: &std::path::Path, roots: &[PathBuf]) -> bool {
+    let named = canon.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() > 4 && n.ends_with(".app"));
+    named && roots.iter().any(|r| mac_inside(canon, r))
+}
+
+/// Visible `*.app` names out of a folder listing, capped; runs before any metadata call so plain files cannot use up the cap.
+pub fn mac_app_names(names: impl Iterator<Item = String>) -> impl Iterator<Item = String> {
+    names.filter(|n| n.len() > 4 && n.ends_with(".app") && !n.starts_with('.')).take(MAC_DIR_CAP)
+}
+
+/// (folder, entry name, is a directory) from a listing -> the catalog: `.app` folders only,
+/// hidden entries skipped, sorted by name, the first folder winning a duplicate name.
+pub fn mac_catalog(listing: &[(String, String, bool)]) -> Vec<AppEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (dir, name, is_dir) in listing {
+        let Some(stem) = name.strip_suffix(".app").filter(|s| *is_dir && !s.is_empty() && !name.starts_with('.')) else { continue };
+        let path = format!("{}/{name}", dir.trim_end_matches('/'));
+        if !mac_bundle_ok(&path) || name.contains('/') || !seen.insert(stem.to_lowercase()) {
+            continue;
+        }
+        out.push(AppEntry { app_id: hashed_id(&format!("macos:{path}")), name: stem.to_string(), launch: path.clone(), icon: path });
+    }
+    out.sort_by_cached_key(|a| a.name.to_lowercase());
+    out
+}
+
+/// `-o -` sends the value to stdout; without it plutil may rewrite the bundle's own Info.plist.
+pub fn plutil_icon_args(plist: &str) -> Vec<String> {
+    ["-extract", "CFBundleIconFile", "raw", "-o", "-", plist].map(String::from).to_vec()
+}
+
+/// The CFBundleIconFile value -> a file name inside Contents/Resources (`.icns` added when there is no extension).
+pub fn mac_icon_file(value: &str) -> Option<String> {
+    let v = value.trim();
+    if v.is_empty() || v.contains(['/', '\\', '\0']) || v.starts_with('.') {
+        return None;
+    }
+    Some(if std::path::Path::new(v).extension().is_some() { v.to_string() } else { format!("{v}.icns") })
+}
+
+pub fn sips_args(icns: &str, size: u32, out: &str) -> Vec<String> {
+    let s = size.to_string();
+    ["-s", "format", "png", "-z", &s, &s, icns, "--out", out].map(String::from).to_vec()
+}
+
+pub fn route_default_args() -> Vec<String> {
+    ["-n", "get", "default"].map(String::from).to_vec()
+}
+
+/// `route -n get default` -> the `interface:` line's value.
+pub fn parse_route_get_iface(out: &str) -> Option<String> {
+    out.lines().find_map(|l| l.trim().strip_prefix("interface:")).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,5 +1003,160 @@ mod tests {
         assert_eq!(parse_pictures_dir("/home/me/\n", "/home/me"), None);
         assert_eq!(parse_pictures_dir("relative", "/home/me"), None);
         assert_eq!(parse_pictures_dir("", "/home/me"), None);
+    }
+
+    #[test]
+    fn mac_key_codes_match_the_reference_table() {
+        // Written out from Carbon's Events.h (kVK_*), not from mac_key_code; None = no macOS key.
+        let table: &[(&str, Option<u16>)] = &[
+            ("a", Some(0)), ("b", Some(11)), ("c", Some(8)), ("d", Some(2)), ("e", Some(14)), ("f", Some(3)), ("g", Some(5)),
+            ("h", Some(4)), ("i", Some(34)), ("j", Some(38)), ("k", Some(40)), ("l", Some(37)), ("m", Some(46)), ("n", Some(45)),
+            ("o", Some(31)), ("p", Some(35)), ("q", Some(12)), ("r", Some(15)), ("s", Some(1)), ("t", Some(17)), ("u", Some(32)),
+            ("v", Some(9)), ("w", Some(13)), ("x", Some(7)), ("y", Some(16)), ("z", Some(6)),
+            ("0", Some(29)), ("1", Some(18)), ("2", Some(19)), ("3", Some(20)), ("4", Some(21)), ("5", Some(23)), ("6", Some(22)),
+            ("7", Some(26)), ("8", Some(28)), ("9", Some(25)),
+            ("f1", Some(122)), ("f2", Some(120)), ("f3", Some(99)), ("f4", Some(118)), ("f5", Some(96)), ("f6", Some(97)),
+            ("f7", Some(98)), ("f8", Some(100)), ("f9", Some(101)), ("f10", Some(109)), ("f11", Some(103)), ("f12", Some(111)),
+            ("f13", Some(105)), ("f14", Some(107)), ("f15", Some(113)), ("f16", Some(106)), ("f17", Some(64)), ("f18", Some(79)),
+            ("f19", Some(80)), ("f20", Some(90)), ("f21", None), ("f22", None), ("f23", None), ("f24", None),
+            ("space", Some(49)), ("enter", Some(36)), ("tab", Some(48)), ("esc", Some(53)), ("backspace", Some(51)),
+            ("delete", Some(117)), ("insert", None), ("home", Some(115)), ("end", Some(119)), ("pageup", Some(116)),
+            ("pagedown", Some(121)), ("up", Some(126)), ("down", Some(125)), ("left", Some(123)), ("right", Some(124)),
+            ("printscreen", None), ("pause", None), ("capslock", Some(57)),
+            ("-", Some(27)), ("=", Some(24)), ("[", Some(33)), ("]", Some(30)), ("\\", Some(42)), (";", Some(41)),
+            ("'", Some(39)), (",", Some(43)), (".", Some(47)), ("/", Some(44)), ("`", Some(50)),
+        ];
+        let (mods, keys) = keys_json();
+        assert_eq!(table.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>(), keys, "the table covers the vocabulary in order");
+        for &(k, want) in table {
+            assert_eq!(mac_key_code(k), want, "{k}");
+        }
+        assert_eq!(mac_hotkey_script(&s(&["insert"])).unwrap_err().message, "Unsupported key \"insert\".");
+        for m in &mods {
+            assert!(mac_hotkey_script(&[m.clone(), "a".into()]).is_ok(), "{m}");
+        }
+    }
+
+    #[test]
+    fn mac_hotkey_scripts_are_exact_and_only_numbers_and_fixed_words() {
+        let sc = |k: &[&str]| mac_hotkey_script(&s(k));
+        assert_eq!(sc(&["f13"]).unwrap(), "tell application \"System Events\" to key code 105");
+        assert_eq!(sc(&["win", "shift", "4"]).unwrap(), "tell application \"System Events\" to key code 21 using {command down, shift down}");
+        assert_eq!(sc(&["ctrl", "alt", "f14"]).unwrap(), "tell application \"System Events\" to key code 107 using {control down, option down}");
+        assert_eq!(sc(&["ctrl", "win", "q"]).unwrap(), MAC_LOCK_SCRIPT);
+        // Same error as the Linux path for an unknown key; a modifier as the key or a key as a modifier is unknown too.
+        assert_eq!(sc(&["ctrl", "nope"]).unwrap_err().message, xdotool_combo(&s(&["ctrl", "nope"])).unwrap_err().message);
+        assert_eq!(sc(&["f24"]).unwrap_err().code, "failed");
+        assert!(sc(&["ctrl"]).is_err() && sc(&["a", "b"]).is_err() && sc(&[]).is_err());
+        // Whatever the input, the script holds nothing but fixed words, digits and punctuation from the template.
+        let (mods, keys) = keys_json();
+        let allowed = ["tell", "application", "\"System", "Events\"", "to", "key", "code", "using", "control", "option", "shift", "command", "down"];
+        for k in &keys {
+            let Ok(line) = mac_hotkey_script(&[mods.clone(), vec![k.clone()]].concat()) else { continue };
+            for w in line.split([' ', '{', '}', ',']).filter(|w| !w.is_empty()) {
+                assert!(allowed.contains(&w) || w.bytes().all(|b| b.is_ascii_digit()), "{w:?} in {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn mac_text_volume_and_capabilities() {
+        assert_eq!(
+            mac_type_args("-rf \"x\" & y"),
+            ["-e", "on run argv", "-e", "tell application \"System Events\" to keystroke (item 1 of argv)", "-e", "end run", "--", "-rf \"x\" & y"]
+        );
+        assert!(mac_text_check("Hello\tworld\n~").is_ok());
+        let accent = mac_text_check("Hello café").unwrap_err();
+        assert_eq!((accent.code, accent.message.as_str()), ("invalid", "Only plain ASCII text can be typed on macOS for now."));
+        assert!(mac_text_check("\u{1F600}").is_err());
+        assert_eq!(mac_text_check("bell\x07").unwrap_err().code, "invalid");
+        assert!(mac_text_check("a\u{85}b").is_err());
+        assert!(mac_text_check(&"x".repeat(500)).is_ok() && mac_text_check(&"x".repeat(501)).is_err());
+        assert_eq!(osascript_args(mac_volume_script(MediaKey::Mute).unwrap()), ["-e", "set volume output muted (not (output muted of (get volume settings)))"]);
+        assert_eq!(mac_volume_script(MediaKey::VolUp).unwrap()[1], "if v > 100 then set v to 100");
+        assert!(mac_volume_script(MediaKey::PlayPause).is_none());
+        let all = mac_capabilities(&|_| true);
+        assert!(all.app.ok && all.hotkey.ok && all.system.ok && all.media.ok);
+        assert!(all.text.hint.as_deref().unwrap().contains("Accessibility"));
+        let none = mac_capabilities(&|_| false);
+        assert_eq!(none.url.reason.as_deref(), Some("open-missing"));
+        assert_eq!(none.text.reason.as_deref(), Some("osascript-missing"));
+        assert!(!none.media.ok && !none.system.ok);
+        let denied = mac_input_error("execution error: System Events got an error: osascript is not allowed to send keystrokes. (1002)\n");
+        assert_eq!((denied.code, denied.hint.as_deref()), ("permission", Some(MAC_INPUT_HINT)));
+        let consent = mac_input_error("Not authorized to send Apple events to System Events. (-1743)");
+        assert_eq!((consent.code, consent.hint.as_deref()), ("permission", Some(MAC_AUTOMATION_HINT)));
+        // The code is found even past the 200 characters kept for the message.
+        let long = mac_input_error(&format!("{} (-1743)", "x".repeat(300)));
+        assert_eq!((long.code, long.hint.as_deref()), ("permission", Some(MAC_AUTOMATION_HINT)));
+        let long = mac_input_error(&format!("{} (1002)", "x".repeat(300)));
+        assert_eq!((long.code, long.hint.as_deref()), ("permission", Some(MAC_INPUT_HINT)));
+        assert_eq!(mac_input_error("boom").message, "osascript failed: boom");
+    }
+
+    #[test]
+    fn mac_bundles_discovery_and_icons() {
+        assert!(mac_bundle_ok("/Applications/Safari.app") && mac_bundle_ok("/Users/me/Applications/My App.app"));
+        for bad in ["Safari.app", "/Applications/Safari", "/.app", "/Applications/../x.app", "/A/x\n.app", "/A/x\0.app", "-a.app"] {
+            assert!(!mac_bundle_ok(bad), "{bad:?}");
+        }
+        let l = |d: &str, n: &str, dir: bool| (d.to_string(), n.to_string(), dir);
+        let listing = [
+            l("/Applications", "Zed.app", true),
+            l("/Applications", "Safari.app", true),
+            l("/Applications", "notes.txt", false),
+            l("/Applications", "Fake.app", false),
+            l("/Applications", ".Hidden.app", true),
+            l("/Applications", ".app", true),
+            l("/Applications", "Utilities", true),
+            l("/System/Applications", "Safari.app", true),
+            l("/Users/me/Applications/", "Mine.app", true),
+        ];
+        let apps = mac_catalog(&listing);
+        assert_eq!(apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Mine", "Safari", "Zed"]);
+        assert_eq!(apps[1].launch, "/Applications/Safari.app", "the first folder wins a duplicate");
+        assert_eq!(apps[0].launch, "/Users/me/Applications/Mine.app");
+        assert_eq!(apps[0].icon, apps[0].launch);
+        assert!(apps.iter().all(|a| a.app_id.len() == 28 && a.app_id.starts_with("app_")));
+        assert_eq!(mac_catalog(&listing)[2].app_id, apps[2].app_id, "ids are stable");
+        assert_ne!(apps[2].app_id, app_id("/Applications/Zed.app"), "not the Linux id space");
+        assert_eq!(apps[1].app_id, "app_e6cb208375a4d7c2253e1960", "Safari's id is pinned");
+        assert_eq!(mac_app_dirs(std::path::Path::new("/Users/me")).last().unwrap(), &PathBuf::from("/Users/me/Applications"));
+        assert_eq!(mac_icon_file("AppIcon\n").as_deref(), Some("AppIcon.icns"));
+        assert_eq!(mac_icon_file("Safari.icns").as_deref(), Some("Safari.icns"));
+        for bad in ["", "  \n", "../x", "a/b", ".icns"] {
+            assert_eq!(mac_icon_file(bad), None, "{bad:?}");
+        }
+        assert_eq!(plutil_icon_args("/A.app/Contents/Info.plist"), ["-extract", "CFBundleIconFile", "raw", "-o", "-", "/A.app/Contents/Info.plist"]);
+        assert_eq!(sips_args("/A.app/Contents/Resources/A.icns", 128, "/tmp/i.png"), ["-s", "format", "png", "-z", "128", "128", "/A.app/Contents/Resources/A.icns", "--out", "/tmp/i.png"]);
+    }
+
+    #[test]
+    fn mac_bundle_roots_and_app_name_filter() {
+        let p = |x: &str| PathBuf::from(x);
+        let roots = mac_app_roots(&p("/Users/me"));
+        assert!(roots.contains(&p("/System/Volumes/Preboot/Cryptexes/App/System/Applications")) && roots.contains(&p("/Users/me/Applications")));
+        for ok in ["/Applications/Zed.app", "/System/Applications/Utilities/Terminal.app", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app", "/Users/me/Applications/My App.app"] {
+            assert!(mac_bundle_within(&p(ok), &roots), "{ok}");
+        }
+        for bad in ["/Applications", "/Applications/.app", "/Applications/Zed", "/ApplicationsX/Zed.app", "/tmp/Zed.app", "/Users/me/Zed.app", "/Users/other/Applications/Zed.app"] {
+            assert!(!mac_bundle_within(&p(bad), &roots), "{bad}");
+        }
+        assert!(mac_inside(&p("/Applications/Zed.app/Contents/Info.plist"), &p("/Applications/Zed.app")));
+        assert!(!mac_inside(&p("/Applications/Zed.app"), &p("/Applications/Zed.app")));
+        assert!(!mac_inside(&p("/Applications/Zed.apps/x"), &p("/Applications/Zed.app")));
+        assert!(!mac_inside(&p("/etc/passwd"), &p("/Applications/Zed.app")));
+        let names = (0..5000).map(|i| format!("file{i}.txt")).chain(["Zed.app", ".Hidden.app", ".app", "notes"].map(String::from));
+        assert_eq!(mac_app_names(names).collect::<Vec<_>>(), ["Zed.app"]);
+        assert_eq!(mac_app_names((0..6000).map(|i| format!("A{i}.app"))).count(), MAC_DIR_CAP);
+    }
+
+    #[test]
+    fn mac_default_route() {
+        let out = "   route to: default\ndestination: default\n       mask: default\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING>\n";
+        assert_eq!(parse_route_get_iface(out).as_deref(), Some("en0"));
+        assert_eq!(parse_route_get_iface("route: writing to routing socket: not in table\n"), None);
+        assert_eq!(parse_route_get_iface("  interface: \n"), None);
+        assert_eq!(route_default_args(), ["-n", "get", "default"]);
     }
 }

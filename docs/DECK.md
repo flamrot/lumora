@@ -64,7 +64,7 @@ deck/
   src/photos.rs           services Photos: impl PhotoIndex
   src/weather.rs          services OpenMeteo: impl WeatherSource (spawns curl)
   src/platform/windows.rs windows  WindowsAdapter: impl Adapter
-  src/platform/unix.rs    unix     UnixAdapter: impl Adapter (Linux tools; macOS reports unavailable)
+  src/platform/unix.rs    unix     UnixAdapter: impl Adapter (Linux tools; macOS built-in tools)
   src/unix_tools.rs       unix     pure helpers for unix.rs (argv builders, .desktop parsing); compiled on every OS so tests run on Windows
   web/                    client   the phone web client (plain HTML/CSS/JS, no build step)
   web-test/               client   node --test for web/layout.js and web/logic.js
@@ -168,7 +168,7 @@ Protocol additions for Lumora:
 - `photos.rs`: `Photos::new(dir: PathBuf, secret: [u8; 32])`. Port `agent/photos.js`: extensions jpg jpeg png webp gif avif (+ heic on request), sub-folders to depth 4, at most 5000 files, rescan at most every 30 s, symlinks not followed, and `open` re-checks that the canonical path is inside the canonical folder at call time.
 - `weather.rs`: `OpenMeteo::new(cache_dir: PathBuf)`. Port `agent/weather.js` (same output JSON, see "Weather" in DECK_NODE_CONTRACTS.md), but fetch by spawning `curl` (on Windows the one in System32, by absolute path, no window): `curl --silent --fail --max-time 8 --proto =https --get --data-urlencode name=<city> ... <fixed https URL>`. The city is only ever the value of a `--data-urlencode name=` argument. Parsing is a pure function with tests; the spawn is behind a small function a test can replace.
 - `platform/windows.rs`: port `agent/platform/windows.js` + `helper.ps1` to direct Win32/COM calls. Apps: enumerate `shell:AppsFolder` (name + parsing name; this covers Start Menu shortcuts and Store apps), filter the same junk the PowerShell helper filters, launch with `ShellExecuteExW` on `shell:AppsFolder\<parsing name>`. Icons: `IShellItemImageFactory` -> PNG. Keys: `SendInput` with virtual keys (the VK table from windows.js, extended-key flags included) and Unicode packets for text. Media and volume: virtual media keys. Lock: `LockWorkStation`. URL: re-check http(s), then `ShellExecuteW`. Network: the default-route IPv4 interface, OK only when Windows calls its network Private or Domain; the reason/hint sentences from windows.js. Pure, tested parts: the VK table and key-sequence builder, the junk-name filter, app id hashing, the prefix-length maths.
-- `platform/unix.rs`: port `agent/platform/linux.js` (argv tools only: `gio launch`, `xdg-open`, `playerctl`/`busctl`, `wpctl`/`pactl`, `xdotool` on X11, `ydotool` on Wayland, `loginctl`; `.desktop` discovery and icon lookup; capability detection with reasons and hints). On macOS every capability reports unavailable ("Not supported on macOS yet.") and discovery returns an empty list. Pure, tested parts as in `test/linux.test.js`.
+- `platform/unix.rs`: port `agent/platform/linux.js` (argv tools only: `gio launch`, `xdg-open`, `playerctl`/`busctl`, `wpctl`/`pactl`, `xdotool` on X11, `ydotool` on Wayland, `loginctl`; `.desktop` discovery and icon lookup; capability detection with reasons and hints). macOS: see the macOS (2026-12-05) section. Pure, tested parts as in `test/linux.test.js`.
 
 ## Supervisor contract (main crate, `src/deck_sup.rs`)
 
@@ -390,3 +390,159 @@ for Main): the host keeps no device-to-deck mapping and there is no new
 message. A device whose deck was deleted falls back to Main. Decks are made,
 renamed and deleted from the Settings sheet and saved like any config edit.
 
+
+## One-click setup (2026-12-05)
+
+Windows only (`src/deck_setup.rs`, Status card in `src/ui/deck.rs`). When Deck is
+on and the firewall rule is missing (`Firewall::NeedsRule`) or the host is blocked
+because Windows calls the network Public, the Status card shows "Deck needs
+one-time setup.", one muted line naming only what is needed, a "Set up Deck"
+button and a low-emphasis "Show the command" link (today's netsh command with
+Copy, and the manual Settings steps with `>` for the arrows the font lacks).
+
+- One click, one process: Windows PowerShell by absolute System32 path,
+  `-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "<script>"`. The
+  script is built only from the System32 netsh path, the rule
+  `firewall_add_args` makes (delete, then add; exit 2 if the add fails) and an
+  interface index: `Get-NetConnectionProfile -InterfaceIndex <n> | Where-Object
+  NetworkCategory -eq 'Public' | Set-NetConnectionProfile -NetworkCategory
+  Private`. Every value is a PowerShell single-quoted literal (`ps_quote`); a
+  script holding a `"` is refused. No interface name, SSID or other outside
+  text goes in.
+- Not elevated: one UAC prompt (`ShellExecuteExW` "runas", hidden, waited on,
+  exit code read). Cancelled: "Setup was cancelled." and the button stays. Any
+  other failure: one sentence, the manual command stays available. Elevated
+  (installed, Start with Windows): the rule is already added, so only the
+  network part runs, directly, without a prompt.
+- Interface: `GetBestInterface(8.8.8.8)`, the same call the host's
+  `default_route` uses, so it is the network Deck serves on. Only its Public
+  profiles change; Domain and Private are never touched, no other firewall
+  profile is enabled and the rule keeps profile=private, remoteip=localsubnet,
+  this exe and the port.
+- Runs on a short-lived thread ("Setting up..." with the button disabled), then
+  `deck_sup::recheck()` re-reads the firewall and restarts a blocked host so it
+  checks the network at once instead of within 30 s.
+- Only the Deck tab's button calls `deck_setup::start`; no control-channel
+  message (`FromHost::Status`, `FromHost::Run`) can reach it or `recheck`.
+  shortcut: the Public block is recognised by the host's reason sentence (no
+  reason code in `HostStatus`); a host that lies can only make the button
+  appear, and the script still changes nothing unless the profile is Public.
+
+Review (Codex Sol): fixed six findings. The elevated script pins
+`$env:PSModulePath` to `$PSHOME\Modules` and calls the NetConnection cmdlets
+module-qualified, so no module from the user-writable folder can load elevated;
+`run_elevated` waits at most two minutes for the setup helper (WAIT_TIMEOUT or
+a failed GetExitCodeProcess shows "Setup did not finish..."; the already
+elevated path has no limit yet); a cancelled UAC prompt or a helper that never
+started no longer triggers a recheck, and the outcome message stays in the
+Deck tab while the host shows Starting; a port still being edited is committed
+before the click starts the setup, so the rule names the saved port; netsh
+output is decoded from the OEM code page, so an install path like
+C:\Users\José\... is matched and the button goes away; the tests now assert the
+Public-only filter directly. Not taken: the setup looks up the default-route
+interface again at click time, so a VPN that takes over the route within the
+host's 30 s sample, or a Wi-Fi switch while the UAC prompt is open, can get its
+Public profile marked Private (the card says home network only; upgrade by
+carrying the profile name through elevation); the tab row can overflow at 200%
+zoom in a 420-point window.
+
+Field finding (2026-12-05, first real run): the rule the script added in the same second as
+the Public to Private switch was stored but never enforced; netsh could neither see nor delete
+it, and every later add of the same rule failed with 0x6 or 0x8032000a while it existed.
+Removing the rules with Remove-NetFirewallRule cleared it. The script now adds the rule before
+the network change, removes old rules with NetSecurity\Remove-NetFirewallRule, and retries a
+failed add once after 2 s. The cause is inferred from the firewall log, not reproduced. An
+elevated Lumora still adds its rule with netsh delete/add only.
+
+
+## Linux setup (2026-12-05)
+
+The same card and button on Linux (`deck_sup::linux_*`, `deck_setup::run`). Not yet run on a
+real Linux machine: only the pure logic is tested (on Windows) and the Linux build is
+type-checked.
+
+- Detection, without root, on the supervisor thread (5 s limit per probe). Tools are looked up
+  only in /usr/bin, /usr/sbin, /bin, /sbin, never $PATH. firewalld: `firewall-cmd --state`
+  prints `running`, then `firewall-cmd --query-port=<port>/tcp` exit 0 means allowed. Else
+  ufw: /etc/ufw/ufw.conf has `ENABLED=yes` (shell syntax: no spaces around `=`, last line
+  wins). ufw's rules need root to read, so it counts as allowed when the config's
+  `deck_firewall_port` equals the Deck port. Neither (or macOS): nothing is shown.
+- The button: one polkit prompt, `pkexec <sh> -c '<script>'`, the script built only from the
+  tool's absolute path and the port. firewalld: `--permanent --add-port=N/tcp` and
+  `--add-port=N/tcp`. ufw: `allow from <range> to any port N proto tcp` for 10.0.0.0/8,
+  172.16.0.0/12 and 192.168.0.0/16. Two minutes, then the child is killed. Exit 0: done (ufw
+  also saves `deck_firewall_port`), then `recheck`. 126 (dialog dismissed): "Setup was
+  cancelled.". 127, no pkexec, a timeout or anything else: "Setup did not finish...". A root
+  Lumora runs nothing. "Show the command" gives the same commands with `sudo`, under "In a
+  terminal:".
+- shortcut: the remembered ufw port. If the ufw rules are deleted by hand the button does not
+  come back; `sudo ufw status` shows them.
+- Not handled: systems with only iptables/nftables rules (nothing is shown); firewalld opens the
+  port to every source (upgrade: a rich rule with the home ranges); firewalld zones other than
+  the default one.
+
+Review (Codex Sol): `deck_setup::start` refuses a port below 1024 (the tab's own minimum) with
+"Setup did not finish..." and runs nothing; the Windows script removes only the 'Lumora Deck'
+rules whose program is this exe (Get-NetFirewallRule | Where-Object on
+Get-NetFirewallApplicationFilter), so another Lumora copy keeps its rule; an elevated Lumora
+leaves a matching rule alone instead of deleting and re-adding it on every check, so the
+recheck right after setup adds nothing in the second after the profile switch; the port field
+and the Deck toggle are disabled while the setup runs; Linux runs no probes while Deck is off,
+and a firewalld `--query-port` that could not run or timed out shows nothing (Unknown) instead
+of the button, while an answer of no still shows it; `ENABLED=yes # comment` in ufw.conf counts
+as on; pkexec 126 and 127 mean the helper never ran, so they keep their messages but skip the
+recheck; the wording test asserts the exact text per platform, so the non-Windows rule text
+cannot say Windows Firewall; no dead-code or unused-import warnings on the Windows or Linux
+builds. Not taken: rules for an old port are left in place when the port changes or Deck is
+turned off (remove with `sudo ufw status numbered` / `firewall-cmd --permanent --remove-port`);
+a root helper that hangs past the 120 s limit may still finish later; probes run on the
+supervisor thread (up to 5 s each, only on start, port change and after setup); a firewalld zone
+that allows the port through a service still shows the button; after running the ufw commands
+by hand the button stays until it is clicked once.
+
+## macOS (2026-12-05)
+
+The host now runs on macOS through `platform/unix.rs` using only tools that ship
+with macOS, each by absolute path and never through a shell: `/usr/bin/open`
+(apps, links), `/usr/bin/osascript` (hotkeys, typing, volume, lock),
+`/usr/bin/plutil` + `/usr/bin/sips` (app icons), `/sbin/route` (default route).
+
+What works: app discovery (`.app` bundles one level deep in /Applications,
+/Applications/Utilities, /System/Applications, /System/Applications/Utilities and
+~/Applications; launched with `open -a <bundle path>`), app icons from the
+bundle's CFBundleIconFile, opening http(s) links, hotkeys through System Events
+`key code` with Cmd/Control/Option/Shift (Win maps to Cmd, Alt to Option; F1-F20
+including the Discord F13/F14 presets), typing text (passed to osascript as an
+argument, never put into the script), volume up/down in 5% steps and mute, and
+lock (Control-Command-Q). The Lumora tiles for lighting work; clips, power,
+overlay and mic are Windows features.
+
+What does not work yet: play/pause, next and previous ("not supported on macOS
+yet"); F21-F24, Print Screen, Pause and Insert; the firewall check (reports
+unknown, and "Set up Deck" has no macOS step).
+
+Permissions the user must grant: Accessibility for Lumora (System Settings >
+Privacy & Security > Accessibility) for hotkeys, typing and lock, and, when macOS
+asks, permission for Lumora to control "System Events" (Automation). If the macOS
+firewall is on, macOS asks once whether Lumora may accept incoming connections.
+
+This code was written and checked on Windows only (pure tests plus
+`cargo check --target aarch64-apple-darwin` on the deck crate). It has never run
+on a Mac. Test it first with `LUMORA_DECK_DRY_RUN=1`: without it tiles press real
+keys, type real text and lock the screen.
+
+
+Review (Codex Sol), macOS: launch and icon lookup share one resolver that
+canonicalizes the bundle and accepts only a `.app` folder below an approved root
+(/Applications, /System/Applications, the Cryptexes path Safari resolves to,
+~/Applications), with Info.plist and the .icns required to be regular files
+inside the bundle; `open` and every `osascript` run are killed after 4 s and
+report a timeout (a long text typed slowly is cut off partway); text with any
+non-ASCII character is refused before anything runs; error -1743 points to the
+Automation setting, the other permission errors to Accessibility; Insert is
+refused (key code 114 is Help); discovery filters `*.app` names before the
+5000-entry cap; the key map is tested against a fixed table and one app id is
+pinned. Not taken: the icon PNG has a predictable name in the per-user temp
+folder; no limit on simultaneous icon conversions; apps with only an
+asset-catalog icon get the fallback icon; the editor still offers Play/pause,
+Next, Previous and F21-F24, which fail on a Mac when pressed.

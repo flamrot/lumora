@@ -1,9 +1,11 @@
-//! `UnixAdapter`: the Linux adapter (macOS reports everything unavailable).
+//! `UnixAdapter`: the Linux and macOS adapter.
 //! A thin layer that spawns desktop tools with `Command` (never a shell) and
-//! reads the XDG folders; every decision it can make without a process lives
-//! in `unix_tools`, where it is tested. Port of `agent/platform/linux.js`.
+//! reads the XDG folders (Linux) or the Applications folders (macOS); every
+//! decision it can make without a process lives in `unix_tools`, where it is
+//! tested. Linux is a port of `agent/platform/linux.js`; macOS uses only tools
+//! that ship with the OS (`open`, `osascript`, `plutil`, `sips`, `route`).
 
-use crate::adapter::{Adapter, AppEntry, Cap, Capabilities, MediaKey, NetworkStatus};
+use crate::adapter::{Adapter, AppEntry, Capabilities, MediaKey, NetworkStatus};
 use crate::errors::{ActionError, ActionResult};
 use crate::unix_tools as t;
 use std::collections::HashSet;
@@ -54,8 +56,72 @@ fn ydotool_socket() -> PathBuf {
     t::ydotool_socket(env("YDOTOOL_SOCKET").as_deref(), env("XDG_RUNTIME_DIR").as_deref())
 }
 
-fn unavailable() -> ActionError {
-    ActionError::new("unavailable", "Not supported on macOS yet.").hint("Use a Windows or Linux PC for now.")
+// ---- macOS ----
+// Discovery, icons, capabilities and the network check still run under LUMORA_DECK_DRY_RUN (as on Linux): `DryRun` only stops actions.
+
+/// Runs a System Events script (or the type-text runner) through osascript; killed after MAC_TOOL_SECS.
+fn mac_input(a: Vec<String>) -> ActionResult {
+    match run(t::MAC_OSASCRIPT, &a, &[], t::MAC_TOOL_SECS) {
+        Ok(o) if o.ok => Ok(()),
+        Ok(o) => Err(t::mac_input_error(&o.stderr)),
+        Err(e) => Err(tool_err(&e, "osascript", t::MAC_INPUT_HINT)),
+    }
+}
+
+/// `open` returns once Launch Services has the request; one still running after MAC_TOOL_SECS is killed and reported as a timeout.
+fn mac_launch(a: &[String], what: &str) -> ActionResult {
+    match run(t::MAC_OPEN, a, &[], t::MAC_TOOL_SECS) {
+        Ok(o) if o.ok => Ok(()),
+        Ok(_) => Err(ActionError::failed(format!("The {what} did not open."))),
+        Err(e) => Err(tool_err(&e, "open", "")),
+    }
+}
+
+/// The canonical bundle for a catalog path: a `*.app` folder below a canonical approved root, or None.
+fn mac_bundle(p: &str) -> Option<PathBuf> {
+    t::mac_bundle_ok(p).then_some(())?;
+    let canon = std::fs::canonicalize(p).ok().filter(|c| c.is_dir())?;
+    let roots: Vec<PathBuf> = t::mac_app_roots(&home()).iter().filter_map(|r| std::fs::canonicalize(r).ok()).collect();
+    t::mac_bundle_within(&canon, &roots).then_some(canon)
+}
+
+/// A regular file whose canonical path stays inside the canonical bundle.
+fn mac_bundle_file(bundle: &Path, rel: &Path) -> Option<PathBuf> {
+    let c = std::fs::canonicalize(bundle.join(rel)).ok()?;
+    (t::mac_inside(&c, bundle) && c.is_file()).then_some(c)
+}
+
+/// `.app` bundles one level deep in the usual folders (symlinked bundles count).
+fn mac_discover() -> Vec<AppEntry> {
+    let mut listing = Vec::new();
+    for dir in t::mac_app_dirs(&home()) {
+        let (Ok(rd), Some(d)) = (std::fs::read_dir(&dir), dir.to_str()) else { continue };
+        for name in t::mac_app_names(rd.flatten().filter_map(|e| e.file_name().into_string().ok())) {
+            let is_dir = dir.join(&name).is_dir();
+            listing.push((d.to_string(), name, is_dir));
+        }
+    }
+    t::mac_catalog(&listing)
+}
+
+static ICON_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Info.plist's CFBundleIconFile, converted by sips into a temp PNG that is always removed.
+fn mac_icon(bundle: &str, size: u32) -> Option<Vec<u8>> {
+    let bundle = mac_bundle(bundle)?;
+    let plist = mac_bundle_file(&bundle, Path::new("Contents/Info.plist"))?;
+    let out = run(t::MAC_PLUTIL, &t::plutil_icon_args(plist.to_str()?), &[], 3).ok().filter(|o| o.ok)?;
+    let icns = mac_bundle_file(&bundle, &Path::new("Contents/Resources").join(t::mac_icon_file(&String::from_utf8_lossy(&out.stdout))?))?;
+    let seq = ICON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("lumora-deck-icon-{}-{seq}.png", std::process::id()));
+    let png = run(t::MAC_SIPS, &t::sips_args(icns.to_str()?, size, tmp.to_str()?), &[], 10).ok().filter(|o| o.ok).and_then(|_| read_png(&tmp));
+    let _ = std::fs::remove_file(&tmp);
+    png
+}
+
+fn mac_default_iface() -> Option<String> {
+    let out = run(t::MAC_ROUTE, &t::route_default_args(), &[], 2).ok().filter(|o| o.ok)?;
+    t::parse_route_get_iface(&String::from_utf8_lossy(&out.stdout))
 }
 
 // ---- spawning ----
@@ -355,8 +421,7 @@ impl Adapter for UnixAdapter {
 
     fn capabilities(&self) -> Capabilities {
         if MAC {
-            let no = || Cap::no("Not supported on macOS yet.", "Use a Windows or Linux PC for now.");
-            return Capabilities { app: no(), url: no(), hotkey: no(), text: no(), media: no(), system: no() };
+            return t::mac_capabilities(&|tool| is_exec(Path::new(tool)));
         }
         let mut cache = self.caps.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, c)) = cache.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
@@ -369,7 +434,7 @@ impl Adapter for UnixAdapter {
 
     fn discover_apps(&self) -> Result<Vec<AppEntry>, ActionError> {
         if MAC {
-            return Ok(Vec::new());
+            return Ok(mac_discover());
         }
         let desktops: Vec<String> = env("XDG_CURRENT_DESKTOP").map(|d| d.split(':').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
         let name_keys = t::locale_keys(&env("LC_ALL").or_else(|| env("LC_MESSAGES")).or_else(|| env("LANG")).unwrap_or_default());
@@ -396,7 +461,10 @@ impl Adapter for UnixAdapter {
 
     // shortcut: PNGs are returned at their native size, not resampled; the client scales them.
     fn app_icon(&self, app: &AppEntry, size: u32) -> Option<Vec<u8>> {
-        if MAC || app.icon.is_empty() {
+        if MAC {
+            return mac_icon(&app.launch, size);
+        }
+        if app.icon.is_empty() {
             return None;
         }
         let name = app.icon.as_str();
@@ -431,10 +499,14 @@ impl Adapter for UnixAdapter {
     }
 
     fn launch_app(&self, app: &AppEntry) -> ActionResult {
-        if MAC {
-            return Err(unavailable());
-        }
         let p = app.launch.as_str();
+        if MAC {
+            let Some(bundle) = mac_bundle(p).and_then(|b| b.to_str().map(String::from)) else {
+                return Err(ActionError::new("not-found", "That app is no longer installed."));
+            };
+            // An absolute path cannot start with a dash, so it cannot pass for an option.
+            return mac_launch(&args(&["-a", &bundle]), "app");
+        }
         if !t::launch_path_ok(p) || !Path::new(p).is_file() {
             return Err(ActionError::new("not-found", "That app is no longer installed."));
         }
@@ -447,11 +519,11 @@ impl Adapter for UnixAdapter {
     }
 
     fn open_url(&self, url: &str) -> ActionResult {
-        if MAC {
-            return Err(unavailable());
-        }
         if !t::url_ok(url) {
             return Err(ActionError::failed("Only http(s) links can be opened."));
+        }
+        if MAC {
+            return mac_launch(&args(&[url]), "link");
         }
         // xdg-open rejects `--`; url_ok guarantees the value starts with http:// or https://, so it cannot be an option.
         match launch("xdg-open", &args(&[url])) {
@@ -463,7 +535,7 @@ impl Adapter for UnixAdapter {
 
     fn send_hotkey(&self, keys: &[String]) -> ActionResult {
         if MAC {
-            return Err(unavailable());
+            return mac_input(t::osascript_args(&[&t::mac_hotkey_script(keys)?]));
         }
         // Build the arguments first so a bad key never reaches the desktop.
         let a = if x11() { t::xdotool_key_args(&t::xdotool_combo(keys)?) } else { t::ydotool_key_args(t::ydotool_sequence(keys)?) };
@@ -472,7 +544,8 @@ impl Adapter for UnixAdapter {
 
     fn type_text(&self, text: &str) -> ActionResult {
         if MAC {
-            return Err(unavailable());
+            t::mac_text_check(text)?;
+            return if text.is_empty() { Ok(()) } else { mac_input(t::mac_type_args(text)) };
         }
         let x = x11();
         if !x && !t::wayland_text_ok(text) {
@@ -486,7 +559,12 @@ impl Adapter for UnixAdapter {
 
     fn media(&self, key: MediaKey) -> ActionResult {
         if MAC {
-            return Err(unavailable());
+            // shortcut: play/pause/next/prev need NX system-defined events (AppKit FFI, untestable here); add them once there is a Mac to test on.
+            let Some(script) = t::mac_volume_script(key) else {
+                return Err(ActionError::new("unavailable", "Play, pause and track skipping are not supported on macOS yet.")
+                    .hint("Volume and mute work; use the player's own controls for now."));
+            };
+            return checked("osascript", run(t::MAC_OSASCRIPT, &t::osascript_args(script), &[], t::MAC_TOOL_SECS), "").map(|_| ());
         }
         match key {
             MediaKey::PlayPause | MediaKey::Next | MediaKey::Prev => self.mpris(key),
@@ -496,7 +574,7 @@ impl Adapter for UnixAdapter {
 
     fn lock(&self) -> ActionResult {
         if MAC {
-            return Err(unavailable());
+            return mac_input(t::osascript_args(&[t::MAC_LOCK_SCRIPT]));
         }
         for (cmd, a) in t::lock_tries(env("XDG_SESSION_ID").as_deref(), x11()) {
             if has(cmd) && run(cmd, &a, &[], 3).is_ok_and(|o| o.ok) {
@@ -509,8 +587,12 @@ impl Adapter for UnixAdapter {
 
     // shortcut: any private IPv4 address counts as the home network (no NetworkManager metered/zone check); add an approved-network list before wider use.
     fn network_status(&self) -> NetworkStatus {
-        let route = run("ip", &args(&["-4", "route", "show", "default"]), &[], 2).ok().filter(|o| o.ok);
-        let default = route.and_then(|o| t::parse_default_iface(&String::from_utf8_lossy(&o.stdout)));
+        let default = if MAC {
+            mac_default_iface()
+        } else {
+            let route = run("ip", &args(&["-4", "route", "show", "default"]), &[], 2).ok().filter(|o| o.ok);
+            route.and_then(|o| t::parse_default_iface(&String::from_utf8_lossy(&o.stdout)))
+        };
         let ifs = interfaces();
         match t::pick_address(&ifs, default.as_deref()) {
             Some(p) => NetworkStatus { ok: true, address: Some(p.addr), prefix_len: t::prefix_len(p.mask), iface: p.iface.clone(), reason: None, hint: None },

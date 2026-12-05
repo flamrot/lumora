@@ -27,6 +27,7 @@ test('hotkey building, splitting and labels', () => {
   assert.equal(L.hotkeyLabel(['ctrl', 'shift'], 'm'), 'Ctrl + Shift + M');
   assert.equal(L.hotkeyLabel(['win'], 'pageup', 'linux'), 'Super + Page Up');
   assert.equal(L.hotkeyLabel(['win'], 'd', 'windows'), 'Win + D');
+  assert.equal(L.hotkeyLabel(['ctrl', 'alt', 'win'], 'q', 'macos'), 'Ctrl + Option + Cmd + Q');
   assert.equal(L.hotkeyLabel(['alt'], ''), 'Alt + …');
 });
 
