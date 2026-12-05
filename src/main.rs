@@ -15,6 +15,7 @@ mod autostart;
 mod clips;
 mod clips_types;
 mod config;
+mod deck_setup;
 mod deck_sup;
 #[cfg_attr(not(windows), path = "platform/unix/deck_unelevated.rs")]
 mod deck_unelevated;

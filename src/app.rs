@@ -189,9 +189,9 @@ impl LumoraApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let width = widgets::column_width(ui, 8).min(81.0);
                     let caps = crate::platform::caps();
-                    for (view, label) in [
+                    // Tabs whose backend this system doesn't have yet are hidden.
+                    let tabs: Vec<(View, &str)> = [
                         (View::Lighting, "LIGHTING"),
                         (View::System, "SYSTEM"),
                         (View::Audio, "AUDIO"),
@@ -199,29 +199,31 @@ impl LumoraApp {
                         (View::Clips, "CLIPS"),
                         (View::Deck, "DECK"),
                         (View::Overlay, "OVERLAY"),
-                    ] {
-                        // Tabs whose backend this system doesn't have yet are hidden.
-                        let available = match view {
-                            View::Audio => caps.audio_per_app,
-                            View::Overlay => caps.overlay,
-                            View::Games => caps.game_profiles,
-                            View::Clips => caps.clips,
-                            View::Deck => caps.deck,
-                            _ => true,
-                        };
-                        if available {
-                            self.nav_button(ui, view, label, width);
-                        }
+                        (View::Settings, "SETTINGS"),
+                    ]
+                    .into_iter()
+                    .filter(|(view, _)| match view {
+                        View::Audio => caps.audio_per_app,
+                        View::Overlay => caps.overlay,
+                        View::Games => caps.game_profiles,
+                        View::Clips => caps.clips,
+                        View::Deck => caps.deck,
+                        _ => true,
+                    })
+                    .collect();
+                    // Each tab is as wide as its own label, and the text shrinks before a label is cut.
+                    let text = |font: f32| tabs.iter().map(|(_, l)| widgets::segment_text_width(ui, l, font)).sum::<f32>();
+                    let (font, extra) = widgets::fit_tabs(text, tabs.len(), ui.spacing().item_spacing.x, ui.available_width());
+                    for (view, label) in tabs {
+                        let width = widgets::segment_text_width(ui, label, font) + extra;
+                        self.nav_button(ui, view, label, width, font);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.nav_button(ui, View::Settings, "SETTINGS", width);
-                    });
                 });
             });
     }
 
-    fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str, width: f32) {
-        if widgets::segment(ui, vec2(width, 36.0), label, self.view == view).clicked()
+    fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str, width: f32, font: f32) {
+        if widgets::segment_sized(ui, vec2(width, 36.0), label, self.view == view, font).clicked()
             && self.view != view
         {
             self.system.finish_fan_name(ui.ctx(), &self.shared);

@@ -397,7 +397,21 @@ pub(super) fn paint_label_sized(
         .galley(position, galley, color);
 }
 
-pub fn segment(ui: &mut Ui, size: egui::Vec2, label: &str, selected: bool) -> Response {
+/// Width of `label` in the segment font at `font` points.
+pub fn segment_text_width(ui: &Ui, label: &str, font: f32) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(label.to_owned(), ui::label_font(font), TEXT).size().x)
+}
+
+/// Text sizes to try, largest first, and the extra width each tab gets, so that all `labels`
+/// fit in `available`: (font, extra per tab). Tabs are as wide as their own label plus the extra.
+pub fn fit_tabs(widths: impl Fn(f32) -> f32, count: usize, gap: f32, available: f32) -> (f32, f32) {
+    const PAD: f32 = 12.0; // least room around a label
+    let room = |font: f32| (available - widths(font) - gap * count.saturating_sub(1) as f32) / count.max(1) as f32;
+    let font = [15.0, 14.0, 13.0, 12.0, 11.0].into_iter().find(|f| room(*f) >= PAD).unwrap_or(11.0);
+    (font, room(font).max(4.0))
+}
+
+pub fn segment_sized(ui: &mut Ui, size: egui::Vec2, label: &str, selected: bool, font: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(
@@ -424,7 +438,7 @@ pub fn segment(ui: &mut Ui, size: egui::Vec2, label: &str, selected: bool) -> Re
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        ui::label_font(15.0),
+        ui::label_font(font),
         TEXT,
     );
     response
@@ -598,4 +612,24 @@ fn paint_swatch(ui: &Ui, rect: Rect, color: Rgb, radius: u8) {
         Stroke::new(1.0_f32, BORDER),
         StrokeKind::Inside,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_tabs;
+
+    #[test]
+    fn tabs_shrink_their_text_before_a_label_is_cut() {
+        // 8 labels, 7 px per letter-ish: text width scales with the font.
+        let text = |font: f32| 26.0 * font;
+        // Plenty of room: full size, and the tabs fill the width exactly.
+        let (font, extra) = fit_tabs(text, 8, 8.0, 700.0);
+        assert_eq!(font, 15.0);
+        assert!((text(font) + 8.0 * extra + 7.0 * 8.0 - 700.0).abs() < 0.01);
+        // The default 520 px window (484 inside): smaller text, still at least 12 px around each label.
+        let (font, extra) = fit_tabs(text, 8, 8.0, 484.0);
+        assert!(font < 15.0 && extra >= 12.0, "{font} {extra}");
+        // Far too narrow: smallest text, never a negative width.
+        assert_eq!(fit_tabs(text, 8, 8.0, 200.0), (11.0, 4.0));
+    }
 }

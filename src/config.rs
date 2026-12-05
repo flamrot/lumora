@@ -48,6 +48,8 @@ pub struct Config {
     pub clips: crate::clips_types::ClipsConfig,
     /// Lumora Deck (phone button deck).
     pub deck: lumora_deck::control::DeckSettings,
+    /// Linux with ufw: the Deck port "Set up Deck" last opened (ufw's rules need root to read).
+    pub deck_firewall_port: Option<u16>,
 }
 
 /// Settings for one game. `None` means "use the normal setting".
@@ -143,6 +145,7 @@ impl Default for Config {
             game_profiles: Vec::new(),
             clips: Default::default(),
             deck: Default::default(),
+            deck_firewall_port: None,
         }
     }
 }

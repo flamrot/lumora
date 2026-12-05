@@ -73,7 +73,13 @@ pub fn spawn(shared: Handle, ctx: egui::Context) {
                 )
             })
         },
-        firewall: Box::new(reconcile_firewall),
+        firewall: {
+            let shared = shared.clone();
+            Box::new(move |port| {
+                let remembered = shared.lock().config.deck_firewall_port;
+                reconcile_firewall(port, remembered)
+            })
+        },
         live: live_feed(shared.clone()),
         changed: Box::new(move || ctx.request_repaint()),
     };
@@ -106,6 +112,14 @@ pub fn close_pairing() {
 
 pub fn revoke(id: &str) {
     to_host(&ToHost::Revoke { id: id.to_string() });
+}
+
+/// After "Set up Deck" (a click in the Deck tab, never anything the host sends): re-read the
+/// firewall rule now, and restart a blocked host so it checks the network at once, not in 30 s.
+pub fn recheck() {
+    if let Some((_, tx)) = SUP.get() {
+        let _ = lock(tx).send(Msg::Recheck);
+    }
 }
 
 /// Stop the host for good (Lumora is quitting); it exits when its connection closes.
@@ -181,6 +195,8 @@ enum Msg {
     /// A message from the host connection of that generation, and that connection's queue count.
     Line(u64, FromHost, Arc<AtomicUsize>),
     Closed(u64),
+    /// The Deck tab's setup ran: read the firewall again and give a blocked host a fresh network check.
+    Recheck,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -385,6 +401,21 @@ fn supervise(
                     }
                 }
             },
+            Ok(Msg::Recheck) if settings.enabled => {
+                reconcile(&core, &deps, Some(settings.port));
+                let blocked = lock(&core).status.host.as_ref().is_some_and(|h| h.state == "blocked");
+                if blocked {
+                    gen += 1;
+                    stop_host(&core);
+                    (connected_at, offered, failures) = (None, None, 0);
+                    next_launch = Some(Instant::now());
+                    set_status(&core, &deps, |s| s.host = None);
+                    if live_at.is_some() && !lock(&core).feed_wanted() {
+                        live_at = None;
+                        (deps.live)(false);
+                    }
+                }
+            }
             Ok(Msg::Closed(g)) if g == gen => {
                 gen += 1;
                 stop_host(&core);
@@ -944,7 +975,7 @@ const _: () = assert!(
 
 const RULE: &str = "Lumora Deck";
 
-fn netsh_rule(verb: &str, extra: &[String]) -> Vec<String> {
+pub(crate) fn netsh_rule(verb: &str, extra: &[String]) -> Vec<String> {
     let mut args: Vec<String> = ["advfirewall", "firewall", verb, "rule"]
         .map(String::from)
         .to_vec();
@@ -954,7 +985,7 @@ fn netsh_rule(verb: &str, extra: &[String]) -> Vec<String> {
 }
 
 /// One inbound rule: this exe, TCP on the deck port, Private networks, local subnet only.
-fn firewall_add_args(exe: &str, port: u16) -> Vec<String> {
+pub(crate) fn firewall_add_args(exe: &str, port: u16) -> Vec<String> {
     let extra = [
         "dir=in".to_string(),
         "action=allow".into(),
@@ -971,33 +1002,35 @@ fn firewall_add_args(exe: &str, port: u16) -> Vec<String> {
 
 /// What the user pastes into an admin PowerShell: every argument a literal, so a path
 /// with `$`, backticks or parentheses stays text.
-fn command_line(netsh: &str, args: &[String]) -> String {
-    let quote = |a: &str| {
-        let mut q = String::from("'");
-        for c in a.chars() {
-            // PowerShell ends a single-quoted string at any of these; doubling keeps one.
-            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-                q.push(c);
-            }
-            q.push(c);
-        }
-        q.push('\'');
-        q
-    };
-    std::iter::once(format!("& {}", quote(netsh)))
-        .chain(args.iter().map(|a| quote(a)))
+pub(crate) fn command_line(netsh: &str, args: &[String]) -> String {
+    std::iter::once(format!("& {}", ps_quote(netsh)))
+        .chain(args.iter().map(|a| ps_quote(a)))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
+/// `a` as one PowerShell single-quoted literal: `$`, backticks and parentheses stay text.
+pub(crate) fn ps_quote(a: &str) -> String {
+    let mut q = String::from("'");
+    for c in a.chars() {
+        // PowerShell ends a single-quoted string at any of these; doubling keeps one.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            q.push(c);
+        }
+        q.push(c);
+    }
+    q.push('\'');
+    q
+}
+
 #[cfg(windows)]
-fn reconcile_firewall(port: Option<u16>) -> Result<Firewall, String> {
+fn reconcile_firewall(port: Option<u16>, _remembered: Option<u16>) -> Result<Firewall, String> {
     let netsh = |args: &[String]| {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         crate::autostart::hidden("netsh.exe", &args)
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .map(|o| decode_codepage(&o.stdout, CP_OEMCP))
     };
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
@@ -1015,6 +1048,27 @@ fn reconcile_firewall(port: Option<u16>) -> Result<Firewall, String> {
     )
 }
 
+#[cfg(windows)]
+const CP_OEMCP: u32 = 1;
+
+/// Console output (netsh writes in the OEM code page, e.g. 850 where 0x82 is `é`) as text.
+#[cfg(windows)]
+fn decode_codepage(bytes: &[u8], cp: u32) -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, n: i32, dst: *mut u16, cap: i32) -> i32;
+    }
+    let Ok(n) = i32::try_from(bytes.len()) else { return String::new() };
+    if n == 0 {
+        return String::new();
+    }
+    // SAFETY: the first call only measures; the second writes at most `len` units into `wide`.
+    let len = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), n, std::ptr::null_mut(), 0) };
+    let mut wide = vec![0u16; len.max(0) as usize];
+    let got = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), n, wide.as_mut_ptr(), len) };
+    String::from_utf16_lossy(&wide[..got.max(0) as usize])
+}
+
 /// `netsh(args)`: Some(stdout) when netsh succeeded. Tests pass a fake; only Windows runs the real one.
 #[cfg(any(windows, test))]
 fn firewall_with(
@@ -1025,20 +1079,19 @@ fn firewall_with(
     netsh: &dyn Fn(&[String]) -> Option<String>,
 ) -> Result<Firewall, String> {
     let add = port.map(|p| firewall_add_args(exe, p));
+    // `show` needs no admin rights: a rule the user already added counts. Elevated, a matching
+    // rule is left alone too: rewriting it right after "Set up Deck" switched the network
+    // profile can leave a stored but unenforced rule (docs/DECK.md).
+    let shown = |p| netsh(&netsh_rule("show", &["verbose".into()])).is_some_and(|out| rule_matches(&out, exe, p));
+    if port.is_some_and(shown) {
+        return Ok(Firewall::Allowed);
+    }
     if !elevated {
-        // `show` needs no admin rights: a rule the user already added counts.
-        return Ok(match (port, add) {
-            (Some(p), Some(a)) => {
-                let shown = netsh(&netsh_rule("show", &["verbose".into()]));
-                if shown.is_some_and(|out| rule_matches(&out, exe, p)) {
-                    Firewall::Allowed
-                } else {
-                    Firewall::NeedsRule {
-                        command: command_line(netsh_exe, &a),
-                    }
-                }
-            }
-            _ => Firewall::Unknown,
+        return Ok(match add {
+            Some(a) => Firewall::NeedsRule {
+                command: command_line(netsh_exe, &a),
+            },
+            None => Firewall::Unknown,
         });
     }
     let netsh = |args: &[String]| netsh(args).is_some();
@@ -1087,15 +1140,173 @@ fn rule_matches(out: &str, exe: &str, port: u16) -> bool {
     })
 }
 
-#[cfg(not(windows))]
-fn reconcile_firewall(_port: Option<u16>) -> Result<Firewall, String> {
+#[cfg(not(any(windows, target_os = "linux")))]
+fn reconcile_firewall(_port: Option<u16>, _remembered: Option<u16>) -> Result<Firewall, String> {
     Ok(Firewall::Unknown)
+}
+
+/// Linux: read-only checks, no root. `remembered`: the port a ufw setup last succeeded for.
+#[cfg(target_os = "linux")]
+fn reconcile_firewall(port: Option<u16>, remembered: Option<u16>) -> Result<Firewall, String> {
+    // Deck off: no probes run.
+    let Some(p) = port else { return Ok(Firewall::Unknown) };
+    Ok(linux_detect().map_or(Firewall::Unknown, |fw| linux_status(&fw, p, remembered, &linux_probe)))
+}
+
+/// A Linux firewall front end Lumora can open the Deck port in, with its absolute path.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxFw {
+    Firewalld(String),
+    Ufw(String),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxFw {
+    /// The commands that open `port`, joined with ` && `. `by_hand`: `sudo <name>` for the
+    /// "Show the command" line; else the absolute path, for the script pkexec runs. Built only
+    /// from the path and the port number.
+    pub(crate) fn commands(&self, port: u16, by_hand: bool) -> String {
+        let tool = |path: &str, name: &str| if by_hand { format!("sudo {name}") } else { path.to_string() };
+        match self {
+            // shortcut: firewalld opens the port to every source, unlike ufw's home ranges and
+            // Windows' remoteip=localsubnet; upgrade to a rich rule with the same source ranges.
+            LinuxFw::Firewalld(p) => {
+                let t = tool(p, "firewall-cmd");
+                format!("{t} --permanent --add-port={port}/tcp && {t} --add-port={port}/tcp")
+            }
+            // Home ranges only: the nearest thing to remoteip=localsubnet.
+            LinuxFw::Ufw(p) => {
+                let t = tool(p, "ufw");
+                ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+                    .map(|r| format!("{t} allow from {r} to any port {port} proto tcp"))
+                    .join(" && ")
+            }
+        }
+    }
+}
+
+/// ufw.conf is shell-sourced and ufw writes `ENABLED=yes`: no spaces around `=`, the last
+/// assignment wins, comments are skipped.
+#[cfg(any(target_os = "linux", test))]
+fn ufw_enabled(conf: &str) -> bool {
+    conf.lines()
+        .filter_map(|l| l.trim().strip_prefix("ENABLED="))
+        .last()
+        .is_some_and(|v| {
+            // An unquoted value ends at whitespace; only a `#` comment may follow it.
+            let (v, rest) = v.split_once(char::is_whitespace).unwrap_or((v, ""));
+            let rest = rest.trim_start();
+            (rest.is_empty() || rest.starts_with('#')) && v.trim_matches(['"', '\'']).eq_ignore_ascii_case("yes")
+        })
+}
+
+/// Which firewall guards this PC: firewalld if it says it is running, else ufw if its config
+/// turns it on. `probe(tool, args)`: Some((exit code, stdout)), None if it could not run or
+/// timed out.
+#[cfg(any(target_os = "linux", test))]
+fn linux_firewall(
+    firewall_cmd: Option<String>,
+    ufw: Option<String>,
+    ufw_conf: Option<&str>,
+    probe: &dyn Fn(&str, &[&str]) -> Option<(i32, String)>,
+) -> Option<LinuxFw> {
+    if let Some(f) = firewall_cmd {
+        if probe(&f, &["--state"]).is_some_and(|(c, o)| c == 0 && o.trim() == "running") {
+            return Some(LinuxFw::Firewalld(f));
+        }
+    }
+    ufw.filter(|_| ufw_conf.is_some_and(ufw_enabled)).map(LinuxFw::Ufw)
+}
+
+/// firewalld is asked; ufw's rules need root to read, so a setup that succeeded for this
+/// exact port counts.
+// shortcut: ufw rules deleted by hand after setup are not noticed (the button stays away);
+// upgrade by reading them through a root helper if that is ever reported.
+#[cfg(any(target_os = "linux", test))]
+fn linux_status(
+    fw: &LinuxFw,
+    port: u16,
+    remembered: Option<u16>,
+    probe: &dyn Fn(&str, &[&str]) -> Option<(i32, String)>,
+) -> Firewall {
+    let open = match fw {
+        // Exit 0: open; any other exit: closed; no answer at all: don't know.
+        LinuxFw::Firewalld(f) => match probe(f, &[&format!("--query-port={port}/tcp")]) {
+            Some((code, _)) => code == 0,
+            None => return Firewall::Unknown,
+        },
+        LinuxFw::Ufw(_) => remembered == Some(port),
+    };
+    if open {
+        Firewall::Allowed
+    } else {
+        Firewall::NeedsRule { command: fw.commands(port, true) }
+    }
+}
+
+/// `name` in the system tool folders only, never $PATH.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_tool(name: &str) -> Option<String> {
+    ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+        .iter()
+        .map(|d| format!("{d}/{name}"))
+        .find(|p| std::path::Path::new(p).is_file())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_detect() -> Option<LinuxFw> {
+    let conf = std::fs::read_to_string("/etc/ufw/ufw.conf").ok();
+    linux_firewall(linux_tool("firewall-cmd"), linux_tool("ufw"), conf.as_deref(), &linux_probe)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_probe(tool: &str, args: &[&str]) -> Option<(i32, String)> {
+    let mut c = std::process::Command::new(tool);
+    c.args(args).env("LC_ALL", "C");
+    run_limited(&mut c, Duration::from_secs(5))
+}
+
+/// Run `cmd` (stdout captured, small) for at most `limit`: Some((exit code, stdout)), None if
+/// it could not start or ran too long (it is then killed and reaped in the background).
+#[cfg(target_os = "linux")]
+pub(crate) fn run_limited(cmd: &mut std::process::Command, limit: Duration) -> Option<(i32, String)> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                // A child that already became root may refuse the kill; never block on it.
+                let _ = child.kill();
+                std::thread::spawn(move || child.wait());
+                return None;
+            }
+        }
+    };
+    let mut out = String::new();
+    let _ = std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out);
+    Some((status.code().unwrap_or(-1), out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[cfg(windows)]
+    #[test]
+    fn netsh_output_decodes_from_the_oem_code_page() {
+        assert_eq!(decode_codepage(b"C:\\Users\\Jos\x82\\x", 850), "C:\\Users\\Jos\u{e9}\\x");
+        assert_eq!(decode_codepage(b"", 850), "");
+    }
 
     fn all_caps() -> Caps {
         Caps {
@@ -1226,6 +1437,105 @@ mod tests {
             firewall_with(None, false, exe, netsh, &fake_show(None)),
             Ok(Firewall::Unknown)
         );
+    }
+
+    #[test]
+    fn elevated_firewall_keeps_a_matching_rule() {
+        let (exe, netsh) = (r"C:\Lumora\lumora.exe", r"C:\Windows\System32\netsh.exe");
+        let present = format!("Rule Name: Lumora Deck\r\nProtocol: TCP\r\nLocalPort: 7777\r\nRemotePort: Any\r\nProgram: {exe}\r\n");
+        let run = |shown: Option<String>| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let fake = |args: &[String]| {
+                calls.borrow_mut().push(args[2].clone());
+                if args[2] == "show" { shown.clone() } else { Some("Ok.".into()) }
+            };
+            let r = firewall_with(Some(7777), true, exe, netsh, &fake);
+            (r, calls.into_inner())
+        };
+        // Present: no delete and no add, so nothing is rewritten after a profile switch.
+        assert_eq!(run(Some(present)), (Ok(Firewall::Allowed), vec!["show".to_string()]));
+        // Missing: the old rule goes and this one is added.
+        assert_eq!(run(None), (Ok(Firewall::Allowed), ["show", "delete", "add"].map(String::from).to_vec()));
+    }
+
+    #[test]
+    fn linux_firewall_detection() {
+        const FC: &str = "/usr/bin/firewall-cmd";
+        const UFW: &str = "/usr/sbin/ufw";
+        // firewalld: `--state` prints (exit 0) or fails (exit 252); `--query-port` exits 0 (Some(true)),
+        // 1 (Some(false)), or could not run / timed out (None).
+        let fake = |state: Option<&'static str>, open: Option<bool>| {
+            move |tool: &str, args: &[&str]| -> Option<(i32, String)> {
+                assert_eq!(tool, FC);
+                match args {
+                    ["--state"] => Some(state.map_or((252, String::new()), |s| (0, s.into()))),
+                    ["--query-port=7777/tcp"] => open.map(|o| if o { (0, "yes\n".into()) } else { (1, "no\n".into()) }),
+                    other => panic!("unexpected probe {other:?}"),
+                }
+            }
+        };
+        let detect = |state, open, conf: Option<&str>, remembered| {
+            let probe = fake(state, open);
+            linux_firewall(Some(FC.into()), Some(UFW.into()), conf, &probe)
+                .map(|fw| linux_status(&fw, 7777, remembered, &probe))
+                .unwrap_or(Firewall::Unknown)
+        };
+        let fwd_cmd = "sudo firewall-cmd --permanent --add-port=7777/tcp && sudo firewall-cmd --add-port=7777/tcp";
+        let ufw_cmd = "sudo ufw allow from 10.0.0.0/8 to any port 7777 proto tcp && sudo ufw allow from 172.16.0.0/12 to any port 7777 proto tcp && sudo ufw allow from 192.168.0.0/16 to any port 7777 proto tcp";
+        let needs = |c: &str| Firewall::NeedsRule { command: c.into() };
+        let on = Some("# /etc/ufw/ufw.conf\n#\n\n# Set to yes to start on boot.\nENABLED=yes\n\nLOGLEVEL=low\n");
+        // firewalld wins over an enabled ufw.
+        assert_eq!(detect(Some("running\n"), Some(true), on, None), Firewall::Allowed);
+        assert_eq!(detect(Some("running\n"), Some(false), on, Some(7777)), needs(fwd_cmd));
+        // The port query could not run or timed out: no button.
+        assert_eq!(detect(Some("running\n"), None, on, None), Firewall::Unknown);
+        // firewalld installed but not running: ufw decides.
+        assert_eq!(detect(None, None, on, Some(7777)), Firewall::Allowed);
+        assert_eq!(detect(Some("not running\n"), None, on, None), needs(ufw_cmd));
+        assert_eq!(detect(None, None, on, Some(8888)), needs(ufw_cmd));
+        // Neither: nothing is shown.
+        assert_eq!(detect(None, None, None, Some(7777)), Firewall::Unknown);
+        assert_eq!(detect(None, None, Some("ENABLED=no\n"), None), Firewall::Unknown);
+        // No firewall-cmd at all, or ufw.conf on but no ufw binary.
+        let probe = fake(None, None);
+        assert_eq!(linux_firewall(None, Some(UFW.into()), on, &probe), Some(LinuxFw::Ufw(UFW.into())));
+        assert_eq!(linux_firewall(None, None, on, &probe), None);
+    }
+
+    #[test]
+    fn ufw_conf_enabled_line() {
+        for yes in ["ENABLED=yes", "ENABLED=YES\n", "  ENABLED=yes  ", "ENABLED=\"yes\"", "ENABLED=no\nENABLED=yes", "ENABLED=yes # on at boot", "ENABLED=yes\t#x"] {
+            assert!(ufw_enabled(yes), "{yes:?}");
+        }
+        // ufw.conf is shell-sourced: `ENABLED = yes` is not an assignment there.
+        for no in ["", "ENABLED=no", "#ENABLED=yes", "# ENABLED=yes", " ENABLED = yes", "ENABLED =yes", "XENABLED=yes", "ENABLED=yes\nENABLED=no", "ENABLED=yess", "ENABLED=no # yes", "ENABLED=yes no"] {
+            assert!(!ufw_enabled(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn linux_setup_scripts() {
+        let fwd = LinuxFw::Firewalld("/usr/bin/firewall-cmd".into()).commands(7777, false);
+        let ufw = LinuxFw::Ufw("/usr/sbin/ufw".into()).commands(7777, false);
+        assert_eq!(
+            fwd,
+            "/usr/bin/firewall-cmd --permanent --add-port=7777/tcp && /usr/bin/firewall-cmd --add-port=7777/tcp"
+        );
+        assert_eq!(
+            ufw,
+            "/usr/sbin/ufw allow from 10.0.0.0/8 to any port 7777 proto tcp && /usr/sbin/ufw allow from 172.16.0.0/12 to any port 7777 proto tcp && /usr/sbin/ufw allow from 192.168.0.0/16 to any port 7777 proto tcp"
+        );
+        // Only the path and the number go in: nothing sh could read as quoting or expansion.
+        for port in [1024, 7777, 65535] {
+            for fw in [LinuxFw::Firewalld("/usr/sbin/firewall-cmd".into()), LinuxFw::Ufw("/sbin/ufw".into())] {
+                let s = fw.commands(port, false);
+                assert!(s.contains(&format!("port {port} ")) || s.contains(&format!("={port}/tcp")));
+                assert!(
+                    s.chars().all(|c| c.is_ascii_alphanumeric() || " ./&=-".contains(c)),
+                    "{s}"
+                );
+            }
+        }
     }
 
     #[test]

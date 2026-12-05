@@ -1,7 +1,8 @@
 use super::{card, section_heading, selectable_button, ACCENT, MUTED, TEXT, WARNING};
 use crate::{
     config::Config,
-    deck_sup::{self, Firewall},
+    deck_setup,
+    deck_sup::{self, DeckStatus, Firewall},
     shared::Handle,
 };
 use eframe::egui::{self, vec2, Color32, RichText, Ui};
@@ -14,19 +15,24 @@ pub struct DeckPanel {
     folder: String,
     editing_port: bool,
     editing_folder: bool,
+    /// The last network answer from a host that had settled (running or blocked).
+    last_network: bool,
     confirm: Option<(String, Instant)>,
     pairing: Option<(String, Instant)>,
+    show_command: bool,
 }
 
 impl DeckPanel {
     pub fn show(&mut self, ui: &mut Ui, cfg: &Config, shared: &Handle) {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         let status = deck_sup::status();
+        // The setup runs for the port and state it started with: neither changes meanwhile.
+        let busy = deck_setup::state().running;
         section_heading(ui, "Deck");
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let mut enabled = cfg.deck.enabled;
-            if ui.checkbox(&mut enabled, "Deck").changed() {
+            if ui.add_enabled(!busy, egui::Checkbox::new(&mut enabled, "Deck")).changed() {
                 let mut s = shared.lock();
                 s.update(|c| c.deck.enabled = enabled);
                 s.save_now();
@@ -40,23 +46,38 @@ impl DeckPanel {
             }
         });
         if !cfg.deck.enabled {
+            self.last_network = false;
             return;
         }
 
         ui.add_space(10.0);
         section_heading(ui, "Status");
+        let mut needs = deck_setup::needs(&status);
+        // A (re)starting host has not looked at the network yet: keep the last answer so the
+        // setup and its outcome message stay while it shows Starting.
+        if status.host.as_ref().map_or(true, |h| h.state == "starting") {
+            needs.network = self.last_network;
+        }
+        self.last_network = needs.network;
+        let mut start_setup = false;
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            if needs.any() {
+                start_setup = self.setup(ui, needs, &status);
+            }
             if let Some(error) = &status.error {
                 ui.label(RichText::new(error).color(WARNING));
             } else if let Some(host) = &status.host {
                 if host.state == "blocked" {
-                    ui.label(
-                        RichText::new(host.reason.as_deref().unwrap_or("Deck is blocked."))
-                            .color(WARNING),
-                    );
-                    if let Some(hint) = &host.hint {
-                        ui.label(RichText::new(hint).color(MUTED));
+                    // The Public-network block is what the setup above fixes.
+                    if !needs.network {
+                        ui.label(
+                            RichText::new(host.reason.as_deref().unwrap_or("Deck is blocked."))
+                                .color(WARNING),
+                        );
+                        if let Some(hint) = &host.hint {
+                            ui.label(RichText::new(drawable(hint)).color(MUTED));
+                        }
                     }
                 } else if host.state == "running" {
                     if let Some(url) = &host.url {
@@ -78,16 +99,6 @@ impl DeckPanel {
                 }
             } else {
                 ui.label(RichText::new("Starting").color(MUTED));
-            }
-            if let Firewall::NeedsRule { command } = &status.firewall {
-                ui.add_space(7.0);
-                ui.label(RichText::new("Windows Firewall is blocking Deck.").color(WARNING));
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(command).monospace().color(MUTED));
-                    if ui.add(selectable_button("Copy", false)).clicked() {
-                        ui.ctx().copy_text(command.clone());
-                    }
-                });
             }
         });
 
@@ -214,7 +225,7 @@ impl DeckPanel {
             ui.horizontal(|ui| {
                 ui.label("Port");
                 let response =
-                    ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
+                    ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
                 self.editing_port = response.has_focus();
                 if response.lost_focus() {
                     if let Some(port) = parse_port(&self.port) {
@@ -240,9 +251,65 @@ impl DeckPanel {
                 }
             });
         });
+        if start_setup {
+            // After the port field: a port still being edited is committed first (the click
+            // takes its focus), so the rule names the port Deck will actually use.
+            let mut s = shared.lock();
+            if let Some(port) = parse_port(&self.port).filter(|_| self.editing_port) {
+                s.update(|c| c.deck.port = port);
+                s.save_now();
+            }
+            deck_setup::start(needs, s.config.deck.port, shared.clone());
+        }
     }
 }
 
+impl DeckPanel {
+    /// "Deck needs one-time setup.": one button for the firewall rule and/or the Public network.
+    /// True when the button was clicked; `show` starts the setup once the port field has run.
+    fn setup(&mut self, ui: &mut Ui, needs: deck_setup::Needs, status: &DeckStatus) -> bool {
+        let state = deck_setup::state();
+        ui.label(RichText::new("Deck needs one-time setup.").color(WARNING));
+        if let Some(what) = deck_setup::explain(needs) {
+            ui.label(RichText::new(what).color(MUTED));
+        }
+        ui.add_space(4.0);
+        let label = if state.running { "Setting up\u{2026}" } else { "Set up Deck" };
+        let clicked = ui
+            .add_enabled(!state.running, selectable_button(label, true))
+            .clicked();
+        if let Some(message) = state.message {
+            ui.label(RichText::new(message).color(WARNING));
+        }
+        let toggle = if self.show_command { "Hide the command" } else { "Show the command" };
+        if ui.link(RichText::new(toggle).small().color(MUTED)).clicked() {
+            self.show_command = !self.show_command;
+        }
+        if self.show_command {
+            if let Firewall::NeedsRule { command } = &status.firewall {
+                let shell = if cfg!(windows) { "In an admin PowerShell:" } else { "In a terminal:" };
+                ui.label(RichText::new(shell).small().color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(command).monospace().color(MUTED));
+                    if ui.add(selectable_button("Copy", false)).clicked() {
+                        ui.ctx().copy_text(command.clone());
+                    }
+                });
+            }
+            let hint = status.host.as_ref().and_then(|h| h.hint.as_ref());
+            if let Some(hint) = hint.filter(|_| needs.network) {
+                ui.label(RichText::new(drawable(hint)).small().color(MUTED));
+            }
+        }
+        ui.add_space(7.0);
+        clicked
+    }
+}
+
+/// The UI font has no arrow glyph; the host's hints use one for menu paths.
+fn drawable(text: &str) -> String {
+    text.replace('\u{2192}', ">")
+}
 fn parse_port(value: &str) -> Option<u16> {
     value.trim().parse::<u16>().ok().filter(|p| *p >= 1024)
 }
@@ -288,6 +355,10 @@ fn qr_rects(qr: &QrCode, rect: egui::Rect) -> Vec<egui::Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arrows_become_drawable() {
+        assert_eq!(drawable("Settings \u{2192} Network"), "Settings > Network");
+    }
     #[test]
     fn port() {
         assert_eq!(parse_port(" 7777 "), Some(7777));
