@@ -140,7 +140,7 @@ test('photo fit and pairing', () => {
 });
 
 test('local settings tolerate junk', () => {
-  assert.deepEqual(L.normLocal(null), { token: null, deviceName: '', bigTiles: false, gridOnly: false, stats: true, hintDone: false, toggles: {}, photoIdleMin: 0 });
+  assert.deepEqual(L.normLocal(null), { token: null, deviceName: '', bigTiles: false, gridOnly: false, stats: true, hintDone: false, deck: '', toggles: {}, photoIdleMin: 0 });
   const n = L.normLocal({ token: 'abc', bigTiles: true, toggles: { b_x: false, b_y: 'yes' }, photoIdleMin: 7 });
   assert.equal(n.token, 'abc');
   assert.equal(n.bigTiles, true);
@@ -289,4 +289,71 @@ test('folderChildren finds a new folder by its provisional id, so a retry keeps 
   assert.deepEqual(ids(L.folderChildren(c, 'b_new')), ['b_theirs']);
   assert.deepEqual(L.folderChildren(c, 'b_missing'), []);
   assert.deepEqual(L.folderChildren(c, null), []);
+});
+
+const withDecks = () => ({ ...cfg(), decks: [{ id: 'd_one', name: 'Stream', buttons: [btn('b_s1'), folder('b_sf', [btn('b_s2')])] }, { id: 'd_two', name: 'Work', buttons: [] }] });
+
+test('rootOf picks the deck, falls back to Main for Main, unknown ids and a config without decks', () => {
+  const c = withDecks();
+  assert.equal(L.rootOf(c, 'd_one'), c.decks[0].buttons);
+  for (const d of ['', undefined, 'd_gone']) assert.equal(L.rootOf(c, d), c.buttons);
+  const plain = cfg();
+  assert.equal(L.rootOf(plain, 'd_one'), plain.buttons);
+  assert.deepEqual(ids(L.listOf(c, null, 'd_gone')), ['b_a', 'b_f', 'b_b']);
+  assert.deepEqual(ids(L.listOf(c, 'b_sf', 'd_one')), ['b_s2']);
+  assert.equal(L.listOf(c, 'b_f', 'd_one'), null, 'a Main folder is not in the deck');
+  assert.deepEqual(L.deckItems(c, null, true, 'd_one').map(i => i.id), ['b_s1', 'b_sf', '__add']);
+  assert.deepEqual(ids(L.folderChildren(c, 'b_sf', 'd_one')), ['b_s2']);
+});
+
+test('locate, upsert, remove, restore and move work inside a deck and leave the rest alone', () => {
+  const c = withDecks(), before = JSON.stringify(c);
+  assert.equal(L.locate(c, 'b_s2', 'd_one').parentId, 'b_sf');
+  assert.equal(L.locate(c, 'b_a', 'd_one'), null);
+  const up = L.upsertButton(c, null, btn('b_new'), 'd_one');
+  assert.deepEqual(ids(up.decks[0].buttons), ['b_s1', 'b_sf', 'b_new']);
+  assert.deepEqual(up.buttons, c.buttons);
+  assert.deepEqual(up.decks[1], c.decks[1]);
+  assert.equal(L.upsertButton(up, null, btn('b_s1', { label: 'X' }), 'd_one').decks[0].buttons[0].label, 'X');
+  assert.equal(L.upsertButton(up, null, btn('b_s1', { label: 'X' }), 'd_one').decks[0].buttons.length, 3, 'updates in place');
+  assert.deepEqual(ids(L.upsertButton(c, 'b_sf', btn('b_in'), 'd_one').decks[0].buttons[1].action.children), ['b_s2', 'b_in']);
+  const rm = L.removeButton(c, 'b_s1', 'd_one');
+  assert.deepEqual(ids(rm.config.decks[0].buttons), ['b_sf']);
+  assert.deepEqual(rm.config.buttons, c.buttons);
+  assert.deepEqual(ids(L.restoreButton(rm.config, rm.removed, 'd_one').decks[0].buttons), ['b_s1', 'b_sf']);
+  assert.deepEqual(ids(L.moveButton(c, 'b_s1', 1, 'd_one').decks[0].buttons), ['b_sf', 'b_s1']);
+  assert.deepEqual(L.moveButton(c, 'b_s1', 1, 'd_one').buttons, c.buttons);
+  assert.equal(JSON.stringify(c), before, 'input untouched');
+});
+
+test('addDeck trims and clips the name, refuses a 9th deck and an empty name', () => {
+  const c = L.addDeck(cfg(), '  ' + 'x'.repeat(30) + '  ', 'd_a');
+  assert.deepEqual(c.decks, [{ id: 'd_a', name: 'x'.repeat(24), buttons: [] }]);
+  assert.equal(L.addDeck(cfg(), 'A', 'd_a').decks.length, 1);
+  assert.match(L.addDeck(cfg(), 'Y').decks[0].id, /^d_[0-9a-z]{10}$/);
+  let m = cfg();
+  for (let i = 0; i < 8; i++) m = L.addDeck(m, 'D' + i, 'd_' + i);
+  assert.equal(m.decks.length, 8);
+  assert.equal(L.addDeck(m, 'Ninth', 'd_9'), m);
+  assert.equal(L.addDeck(cfg(), '   ', 'd_a').decks, undefined);
+  assert.deepEqual(L.deckChoices(m).slice(0, 2), [['', 'Main'], ['d_0', 'D0']]);
+  assert.deepEqual(L.deckChoices(cfg()), [['', 'Main']]);
+});
+
+test('renameDeck and removeDeck; Main cannot be removed; countButtons counts folder children', () => {
+  const c = withDecks();
+  assert.equal(L.renameDeck(c, 'd_two', ' Office ').decks[1].name, 'Office');
+  assert.equal(L.renameDeck(c, 'd_gone', 'Z'), c);
+  assert.equal(L.renameDeck(c, 'd_two', ' '), c);
+  const r = L.removeDeck(c, 'd_one');
+  assert.deepEqual(r.decks.map(d => d.id), ['d_two']);
+  assert.deepEqual(r.buttons, c.buttons);
+  assert.equal(L.removeDeck(c, ''), c);
+  assert.equal(L.removeDeck(c, 'd_gone'), c);
+  assert.equal(L.countButtons(c.decks[0].buttons), 3);
+});
+
+test('normLocal keeps a deck id string and drops junk', () => {
+  assert.equal(L.normLocal({ deck: 'd_abc12345' }).deck, 'd_abc12345');
+  for (const junk of [5, null, {}, ['d_a'], 'b_abc', '', 'd_', 'x'.repeat(50)]) assert.equal(L.normLocal({ deck: junk }).deck, '');
 });

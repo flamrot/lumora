@@ -12,7 +12,7 @@ use crate::auth::{DeviceInfo, PairError};
 use crate::errors::{ActionError, ActionResult};
 use crate::host::{live_is_fresh, lock, AdmitGuard, Listen, Shared};
 use crate::store::SaveOutcome;
-use crate::validate::{find_button, Action};
+use crate::validate::Action;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -567,7 +567,7 @@ fn run_press(shared: &Arc<Shared>, p: &Press) -> Option<thread::JoinHandle<()>> 
         push(&p.tx, &p.gone, json!({ "t": "config", "config": *cfg }).to_string());
         return None;
     }
-    let Some(button) = find_button(&cfg.buttons, &p.id) else {
+    let Some(button) = cfg.find_button(&p.id) else {
         reply(Err(ActionError::new("not-found", "That button no longer exists.")));
         return None;
     };
@@ -703,6 +703,22 @@ mod tests {
         let err = a.next("error");
         assert_eq!(err["error"], "invalid");
         assert!(err["message"].as_str().unwrap().contains("http"));
+    }
+
+    #[test]
+    fn a_press_runs_a_button_in_a_folder_inside_another_deck() {
+        let ctx = setup();
+        let mut p = logged_in(&ctx);
+        let mut config = p.next("config")["config"].clone();
+        assert_eq!(config["decks"], json!([]));
+        let rev = config["revision"].as_u64().unwrap();
+        let inner = json!({ "id": "b_innermute", "action": { "type": "media", "key": "mute" } });
+        config["decks"] = json!([{ "id": "d_gamingdeck", "name": "Gaming", "buttons": [{ "id": "b_gamefolder", "action": { "type": "folder", "children": [inner] } }] }]);
+        p.send(json!({ "t": "saveConfig", "req": 1, "rev": rev, "config": config }));
+        assert_eq!(p.next("saved")["rev"], rev + 1);
+        p.send(json!({ "t": "press", "req": 2, "id": "b_innermute", "rev": rev + 1 }));
+        assert_eq!(p.next("result"), json!({ "t": "result", "req": 2, "id": "b_innermute", "ok": true }));
+        assert_eq!(ctx.adapter.calls(), ["media mute"]);
     }
 
     #[test]

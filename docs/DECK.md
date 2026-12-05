@@ -376,3 +376,17 @@ handshake (needs an attacker already relaying the loopback connection; no
 route to that position was found); keeping a weather backoff per city when a
 second city also fails.
 
+## Decks per device (added 2026-12-05)
+
+The shared config keeps its top-level `buttons` (the "Main" deck) and has
+`decks`: at most 8 objects `{ id, name, buttons }`. Deck ids follow the button
+id rule with `d_` for `b_`; names are 1 to 24 UTF-16 units; button ids are
+unique over the whole config and the 200-button limit is the total. The host
+always emits `decks` (possibly empty); a stored config without it loads. A
+press finds its button in any deck (`Config::find_button`).
+
+Which deck a device shows is that device's own local setting (`P.deck`, ''
+for Main): the host keeps no device-to-deck mapping and there is no new
+message. A device whose deck was deleted falls back to Main. Decks are made,
+renamed and deleted from the Settings sheet and saved like any config edit.
+

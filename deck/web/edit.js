@@ -220,7 +220,7 @@ function iconPicker() {
 
 function sheet() {
   const types = TYPES.filter(([v]) => (v !== 'folder' || !D.folderId || D.type === 'folder') && (v !== 'lumora' || S.lumora?.cmds.length || D.type === 'lumora'));
-  const at = D.id && L.locate(S.config, D.id);
+  const at = D.id && L.locate(S.config, D.id, P.deck);
   const form = h('form', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'sh-t', novalidate: true },
     h('h2', { id: 'sh-t', text: D.id ? 'Edit button' : 'Add a button' }),
     h('span', { class: 'lbl', id: 'tl', text: 'What should it do?' }),
@@ -261,7 +261,7 @@ function sheet() {
 
 function validate() {
   const t = D.type;
-  const blocked = L.folderBlock(L.locate(S.config, D.id || D.nid)?.button, t);
+  const blocked = L.folderBlock(L.locate(S.config, D.id || D.nid, P.deck)?.button, t);
   if (blocked) return blocked;
   if (t === 'app' && !D.appId) return 'Choose an app from the list.';
   if (t === 'url') return urlError(D.url);
@@ -279,7 +279,7 @@ function build() {
   else if (t === 'hotkey') action = { type: 'hotkey', keys: L.buildHotkey(D.mods, D.key), toggle: D.toggle, onAir: D.toggle && D.onAir };
   else if (t === 'media') action = { type: 'media', key: D.media };
   else if (t === 'text') action = { type: 'text', text: D.text };
-  else if (t === 'folder') action = { type: 'folder', children: L.folderChildren(S.config, D.id || D.nid) };
+  else if (t === 'folder') action = { type: 'folder', children: L.folderChildren(S.config, D.id || D.nid, P.deck) };
   else if (t === 'photo') action = { type: 'photo' };
   else if (t === 'lumora') action = { type: 'lumora', cmd: D.lcmd, ...(D.lcmd === 'scene' && { scene: D.lscene }) };
   else action = { type: 'system', cmd: 'lock' };
@@ -307,8 +307,8 @@ async function save() {
   const e = validate();
   if (e) return setErr(e, 'label');
   const b = build();
-  let cfg = L.upsertButton(S.config, D.folderId, b);
-  if (D.move) cfg = L.moveButton(cfg, b.id, D.move);
+  let cfg = L.upsertButton(S.config, D.folderId, b, P.deck);
+  if (D.move) cfg = L.moveButton(cfg, b.id, D.move, P.deck);
   const d = D;
   D.busy = true; D.err = ''; redraw();
   const r = await sendConfig(cfg, d);
@@ -322,10 +322,10 @@ async function save() {
 
 async function del() {
   if (L.waitingForRev(D.need, S.config.revision)) return;
-  const at = L.locate(S.config, D.id);
+  const at = L.locate(S.config, D.id, P.deck);
   if (!at) return closeCover();
   const label = labelOf(at.button);
-  const { config, removed } = L.removeButton(S.config, D.id);
+  const { config, removed } = L.removeButton(S.config, D.id, P.deck);
   const d = D;
   D.busy = true; redraw();
   const r = await sendConfig(config, d);
@@ -337,7 +337,7 @@ async function del() {
 }
 
 async function undoDelete(removed, label) {
-  const r = await sendConfig(L.restoreButton(S.config, removed));
+  const r = await sendConfig(L.restoreButton(S.config, removed, P.deck));
   if (r === 'saved') { pendingFocus = removed.button.id; toast('ok', `“${label}” is back`); }
   else toast('err', r, null, 6000);
 }
@@ -346,7 +346,7 @@ async function undoDelete(removed, label) {
 export function openSettings({ opener, z } = {}) {
   const c = S.config;
   const d = { clock: { ...c.clock }, weather: { ...c.weather }, photos: { ...c.photos, night: { ...c.photos.night } } };
-  let confirmForget = false, err = '', busy = false;
+  let confirmForget = false, err = '', busy = false, deckUI = '', nameVal = '';
   const base = { rev: c.revision };
 
   const row = (id, label, control) => h('div', { class: 'row' }, h('label', { for: id, text: label }), control);
@@ -358,6 +358,44 @@ export function openSettings({ opener, z } = {}) {
       Object.assign(chip(isA, () => { fn(true); draw(label + 'a'); }, a), { id: 'c-' + label + 'a' }),
       Object.assign(chip(!isA, () => { fn(false); draw(label + 'b'); }, b), { id: 'c-' + label + 'b' })));
 
+  // New deck / rename / delete: one config save with the current revision, then this device follows the result.
+  async function deckSave(cfg, apply, msg) {
+    busy = true; err = ''; draw();
+    const r = await sendConfig(cfg, { rev: S.config.revision });
+    busy = false;
+    if (S.sheet?.c !== sc) return;
+    if (r !== 'saved') { err = r; return draw(); }
+    apply(); saveLocal(); closeCover(); render(); // closes the sheet: the shared-settings edits above were made on the old revision
+    toast('ok', msg);
+  }
+  function deckGo() {
+    const name = nameVal.trim();
+    if (!name) { err = 'Enter a name for the deck.'; return draw('dname'); }
+    if (deckUI === 'rename') return deckSave(L.renameDeck(S.config, P.deck, name), () => {}, `Deck renamed to “${L.clip24(name)}”`);
+    const id = L.newId(undefined, 'd_'), cfg = L.addDeck(S.config, name, id);
+    if (cfg === S.config) { err = `A PC holds at most ${L.MAX_DECKS} extra decks.`; return draw('dname'); }
+    deckSave(cfg, () => { P.deck = id; S.folder = null; S.page = 0; }, `Deck “${L.clip24(name)}” created`);
+  }
+  const deckBtn = (cls, key, text, fn) => h('button', { type: 'button', class: cls, 'data-f': key, disabled: busy, onclick: fn, text });
+  function deckControls() {
+    const cur = S.config.decks?.find(x => x.id === P.deck);
+    if (!cur && deckUI && deckUI !== 'new') deckUI = ''; // the deck vanished while this sheet was open
+    if (deckUI === 'delete') {
+      const n = L.countButtons(cur.buttons);
+      return h('div', null, h('p', { class: 'note err', role: 'alert', text: `Delete the deck “${cur.name}”${n ? ` and its ${n === 1 ? 'button' : n + ' buttons'}` : ''}? This can't be undone, and other devices showing it go back to Main.` }),
+        h('div', { class: 'acts' }, deckBtn('del', 'ddel-yes', busy ? 'Deleting…' : 'Delete deck', () => deckSave(L.removeDeck(S.config, P.deck), () => { P.deck = ''; S.folder = null; S.page = 0; }, `Deck “${cur.name}” deleted`)),
+          deckBtn('cancel', 'ddel-no', 'Keep', () => { deckUI = ''; draw('ddel'); })));
+    }
+    if (deckUI) return h('div', null, h('label', { for: 's-dname', text: deckUI === 'new' ? 'Name for the new deck' : 'New name for this deck' }),
+      h('input', { id: 's-dname', 'data-f': 'dname', maxlength: '24', autocomplete: 'off', value: nameVal, oninput: e => { nameVal = e.target.value; }, onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); deckGo(); } } }),
+      h('div', { class: 'acts' }, deckBtn('cancel', 'dcancel', 'Cancel', () => { const k = deckUI === 'new' ? 'dnew' : 'dren'; deckUI = ''; err = ''; draw(k); }),
+        deckBtn('save', 'dgo', deckUI === 'new' ? 'Create' : 'Rename', deckGo)));
+    return h('div', { class: 'acts' },
+      deckBtn('cancel', 'dnew', 'New deck', () => { deckUI = 'new'; nameVal = ''; err = ''; draw('dname'); }),
+      cur ? deckBtn('cancel', 'dren', 'Rename', () => { deckUI = 'rename'; nameVal = cur.name; err = ''; draw('dname'); }) : null,
+      cur ? deckBtn('del', 'ddel', 'Delete this deck', () => { deckUI = 'delete'; err = ''; draw('ddel-no'); }) : null);
+  }
+
   function body() {
     const form = h('form', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'st-t', novalidate: true },
       h('h2', { id: 'st-t', text: 'Settings' }),
@@ -365,6 +403,9 @@ export function openSettings({ opener, z } = {}) {
       row('s-big', 'Larger tiles', check('s-big', P.bigTiles, local(v => { P.bigTiles = v; S.page = 0; }))),
       row('s-wid', 'Widgets (clock, calendar, weather)', check('s-wid', !P.gridOnly, local(v => { P.gridOnly = !v; S.page = 0; }))),
       row('s-stats', 'PC stats (CPU, GPU, memory, FPS)', check('s-stats', P.stats, local(v => { P.stats = v; }))),
+      row('s-deck', 'Deck on this device', h('select', { id: 's-deck', 'data-f': 's-deck', onchange: e => { P.deck = e.target.value; S.folder = null; S.page = 0; deckUI = ''; saveLocal(); render(); draw('s-deck'); } },
+        L.deckChoices(S.config).map(([v, n]) => h('option', { value: v, selected: P.deck === v, text: n })))),
+      deckControls(),
       row('s-idle', 'Start photo mode after idle', select('s-idle', P.photoIdleMin, [[0, 'Off'], [5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes']], local(v => { P.photoIdleMin = v; }))),
       h('div', { class: 'row' }, h('span', { text: 'Device name' }), h('span', { class: 'note', text: S.device?.name || P.deviceName || '' })),
       h('span', { class: 'lbl', text: `Shared by every device on ${pcName()}` }),

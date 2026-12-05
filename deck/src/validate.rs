@@ -15,6 +15,7 @@ const MAX_TEXT: usize = 500;
 const MAX_URL: usize = 2000;
 const MAX_CITY: usize = 80;
 const MAX_SCENE: usize = 40;
+const MAX_DECKS: usize = 8;
 const SIZES: [&str; 4] = ["1x1", "2x1", "1x2", "2x2"];
 const MEDIA: [&str; 6] = ["playpause", "next", "prev", "mute", "volup", "voldown"];
 
@@ -26,6 +27,22 @@ pub struct Config {
     pub weather: WeatherCfg,
     pub photos: PhotosCfg,
     pub buttons: Vec<Button>,
+    /// Extra button sets beside the Main one (`buttons`); always serialised so the phone can rely on it.
+    pub decks: Vec<Deck>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Deck {
+    pub id: String,
+    pub name: String,
+    pub buttons: Vec<Button>,
+}
+
+impl Config {
+    /// A button anywhere: Main first, then each deck, folders included.
+    pub fn find_button(&self, id: &str) -> Option<&Button> {
+        find_button(&self.buttons, id).or_else(|| self.decks.iter().find_map(|d| find_button(&d.buttons, id)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -195,8 +212,11 @@ fn time(v: Option<&Value>, where_: &str, def: &str) -> R<String> {
 }
 
 fn valid_id(s: &str) -> bool {
-    let rest = s.strip_prefix("b_").unwrap_or("");
-    s.starts_with("b_") && (8..=40).contains(&rest.len()) && rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    prefixed_id(s, "b_")
+}
+
+fn prefixed_id(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|rest| (8..=40).contains(&rest.len()) && rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
 }
 
 pub(crate) fn valid_app_id(s: &str) -> bool {
@@ -225,7 +245,7 @@ fn button(b: &Value, where_: &str, ctx: &mut Ctx, depth: u8) -> R<Button> {
     }
     ctx.ids.insert(id.clone());
     if ctx.ids.len() > MAX_BUTTONS {
-        return fail(format!("A deck can hold at most {MAX_BUTTONS} buttons."));
+        return fail(format!("All decks together can hold at most {MAX_BUTTONS} buttons."));
     }
     let label = text(m.get("label"), &format!("{where_} label"), MAX_LABEL, Some(""))?;
     let name = if label.is_empty() { where_.to_string() } else { format!("Button \"{label}\"") };
@@ -442,13 +462,16 @@ fn collect_prev(buttons: &[Button], apps: &mut HashSet<String>, scenes: &mut Has
 /// A normalized copy with defaults filled in. Unknown fields are rejected.
 /// `revision` is always 0: the store owns it.
 pub fn validate_config(raw: &Value, opts: &ValidateOpts) -> Result<Config, ConfigError> {
-    let m = obj(raw, "Config", &["version", "revision", "clock", "weather", "photos", "buttons"])?;
+    let m = obj(raw, "Config", &["version", "revision", "clock", "weather", "photos", "buttons", "decks"])?;
     if m.get("version").is_some_and(|v| v.as_f64() != Some(1.0)) {
         return fail("This config was made by a newer Lumora.");
     }
     let mut ctx = Ctx { ids: HashSet::new(), opts, prev_apps: HashSet::new(), prev_scenes: HashSet::new() };
     if let Some(p) = opts.previous {
         collect_prev(&p.buttons, &mut ctx.prev_apps, &mut ctx.prev_scenes);
+        for d in &p.decks {
+            collect_prev(&d.buttons, &mut ctx.prev_apps, &mut ctx.prev_scenes);
+        }
     }
     let clock = sub(m, "clock", "Clock settings", &["city", "h24"])?;
     let weather = sub(m, "weather", "Weather settings", &["city", "units"])?;
@@ -461,11 +484,15 @@ pub fn validate_config(raw: &Value, opts: &ValidateOpts) -> Result<Config, Confi
             _ => return fail("Photo interval must be a whole number of seconds from 3 to 3600."),
         },
     };
-    let buttons = match m.get("buttons") {
+    let buttons = button_list(m.get("buttons"), "Buttons", "Button", &mut ctx)?;
+    let decks = match m.get("decks") {
         None | Some(Value::Null) => &[][..],
-        Some(Value::Array(a)) => a.as_slice(),
-        Some(_) => return fail("Buttons must be a list."),
+        Some(Value::Array(a)) if a.len() <= MAX_DECKS => a.as_slice(),
+        Some(Value::Array(_)) => return fail(format!("There can be at most {MAX_DECKS} extra decks.")),
+        Some(_) => return fail("Decks must be a list."),
     };
+    let mut deck_ids = HashSet::new();
+    let decks = decks.iter().enumerate().map(|(i, d)| deck(d, &format!("Deck {}", i + 1), &mut deck_ids, &mut ctx)).collect::<R<Vec<_>>>()?;
     Ok(Config {
         version: 1,
         revision: 0,
@@ -489,12 +516,36 @@ pub fn validate_config(raw: &Value, opts: &ValidateOpts) -> Result<Config, Confi
                 to: time(night.get("to"), "Night end", "07:00")?,
             },
         },
-        buttons: buttons
-            .iter()
-            .enumerate()
-            .map(|(i, b)| button(b, &format!("Button {}", i + 1), &mut ctx, 0))
-            .collect::<R<Vec<_>>>()?,
+        buttons,
+        decks,
     })
+}
+
+fn button_list(v: Option<&Value>, list: &str, item: &str, ctx: &mut Ctx) -> R<Vec<Button>> {
+    let buttons = match v {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(_) => return fail(format!("{list} must be a list.")),
+    };
+    buttons.iter().enumerate().map(|(i, b)| button(b, &format!("{item} {}", i + 1), ctx, 0)).collect()
+}
+
+fn deck(d: &Value, where_: &str, ids: &mut HashSet<String>, ctx: &mut Ctx) -> R<Deck> {
+    let m = obj(d, where_, &["id", "name", "buttons"])?;
+    let id = match m.get("id") {
+        Some(Value::String(s)) if prefixed_id(s, "d_") => s.clone(),
+        _ => return fail(format!("{where_} has an invalid id.")),
+    };
+    if !ids.insert(id.clone()) {
+        return fail(format!("Two decks share the id \"{id}\"."));
+    }
+    let Some(Value::String(raw)) = m.get("name") else { return fail(format!("{where_} name must be text.")) };
+    let name = text(Some(&json!(raw.trim())), &format!("{where_} name"), MAX_LABEL, None)?;
+    if name.is_empty() {
+        return fail(format!("{where_} needs a name."));
+    }
+    let buttons = button_list(m.get("buttons"), &format!("Deck \"{name}\" buttons"), &format!("Deck \"{name}\" button"), ctx)?;
+    Ok(Deck { id, name, buttons })
 }
 
 /// Depth-first lookup, folders included.
@@ -582,6 +633,66 @@ mod tests {
         assert_eq!(c.weather, WeatherCfg { city: "".into(), units: "C".into() });
         assert!(c.buttons.is_empty());
         assert_eq!(c.photos.interval_sec, 20);
+        assert!(c.decks.is_empty(), "a stored config without decks still loads");
+        assert_eq!(serde_json::to_value(&c).unwrap()["decks"], json!([]), "always emitted");
+    }
+
+    fn with_decks() -> Value {
+        let mut c = good();
+        c["decks"] = json!([
+            { "id": "d_gamingdeck", "name": "  Gaming ", "buttons": [
+                btn(20, json!({ "type": "media", "key": "mute" })),
+                btn(21, json!({ "type": "folder", "children": [btn(22, json!({ "type": "system", "cmd": "lock" }))] })),
+            ] },
+            { "id": "d_kitchen01", "name": "Kitchen", "buttons": [] },
+        ]);
+        c
+    }
+
+    #[test]
+    fn decks_round_trip_and_find_button_reaches_them() {
+        let c = validate_config(&with_decks(), &opts()).unwrap();
+        assert_eq!(c.decks[0].name, "Gaming", "trimmed");
+        assert_eq!(c.find_button("b_button0020").unwrap().action, Action::Media { key: "mute".into() });
+        assert_eq!(c.find_button("b_button0022").unwrap().action, Action::System { cmd: "lock".into() });
+        assert_eq!(c.find_button("b_button0008").unwrap().action, Action::System { cmd: "lock".into() });
+        assert!(c.find_button("b_nothere00").is_none());
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["decks"][1], json!({ "id": "d_kitchen01", "name": "Kitchen", "buttons": [] }));
+        assert_eq!(validate_config(&v, &opts()).unwrap(), c);
+    }
+
+    #[test]
+    fn rejects_bad_decks() {
+        type Mutate = fn(&mut Value);
+        let cases: Vec<(&str, Mutate)> = vec![
+            ("button id shared with main", |c| c["decks"][0]["buttons"][0]["id"] = json!("b_button0001")),
+            ("button id shared across decks", |c| c["decks"][1]["buttons"] = json!([btn(22, json!({ "type": "photo" }))])),
+            ("duplicate deck id", |c| c["decks"][1]["id"] = json!("d_gamingdeck")),
+            ("button prefix on a deck", |c| c["decks"][0]["id"] = json!("b_gamingdeck")),
+            ("short deck id", |c| c["decks"][0]["id"] = json!("d_short")),
+            ("bad char in deck id", |c| c["decks"][0]["id"] = json!("d_gaming.deck")),
+            ("empty name", |c| c["decks"][0]["name"] = json!("   ")),
+            ("missing name", |c| c["decks"][0] = json!({ "id": "d_gamingdeck" })),
+            ("name too long", |c| c["decks"][0]["name"] = json!("x".repeat(25))),
+            ("control char in name", |c| c["decks"][0]["name"] = json!("a\u{7}")),
+            ("unknown deck field", |c| c["decks"][0]["color"] = json!("red")),
+            ("decks not a list", |c| c["decks"] = json!({})),
+            ("bad button in a deck", |c| c["decks"][0]["buttons"][0]["action"]["key"] = json!("eject")),
+            ("nine decks", |c| c["decks"] = json!((0..9).map(|i| json!({ "id": format!("d_deck{i:04}"), "name": "D" })).collect::<Vec<_>>())),
+            ("over 200 buttons in total", |c| c["decks"][1]["buttons"] = json!((0..190).map(|i| btn(i + 100, json!({ "type": "photo" }))).collect::<Vec<_>>())),
+        ];
+        let eight = json!({ "decks": (0..8).map(|i| json!({ "id": format!("d_deck{i:04}"), "name": "D" })).collect::<Vec<_>>() });
+        assert!(validate_config(&eight, &opts()).is_ok());
+        let mut padded = with_decks();
+        padded["decks"][0]["name"] = json!(format!(" {} ", "x".repeat(24)));
+        assert!(validate_config(&padded, &opts()).is_ok(), "24 units after trimming is fine");
+        for (name, mutate) in cases {
+            let mut c = with_decks();
+            mutate(&mut c);
+            let err = validate_config(&c, &opts()).expect_err(name);
+            assert!(!err.0.is_empty(), "{name}");
+        }
     }
 
     #[test]

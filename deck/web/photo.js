@@ -126,7 +126,7 @@ function exit(quiet) {
   setTimeout(() => removeEventListener('click', swallow, true), 700);
   S.page = p.page; S.folder = p.folder; S.down = null;
   render();
-  const photoTile = p.tileId || L.deckItems(S.config, S.folder, false).find(i => i.b?.action.type === 'photo')?.id;
+  const photoTile = p.tileId || L.deckItems(S.config, S.folder, false, P.deck).find(i => i.b?.action.type === 'photo')?.id;
   focusTile(photoTile);
   say('Back to the deck');
 }

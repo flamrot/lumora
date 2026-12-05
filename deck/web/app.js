@@ -83,7 +83,8 @@ function onMessage(m) {
       // Entrance animation once, on the first deck this page shows; removed so later renders do not replay it.
       if (!S.config && !introDone) { introDone = true; root.classList.add('deck-intro'); setTimeout(() => root.classList.remove('deck-intro'), 1200); }
       S.config = m.config;
-      if (S.folder && !L.listOf(S.config, S.folder)) S.folder = null;
+      if (P.deck && !S.config.decks?.some(d => d.id === P.deck)) { P.deck = ''; saveLocal(); } // deleted on another device: back to Main
+      if (S.folder && !L.listOf(S.config, S.folder, P.deck)) S.folder = null;
       if (S.view === 'pair') setTimeout(goDeck, 1200);
       else if (S.view !== 'deck') goDeck();
       else render();
@@ -181,7 +182,7 @@ visualViewport?.addEventListener('resize', relayout);
 document.addEventListener('fullscreenchange', relayout);
 
 // ---- rendering ----
-const btnById = id => S.config && L.locate(S.config, id)?.button;
+const btnById = id => S.config && L.locate(S.config, id, P.deck)?.button;
 const isToggle = b => b.action.type === 'hotkey' && b.action.toggle;
 const capOf = b => { const c = S.caps?.[b.action.type]; return c && c.ok === false ? c : null; };
 const lumoraMissing = a => !!S.lumora && (!S.lumora.cmds.includes(a.cmd) || (a.cmd === 'scene' && !S.lumora.scenes.includes(a.scene)));
@@ -294,7 +295,7 @@ let toastEl = null, toastT = 0, undoAlive = false;
 export function render() {
   syncHistory();
   if (S.view !== 'deck' || !S.config) return;
-  const items = L.deckItems(S.config, S.folder, S.edit);
+  const items = L.deckItems(S.config, S.folder, S.edit, P.deck);
   const cells = items.reduce((n, t) => n + dims(t, 99, 99).reduce((x, y) => x * y), 0);
   const lay = computeLayout(innerWidth, innerHeight, S.ins, { big: P.bigTiles, gridOnly: P.gridOnly, items: cells });
   S.L = lay;

@@ -52,17 +52,23 @@ export const DISCORD = [['Mute mic', 'f13', 'mic', 'Discord mic', true], ['Deafe
 
 const clone = v => structuredClone(v);
 
-export function listOf(cfg, folderId) {
-  if (!folderId) return cfg.buttons;
-  const f = cfg.buttons.find(b => b.id === folderId && b.action.type === 'folder');
+// The button list a device is rooted at: the deck with this id, else Main (cfg.buttons), also when the deck was deleted elsewhere.
+export const rootOf = (cfg, deckId) => (deckId && cfg.decks?.find(d => d.id === deckId)?.buttons) || cfg.buttons;
+
+// The helpers below take the device's deck id as their last, optional argument ('' or undefined = Main).
+export function listOf(cfg, folderId, deck) {
+  const root = rootOf(cfg, deck);
+  if (!folderId) return root;
+  const f = root.find(b => b.id === folderId && b.action.type === 'folder');
   return f ? f.action.children : null;
 }
 
-// -> { list, index, button, parentId } or null. Searches the root and one folder level.
-export function locate(cfg, id) {
-  let i = cfg.buttons.findIndex(b => b.id === id);
-  if (i >= 0) return { list: cfg.buttons, index: i, button: cfg.buttons[i], parentId: null };
-  for (const f of cfg.buttons) {
+// -> { list, index, button, parentId } or null. Searches the deck's root and one folder level.
+export function locate(cfg, id, deck) {
+  const root = rootOf(cfg, deck);
+  let i = root.findIndex(b => b.id === id);
+  if (i >= 0) return { list: root, index: i, button: root[i], parentId: null };
+  for (const f of root) {
     if (f.action.type !== 'folder') continue;
     i = f.action.children.findIndex(b => b.id === id);
     if (i >= 0) return { list: f.action.children, index: i, button: f.action.children[i], parentId: f.id };
@@ -71,35 +77,35 @@ export function locate(cfg, id) {
 }
 
 // Replace the button with the same id wherever it is, or append it to the folder (root when null).
-export function upsertButton(cfg, folderId, btn) {
+export function upsertButton(cfg, folderId, btn, deck) {
   const c = clone(cfg);
-  const at = locate(c, btn.id);
+  const at = locate(c, btn.id, deck);
   if (at) at.list[at.index] = clone(btn);
-  else (listOf(c, folderId) || c.buttons).push(clone(btn));
+  else (listOf(c, folderId, deck) || rootOf(c, deck)).push(clone(btn));
   return c;
 }
 
-export function removeButton(cfg, id) {
+export function removeButton(cfg, id, deck) {
   const c = clone(cfg);
-  const at = locate(c, id);
+  const at = locate(c, id, deck);
   if (!at) return { config: c, removed: null };
   at.list.splice(at.index, 1);
   return { config: c, removed: { button: at.button, parentId: at.parentId, index: at.index } };
 }
 
 // Undo a removeButton. If the folder it lived in is gone, it goes back at the end of the root.
-export function restoreButton(cfg, removed) {
+export function restoreButton(cfg, removed, deck) {
   const c = clone(cfg);
-  if (locate(c, removed.button.id)) return c;
-  const list = listOf(c, removed.parentId);
+  if (locate(c, removed.button.id, deck)) return c;
+  const list = listOf(c, removed.parentId, deck);
   if (list) list.splice(Math.min(removed.index, list.length), 0, clone(removed.button));
-  else c.buttons.push(clone(removed.button));
+  else rootOf(c, deck).push(clone(removed.button));
   return c;
 }
 
-export function moveButton(cfg, id, delta) {
+export function moveButton(cfg, id, delta, deck) {
   const c = clone(cfg);
-  const at = locate(c, id);
+  const at = locate(c, id, deck);
   if (!at || !delta) return c;
   const to = Math.max(0, Math.min(at.list.length - 1, at.index + delta));
   at.list.splice(at.index, 1);
@@ -107,20 +113,41 @@ export function moveButton(cfg, id, delta) {
   return c;
 }
 
-// 'b_' + 10 base36 chars. rand(n) must return n random bytes.
+// ---- decks: Main is cfg.buttons, the rest are cfg.decks = [{ id, name, buttons }] (at most MAX_DECKS) ----
+
+export const MAX_DECKS = 8;
+export const deckChoices = cfg => [['', 'Main'], ...(cfg.decks || []).map(d => [d.id, d.name])];
+// Buttons in a list, folders' children included.
+export const countButtons = list => list.reduce((n, b) => n + 1 + (b.action.type === 'folder' ? b.action.children.length : 0), 0);
+
+// A new empty deck, or the config unchanged when there are already MAX_DECKS or the name is empty.
+export function addDeck(cfg, name, id = newId(undefined, 'd_')) {
+  const n = clip24(String(name).trim());
+  if (!n || (cfg.decks || []).length >= MAX_DECKS) return cfg;
+  return { ...clone(cfg), decks: [...clone(cfg.decks || []), { id, name: n, buttons: [] }] };
+}
+export function renameDeck(cfg, id, name) {
+  const n = clip24(String(name).trim());
+  return !n || !cfg.decks?.some(d => d.id === id) ? cfg : { ...clone(cfg), decks: cfg.decks.map(d => d.id === id ? { ...clone(d), name: n } : clone(d)) };
+}
+// Drops the deck and its buttons. Main ('' or an unknown id) cannot be removed.
+export const removeDeck = (cfg, id) => cfg.decks?.some(d => d.id === id) ? { ...clone(cfg), decks: clone(cfg.decks.filter(d => d.id !== id)) } : cfg;
+
+// 'b_' (or the prefix, 'd_' for decks) + 10 base36 chars. rand(n) must return n random bytes.
 // The host always sends km/h (windKmh); show mph when the weather is in °F.
 export const windText = w => w.units === 'F' ? Math.round(w.windKmh / 1.609344) + ' mph' : Math.round(w.windKmh) + ' km/h';
 
-export function newId(rand = n => crypto.getRandomValues(new Uint8Array(n))) {
-  return 'b_' + Array.from(rand(10), b => (b % 36).toString(36)).join('');
+export function newId(rand = n => crypto.getRandomValues(new Uint8Array(n)), prefix = 'b_') {
+  return prefix + Array.from(rand(10), b => (b % 36).toString(36)).join('');
 }
 
 // Deck items for the current view: Back first inside a folder, Add last in edit mode.
-export function deckItems(cfg, folderId, edit) {
+export function deckItems(cfg, folderId, edit, deck) {
   const out = [];
-  const f = folderId && cfg.buttons.find(b => b.id === folderId);
+  const root = rootOf(cfg, deck);
+  const f = folderId && root.find(b => b.id === folderId);
   if (f) out.push({ kind: 'back', id: '__back', label: f.label || 'Folder' });
-  for (const b of (f ? f.action.children : cfg.buttons)) out.push({ kind: 'btn', id: b.id, size: b.size, b });
+  for (const b of (f ? f.action.children : root)) out.push({ kind: 'btn', id: b.id, size: b.size, b });
   if (edit) out.push({ kind: 'add', id: '__add' });
   return out;
 }
@@ -144,7 +171,7 @@ export function clip24(s) {
 // True while a stale reply named a newer revision (need) than the config this phone has shown (rev): saving now would overwrite it.
 export const waitingForRev = (need, rev) => need != null && !(rev >= need);
 // Children of the folder with this id, so a retried save keeps buttons added meanwhile.
-export const folderChildren = (cfg, id) => locate(cfg, id || '')?.button.action.children || [];
+export const folderChildren = (cfg, id, deck) => locate(cfg, id || '', deck)?.button.action.children || [];
 export const folderBlock = (orig, type) => orig?.action.type === 'folder' && type !== 'folder' && orig.action.children.length ? `Delete the ${orig.action.children.length === 1 ? 'button' : orig.action.children.length + ' buttons'} in this folder first, or keep this a folder.` : '';
 export const lumoraLabel = (cmd, scene) => cmd === 'scene' && scene ? clip24(scene) : lumoraRow(cmd)?.[2] || 'Lumora';
 // '' when the action is valid: a known cmd, and a scene of 1..40 chars when and only when cmd is "scene".
@@ -278,6 +305,7 @@ export function normLocal(v) {
     gridOnly: o.gridOnly === true,
     stats: o.stats !== false,
     hintDone: o.hintDone === true,
+    deck: typeof o.deck === 'string' && /^d_[A-Za-z0-9_-]{8,40}$/.test(o.deck) ? o.deck : '',
     toggles,
     photoIdleMin: [0, 5, 10, 15].includes(o.photoIdleMin) ? o.photoIdleMin : 0,
   };
