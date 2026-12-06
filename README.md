@@ -78,5 +78,9 @@ lumora --shots DIR            save a screenshot of every tab
 
 ## Third-party
 
-- `assets/pawnio/SmbusPIIX4.bin` is from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
+- `assets/pawnio/SmbusPIIX4.bin`, `AMDFamily17.bin` and `LpcIO.bin` are from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
 - `assets/fonts/` holds the Barlow fonts, SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
+
+## License
+
+Lumora is MIT licensed (see `LICENSE`). Bundled third-party files keep their own licenses, listed above.
