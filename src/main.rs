@@ -826,10 +826,24 @@ fn main() -> anyhow::Result<()> {
         viewport = viewport.with_position([-32000.0, -32000.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // Wayland ignores "hide window", so hiding to the tray needs X11: open the
+    // window through XWayland, then give child processes the real variable back.
+    #[cfg(target_os = "linux")]
+    let wayland = std::env::var_os("DISPLAY").and(std::env::var_os("WAYLAND_DISPLAY"));
+    #[cfg(target_os = "linux")]
+    if wayland.is_some() {
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
     let result = eframe::run_native(
         "Lumora",
         options,
-        Box::new(move |cc| Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))),
+        Box::new(move |cc| {
+            #[cfg(target_os = "linux")]
+            if let Some(w) = wayland {
+                std::env::set_var("WAYLAND_DISPLAY", w);
+            }
+            Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))
+        }),
     );
     log::line(&format!("window closed; exiting ({:?})", result.as_ref().err()));
     // Every exit path (also closing the window when there's no tray icon)

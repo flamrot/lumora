@@ -75,6 +75,8 @@ windows-sys = { version = "0.59", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev"] }
 libc = "0.2"
+# Tray icon (StatusNotifierItem); already in the tree through egui's accessibility.
+zbus = "4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }
