@@ -28,9 +28,9 @@ pub fn caps() -> Caps {
     if cfg!(windows) {
         Caps { fans: true, power: true, audio_per_app: true, overlay: true, autostart: true, ram_lighting: true, game_profiles: true, clips: true, deck: true }
     } else {
-        // Linux: sound, power, fans, games work; overlay and RAM lighting are planned.
+        // Linux: sound, power, fans, games, clips; the overlay is MangoHud; RAM lighting is planned.
         let linux = cfg!(target_os = "linux");
-        Caps { fans: linux, power: linux && have("powerprofilesctl"), audio_per_app: linux, overlay: false, autostart: true, ram_lighting: false, game_profiles: linux, clips: linux, deck: true }
+        Caps { fans: linux, power: linux && have("powerprofilesctl"), audio_per_app: linux, overlay: mangohud(), autostart: true, ram_lighting: false, game_profiles: linux, clips: linux, deck: true }
     }
 }
 
@@ -41,6 +41,14 @@ pub fn autostart_label() -> &'static str {
     } else {
         "Start at login"
     }
+}
+
+/// The Linux overlay is MangoHud's (see platform/unix/overlay.rs).
+fn mangohud() -> bool {
+    #[cfg(not(windows))]
+    return crate::overlay::available();
+    #[cfg(windows)]
+    false
 }
 
 /// Is this program on PATH?
