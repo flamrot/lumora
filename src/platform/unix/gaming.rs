@@ -46,6 +46,20 @@ const HELPERS: &[&str] = &[
 
 /// (pid, exe) of the running game, if any: a descendant of a Steam `reaper`.
 fn find_game() -> Option<(u32, String)> {
+    // Many callers ask often; scanning /proc each time is wasteful.
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<(u32, String)>)>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, r)) = c.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(2) {
+            return r.clone();
+        }
+    }
+    let r = scan_game();
+    *c = Some((std::time::Instant::now(), r.clone()));
+    r
+}
+
+fn scan_game() -> Option<(u32, String)> {
     let pids = all_pids();
     let reapers: Vec<u32> = pids
         .iter()

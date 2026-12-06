@@ -188,19 +188,50 @@ pub fn apply(cfg: &ClipsConfig) {
 fn monitor() {
     loop {
         // finish_recording locks the state itself, so run it after the guard is gone.
-        let finished = {
+        let work = {
             let mut s = st();
             tick(&mut s)
         };
-        if let Some(r) = finished {
+        // Slow work (stopping and starting recorders) happens without the lock,
+        // so the UI's status() never waits on it.
+        if let Some(r) = work.finished {
             finish_recording(r, Duration::from_secs(5), true);
+        }
+        if let Some(children) = work.stop {
+            stop_children(children, Duration::from_secs(3));
+        }
+        if let Some(cfg) = work.start {
+            let res = start_replay(&cfg);
+            let mut s = st();
+            match res {
+                Ok(r) if s.cfg.mode != ReplayMode::Off && key(&s.cfg) == key(&cfg) => {
+                    s.err = None;
+                    s.replay = Some(r);
+                }
+                Ok(r) => {
+                    // Settings changed while it was starting: let the next tick sort it out.
+                    drop(s);
+                    stop_children(r.children, Duration::from_secs(3));
+                }
+                Err(e) => {
+                    s.err = Some(e);
+                    s.err_cfg = Some(cfg);
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(500));
     }
 }
 
-fn tick(s: &mut State) -> Option<Rec> {
-    let mut finished = None;
+#[derive(Default)]
+struct Work {
+    finished: Option<Rec>,
+    stop: Option<Vec<Child>>,
+    start: Option<ClipsConfig>,
+}
+
+fn tick(s: &mut State) -> Work {
+    let mut work = Work::default();
     // Reap dead processes.
     if let Some(r) = &mut s.replay {
         if let Some(code) = r.children.iter_mut().find_map(|c| c.try_wait().ok().flatten()) {
@@ -222,7 +253,7 @@ fn tick(s: &mut State) -> Option<Rec> {
             if !tail.is_empty() && fs::metadata(&r.hidden).map_or(true, |m| m.len() < 4096) {
                 s.err = Some(format!("The recording stopped: {tail}"));
             }
-            finished = Some(r);
+            work.finished = Some(r);
         }
     }
     if s.saving > 0 && s.saving_since.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
@@ -235,27 +266,18 @@ fn tick(s: &mut State) -> Option<Rec> {
     if let Some(r) = &s.replay {
         if !wanted || key(&r.cfg) != key(&cfg) {
             if let Some(r) = s.replay.take() {
-                stop_children(r.children, Duration::from_secs(3));
+                work.stop = Some(r.children);
             }
         }
     }
     if wanted && s.replay.is_none() && s.err_cfg.as_ref().map_or(true, |e| key(e) != key(&cfg) || e.mode != cfg.mode) {
-        match start_replay(&cfg) {
-            Ok(r) => {
-                s.err = None;
-                s.replay = Some(r);
-            }
-            Err(e) => {
-                s.err = Some(e);
-                s.err_cfg = Some(cfg);
-            }
-        }
+        work.start = Some(cfg);
     }
     if !wanted && s.rec.is_none() && s.replay.is_none() && s.err_cfg.is_none() {
         // Nothing is wanted: a stale failure message has no meaning.
         s.err = None;
     }
-    finished
+    work
 }
 
 fn tools() -> &'static Tools {
@@ -583,9 +605,12 @@ fn gsr_saved_reader(out: std::process::ChildStdout) {
 }
 
 fn stop_children(mut children: Vec<Child>, timeout: Duration) {
-    if let Some(first) = children.first() {
-        unsafe {
-            libc::kill(first.id() as i32, libc::SIGINT);
+    // A child that already exited was reaped: its pid may belong to someone else now.
+    if let Some(first) = children.first_mut() {
+        if first.try_wait().ok().flatten().is_none() {
+            unsafe {
+                libc::kill(first.id() as i32, libc::SIGINT);
+            }
         }
     }
     let end = Instant::now() + timeout;
@@ -613,6 +638,11 @@ pub fn save_clip() {
     let seconds = r.cfg.seconds;
     let backend = r.backend;
     if backend == Backend::Gsr {
+        // Before the recorder installs its handler SIGUSR1 would kill it.
+        if r.started.elapsed() < Duration::from_millis(2500) {
+            s.transient = Some(("The recorder is still starting, try again in a moment.".into(), Instant::now() + Duration::from_secs(4)));
+            return;
+        }
         if let Some(c) = r.children.first() {
             unsafe {
                 libc::kill(c.id() as i32, libc::SIGUSR1);

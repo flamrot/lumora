@@ -3,7 +3,6 @@
 //! previous profile afterwards.
 
 pub use crate::power_types::*;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -14,8 +13,7 @@ static WATCHER: AtomicBool = AtomicBool::new(false);
 static BOOST: Mutex<Option<String>> = Mutex::new(None);
 
 fn ctl(args: &[&str]) -> Option<String> {
-    let o = Command::new("powerprofilesctl").args(args).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    crate::platform::output_timeout("powerprofilesctl", args, Duration::from_secs(4))
 }
 
 fn name(mode: Mode) -> &'static str {
@@ -29,11 +27,11 @@ fn name(mode: Mode) -> &'static str {
 pub fn current() -> State {
     let plan = ctl(&["get"]).unwrap_or_default();
     let mode = Mode::ALL.into_iter().find(|m| name(*m) == plan);
-    State { mode, plan_name: plan, game_boost: BOOST.lock().unwrap().is_some() }
+    State { mode, plan_name: plan, game_boost: BOOST.lock().unwrap_or_else(|p| p.into_inner()).is_some() }
 }
 
 pub fn set(mode: Mode) -> bool {
-    *BOOST.lock().unwrap() = None;
+    *BOOST.lock().unwrap_or_else(|p| p.into_inner()) = None;
     ctl(&["set", name(mode)]).is_some()
 }
 
@@ -44,15 +42,17 @@ fn ensure_watcher() {
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(3));
         let want = GAME_SWITCH.load(Ordering::SeqCst) && crate::gaming::fullscreen_app_in_front();
-        let mut boost = BOOST.lock().unwrap();
-        if want && boost.is_none() {
+        // Never hold the lock across powerprofilesctl: the UI reads it too.
+        let boosted = BOOST.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if want && !boosted {
             if let Some(prev) = ctl(&["get"]).filter(|p| p != "performance") {
                 if ctl(&["set", "performance"]).is_some() {
-                    *boost = Some(prev);
+                    *BOOST.lock().unwrap_or_else(|p| p.into_inner()) = Some(prev);
                 }
             }
-        } else if !want {
-            if let Some(prev) = boost.take() {
+        } else if !want && boosted {
+            let prev = BOOST.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(prev) = prev {
                 ctl(&["set", &prev]);
             }
         }
@@ -73,7 +73,7 @@ pub fn recover() {
 
 pub fn shutdown() {
     GAME_SWITCH.store(false, Ordering::SeqCst);
-    if let Some(prev) = BOOST.lock().unwrap().take() {
+    if let Some(prev) = BOOST.lock().unwrap_or_else(|p| p.into_inner()).take() {
         ctl(&["set", &prev]);
     }
 }

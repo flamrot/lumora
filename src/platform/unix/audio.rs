@@ -4,7 +4,6 @@
 pub use crate::audio_types::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::process::Command as Proc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -17,8 +16,7 @@ static MIC_CB: Mutex<Option<fn(bool, bool)>> = Mutex::new(None);
 static INDEX: Mutex<BTreeMap<String, (Vec<u32>, Vec<u32>)>> = Mutex::new(BTreeMap::new());
 
 fn pactl(args: &[&str]) -> Option<String> {
-    let out = Proc::new("pactl").args(args).env("LC_ALL", "C").output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    crate::platform::output_timeout("pactl", args, Duration::from_secs(3))
 }
 
 fn pactl_json(what: &str) -> Option<Vec<Value>> {
@@ -78,14 +76,13 @@ fn poll() -> Snapshot {
     };
     let def_sink = pactl(&["get-default-sink"]).unwrap_or_default();
     let def_src = pactl(&["get-default-source"]).unwrap_or_default();
-    snap.outputs = devices(sinks, &def_sink, true);
-    snap.inputs = devices(sources, &def_src, false);
+    snap.outputs = devices(sinks.clone(), &def_sink, true);
+    snap.inputs = devices(sources.clone(), &def_src, false);
 
     let sink_name = |idx: u64, list: &[Value]| -> Option<String> {
         list.iter().find(|s| s.get("index").and_then(Value::as_u64) == Some(idx)).and_then(|s| s.get("name")?.as_str().map(String::from))
     };
-    let raw_sinks = pactl_json("sinks").unwrap_or_default();
-    let raw_sources = pactl_json("sources").unwrap_or_default();
+    let (raw_sinks, raw_sources) = (sinks, sources);
 
     let mut apps: BTreeMap<String, App> = BTreeMap::new();
     let mut idx: BTreeMap<String, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
@@ -129,11 +126,11 @@ fn run(cmd: Command) {
     match cmd {
         Command::DeviceVolume { id, volume } => {
             let kind = if sink_exists(&id) { "sink" } else { "source" };
-            pactl(&[&format!("set-{kind}-volume"), &id, &pct(volume)]);
+            pactl(&[&format!("set-{kind}-volume"), "--", &id, &pct(volume)]);
         }
         Command::DeviceMute { id, muted } => {
             let kind = if sink_exists(&id) { "sink" } else { "source" };
-            pactl(&[&format!("set-{kind}-mute"), &id, if muted { "1" } else { "0" }]);
+            pactl(&[&format!("set-{kind}-mute"), "--", &id, if muted { "1" } else { "0" }]);
         }
         Command::AppVolume { key, volume } => {
             for i in ids(&key).0 {
@@ -170,12 +167,25 @@ fn run(cmd: Command) {
             }
         }
     }
-    // Refresh right away so the sliders don't snap back.
-    *SNAP.lock().unwrap() = Some(Arc::new(poll()));
+}
+
+/// Slider drags send many volume commands: only the last one per target matters.
+fn coalesce(cmds: Vec<Command>) -> Vec<Command> {
+    let mut out: Vec<Command> = Vec::new();
+    for c in cmds {
+        let same = |o: &Command| match (o, &c) {
+            (Command::DeviceVolume { id: a, .. }, Command::DeviceVolume { id: b, .. }) => a == b,
+            (Command::AppVolume { key: a, .. }, Command::AppVolume { key: b, .. }) => a == b,
+            _ => false,
+        };
+        out.retain(|o| !same(o));
+        out.push(c);
+    }
+    out
 }
 
 fn sink_exists(id: &str) -> bool {
-    pactl(&["get-sink-volume", id]).is_some()
+    pactl(&["get-sink-volume", "--", id]).is_some()
 }
 
 pub fn spawn() {
@@ -189,7 +199,17 @@ pub fn spawn() {
         loop {
             let wait = if WATCH.load(Ordering::Relaxed) { Duration::from_millis(700) } else { Duration::from_secs(5) };
             match rx.recv_timeout(wait) {
-                Ok(cmd) => run(cmd),
+                Ok(first) => {
+                    let mut batch = vec![first];
+                    while let Ok(more) = rx.try_recv() {
+                        batch.push(more);
+                    }
+                    for cmd in coalesce(batch) {
+                        run(cmd);
+                    }
+                    // Refresh once so the sliders don't snap back.
+                    *SNAP.lock().unwrap() = Some(Arc::new(poll()));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if WATCH.load(Ordering::Relaxed) {
                         *SNAP.lock().unwrap() = Some(Arc::new(poll()));

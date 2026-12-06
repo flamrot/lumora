@@ -16,7 +16,6 @@ pub struct GpuReading {
 }
 
 use std::path::PathBuf;
-use std::process::Command;
 
 enum Backend {
     Amd { dev: PathBuf, hwmon: PathBuf },
@@ -41,14 +40,25 @@ pub fn find_amd() -> Option<(PathBuf, PathBuf)> {
 }
 
 fn nvidia_query() -> Option<GpuReading> {
-    let o = Command::new("nvidia-smi")
-        .args(["--query-gpu=utilization.gpu,clocks.gr,temperature.gpu,power.draw,memory.used,memory.total", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
-    if !o.status.success() {
-        return None;
+    // nvidia-smi is slow and can wedge with the driver: ask at most every 1.5 s.
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<GpuReading>)>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, r)) = *c {
+        if at.elapsed() < std::time::Duration::from_millis(1500) {
+            return r;
+        }
     }
-    let text = String::from_utf8_lossy(&o.stdout);
+    let r = nvidia_run();
+    *c = Some((std::time::Instant::now(), r));
+    r
+}
+
+fn nvidia_run() -> Option<GpuReading> {
+    let text = crate::platform::output_timeout(
+        "nvidia-smi",
+        &["--query-gpu=utilization.gpu,clocks.gr,temperature.gpu,power.draw,memory.used,memory.total", "--format=csv,noheader,nounits"],
+        std::time::Duration::from_secs(3),
+    )?;
     let f: Vec<f32> = text.lines().next()?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
     if f.len() < 6 {
         return None;

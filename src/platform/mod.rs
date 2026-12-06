@@ -47,3 +47,35 @@ pub fn autostart_label() -> &'static str {
 fn have(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
+
+/// Run a helper program and return its stdout, killing it if it takes longer
+/// than `limit` (a wedged driver or D-Bus call must not hang a worker or the UI).
+#[cfg(not(windows))]
+pub fn output_timeout(program: &str, args: &[&str], limit: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    // Read on a thread so a large output can't fill the pipe and stall the child.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        let _ = tx.send(s);
+    });
+    match rx.recv_timeout(limit) {
+        Ok(text) => child.wait().ok()?.success().then(|| text.trim().to_string()),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
