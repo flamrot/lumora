@@ -747,7 +747,11 @@ fn replay_card(ui: &mut Ui, cfg: &mut ClipsConfig, status: &Status) {
         });
         if !status.hotkeys_ok {
             ui.label(
-                RichText::new("Another app may be using the clip hotkeys.")
+                RichText::new(if cfg!(windows) {
+                    "Another app may be using the clip hotkeys."
+                } else {
+                    "Global hotkeys aren't available here yet; use the buttons."
+                })
                     .small()
                     .color(MUTED),
             );

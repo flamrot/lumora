@@ -1,9 +1,27 @@
-//! Clip recording (Linux/macOS: planned; PipeWire screencast / ScreenCaptureKit).
+//! Clip recording on Linux, by driving existing command-line tools.
+//!
+//! Backends (first usable one wins):
+//! - `gpu-screen-recorder`: its own replay buffer (SIGUSR1 saves), works on
+//!   X11 and on Wayland (KMS capture).
+//! - `ffmpeg` with `x11grab` (X11 sessions): encodes 1 s MPEG-TS segments
+//!   into a small wrapping ring directory; saving concatenates the newest
+//!   segments with `-c copy`.
+//! - `wf-recorder` piped into `ffmpeg` (wlroots Wayland compositors), same
+//!   segment ring.
+//!
+//! Manual recordings run as a separate process writing a hidden file that is
+//! renamed when stopped. Global hotkeys are not implemented (no portal / X11
+//! binding crate is available), so the buttons are the only trigger.
+//! Other platforms (macOS) report that capture isn't available yet.
 
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::clips_types::ClipsConfig;
+use crate::clips_types::{ClipCodec, ClipQuality, ClipResolution, ClipsConfig, ReplayMode};
 
 #[derive(Clone, Debug, Default)]
 pub struct Status {
@@ -22,23 +40,790 @@ pub struct Status {
     pub library_rev: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Gsr,
+    X11,
+    Wf,
+}
+
+struct Tools {
+    ffmpeg: bool,
+    gsr: bool,
+    wf: bool,
+    x11grab: bool,
+    pulse: bool,
+    x264: bool,
+    x265: bool,
+    screen: Option<(u32, u32)>,
+}
+
+struct Replay {
+    children: Vec<Child>,
+    dir: PathBuf,
+    log: PathBuf,
+    cfg: ClipsConfig,
+    backend: Backend,
+    started: Instant,
+    encoder: String,
+    size: (u32, u32),
+}
+
+struct Rec {
+    children: Vec<Child>,
+    log: PathBuf,
+    hidden: PathBuf,
+    since: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    cfg: ClipsConfig,
+    tools: Option<&'static Tools>,
+    replay: Option<Replay>,
+    rec: Option<Rec>,
+    /// Sticky failure; cleared when settings change.
+    err: Option<String>,
+    /// The settings the failed (or impossible) start was made with.
+    err_cfg: Option<ClipsConfig>,
+    transient: Option<(String, Instant)>,
+    last_clip: Option<PathBuf>,
+    rev: u64,
+    saving: u32,
+    saving_since: Option<Instant>,
+    buffered: (f32, Option<Instant>),
+    monitor: bool,
+}
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static TOOLS: OnceLock<Tools> = OnceLock::new();
+
+fn st() -> MutexGuard<'static, State> {
+    STATE.get_or_init(|| Mutex::new(State::default())).lock().unwrap_or_else(|p| p.into_inner())
+}
+
 pub fn status() -> Status {
-    Status::default()
+    let mut s = st();
+    let mut out = Status { hotkeys_ok: false, library_rev: s.rev, last_clip: s.last_clip.clone(), saving: s.saving, ..Status::default() };
+    out.recording_since = s.rec.as_ref().map(|r| r.since);
+    if let Some(r) = &s.replay {
+        out.running = r.started.elapsed() > Duration::from_millis(1500);
+        out.starting = !out.running;
+        out.encoder = r.encoder.clone();
+        out.width = r.size.0;
+        out.height = r.size.1;
+        out.fps = r.cfg.fps as f32;
+    }
+    if s.rec.is_some() {
+        out.running = true;
+        out.starting = false;
+    }
+    if let Some((_, until)) = &s.transient {
+        if Instant::now() > *until {
+            s.transient = None;
+        }
+    }
+    out.error = s.transient.as_ref().map(|t| t.0.clone()).or_else(|| s.err.clone());
+    if out.running {
+        let stale = s.buffered.1.map_or(true, |t| t.elapsed() > Duration::from_millis(900));
+        if stale {
+            let b = match &s.replay {
+                Some(r) if r.backend != Backend::Gsr => {
+                    let n = segments(&r.dir).len() as f32;
+                    n.min(r.cfg.seconds as f32)
+                }
+                Some(r) => r.started.elapsed().as_secs_f32().min(r.cfg.seconds as f32),
+                None => 0.0,
+            };
+            s.buffered = (b, Some(Instant::now()));
+        }
+        out.buffered = s.buffered.0;
+    }
+    out
 }
-pub fn apply(_cfg: &ClipsConfig) {}
-pub fn save_clip() {}
-pub fn toggle_record() {}
-pub fn shutdown(_timeout: Duration) {}
+
+/// Where clips are saved.
 pub fn folder(cfg: &ClipsConfig) -> PathBuf {
-    cfg.folder.clone().map(PathBuf::from).unwrap_or_else(|| dirs::video_dir().unwrap_or_default().join("Lumora"))
+    if let Some(f) = cfg.folder.as_ref().filter(|f| !f.trim().is_empty()) {
+        return PathBuf::from(f);
+    }
+    dirs::video_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Videos")).join("Lumora")
 }
+
 pub fn fmt_secs(s: f64) -> String {
-    format!("{} s", s.round() as u64)
+    let s = s.round() as u64;
+    if s >= 60 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+fn replay_root() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Lumora").join("replay")
+}
+
+/// Settings that need a restart of the capture process when they change.
+fn key(cfg: &ClipsConfig) -> ClipsConfig {
+    let mut k = cfg.clone();
+    k.mode = ReplayMode::Always;
+    k.sound = Default::default();
+    k
+}
+
+pub fn apply(cfg: &ClipsConfig) {
+    let mut s = st();
+    s.cfg = cfg.clone();
+    if s.err_cfg.as_ref().is_some_and(|e| key(e) != key(cfg) || e.mode != cfg.mode) {
+        s.err = None;
+        s.err_cfg = None;
+    }
+    if !s.monitor {
+        s.monitor = true;
+        let _ = fs::remove_dir_all(replay_root());
+        std::thread::Builder::new().name("clips".into()).spawn(monitor).ok();
+    }
+}
+
+fn monitor() {
+    loop {
+        {
+            let mut s = st();
+            tick(&mut s);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn tick(s: &mut State) {
+    // Reap dead processes.
+    if let Some(r) = &mut s.replay {
+        if let Some(code) = r.children.iter_mut().find_map(|c| c.try_wait().ok().flatten()) {
+            let tail = log_tail(&r.log);
+            let cfg = r.cfg.clone();
+            if let Some(mut r) = s.replay.take() {
+                for c in &mut r.children {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            s.err = Some(format!("The recorder stopped ({code}){}", if tail.is_empty() { String::new() } else { format!(": {tail}") }));
+            s.err_cfg = Some(cfg);
+        }
+    }
+    if s.rec.as_mut().is_some_and(|r| r.children.iter_mut().any(|c| c.try_wait().ok().flatten().is_some())) {
+        if let Some(r) = s.rec.take() {
+            let tail = log_tail(&r.log);
+            if !tail.is_empty() && fs::metadata(&r.hidden).map_or(true, |m| m.len() < 4096) {
+                s.err = Some(format!("The recording stopped: {tail}"));
+            }
+            finish_recording(r, Duration::from_secs(5), true);
+        }
+    }
+    if s.saving > 0 && s.saving_since.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+        s.saving = 0;
+    }
+
+    // Start/stop the replay buffer to match the settings.
+    let cfg = s.cfg.clone();
+    let wanted = cfg.mode != ReplayMode::Off;
+    if let Some(r) = &s.replay {
+        if !wanted || key(&r.cfg) != key(&cfg) {
+            if let Some(r) = s.replay.take() {
+                stop_children(r.children, Duration::from_secs(3));
+            }
+        }
+    }
+    if wanted && s.replay.is_none() && s.err_cfg.as_ref().map_or(true, |e| key(e) != key(&cfg) || e.mode != cfg.mode) {
+        match start_replay(&cfg) {
+            Ok(r) => {
+                s.err = None;
+                s.replay = Some(r);
+            }
+            Err(e) => {
+                s.err = Some(e);
+                s.err_cfg = Some(cfg);
+            }
+        }
+    }
+    if !wanted && s.rec.is_none() && s.replay.is_none() && s.err_cfg.is_none() {
+        // Nothing is wanted: a stale failure message has no meaning.
+        s.err = None;
+    }
+}
+
+fn tools() -> &'static Tools {
+    TOOLS.get_or_init(detect_tools)
+}
+
+fn which(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+}
+
+fn out_of(cmd: &mut Command) -> String {
+    cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+
+fn detect_tools() -> Tools {
+    let ffmpeg = which("ffmpeg");
+    let (mut x11grab, mut pulse, mut x264, mut x265) = (false, false, false, false);
+    if ffmpeg {
+        let dev = out_of(Command::new("ffmpeg").args(["-hide_banner", "-devices"]));
+        x11grab = dev.contains("x11grab");
+        pulse = dev.contains("pulse");
+        let enc = out_of(Command::new("ffmpeg").args(["-hide_banner", "-encoders"]));
+        x264 = enc.contains("libx264");
+        x265 = enc.contains("libx265");
+    }
+    let screen = if std::env::var_os("DISPLAY").is_some() { screen_size() } else { None };
+    Tools { ffmpeg, gsr: which("gpu-screen-recorder"), wf: which("wf-recorder"), x11grab, pulse, x264, x265, screen }
+}
+
+fn screen_size() -> Option<(u32, u32)> {
+    if which("xdotool") {
+        let o = out_of(Command::new("xdotool").arg("getdisplaygeometry"));
+        let mut it = o.split_whitespace().filter_map(|x| x.parse::<u32>().ok());
+        if let (Some(w), Some(h)) = (it.next(), it.next()) {
+            return Some((w, h));
+        }
+    }
+    if which("xrandr") {
+        let o = out_of(&mut Command::new("xrandr"));
+        // "Screen 0: minimum 16 x 16, current 2560 x 1440, maximum ..."
+        let cur = o.split("current ").nth(1)?;
+        let mut it = cur.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).filter_map(|x| x.parse::<u32>().ok());
+        return Some((it.next()?, it.next()?));
+    }
+    None
+}
+
+fn pick_backend(t: &Tools) -> Result<Backend, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("Clip recording isn't available on this system yet.".into());
+    }
+    let wayland = std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let x11 = std::env::var_os("DISPLAY").is_some() && !wayland;
+    if t.gsr {
+        return Ok(Backend::Gsr);
+    }
+    if x11 {
+        if !t.ffmpeg {
+            return Err("Install ffmpeg (or gpu-screen-recorder) to record clips.".into());
+        }
+        if !t.x11grab {
+            return Err("This ffmpeg has no x11grab support. Install a full ffmpeg or gpu-screen-recorder.".into());
+        }
+        return Ok(Backend::X11);
+    }
+    if wayland {
+        if t.wf && t.ffmpeg {
+            return Ok(Backend::Wf);
+        }
+        return Err("Recording on Wayland needs gpu-screen-recorder (or wf-recorder plus ffmpeg on wlroots desktops). Install gpu-screen-recorder.".into());
+    }
+    Err("No graphical session found to record.".into())
+}
+
+fn encoder_for(t: &Tools, cfg: &ClipsConfig, backend: Backend) -> Result<(String, &'static str), String> {
+    let hevc = cfg.codec == ClipCodec::Hevc;
+    if backend == Backend::Gsr {
+        return Ok((format!("gpu-screen-recorder {}", if hevc { "HEVC" } else { "H.264" }), if hevc { "hevc" } else { "h264" }));
+    }
+    if hevc && t.x265 {
+        Ok(("x265 (CPU) HEVC".into(), "libx265"))
+    } else if t.x264 {
+        Ok(("x264 (CPU) H.264".into(), "libx264"))
+    } else {
+        Err("This ffmpeg has no libx264 encoder. Install a full ffmpeg.".into())
+    }
+}
+
+fn open_log(path: &Path) -> Stdio {
+    fs::File::create(path).map(Stdio::from).unwrap_or_else(|_| Stdio::null())
+}
+
+fn log_tail(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(2)..].join(" / ");
+    tail.chars().take(220).collect()
+}
+
+fn quality_gsr(q: ClipQuality) -> &'static str {
+    match q {
+        ClipQuality::Standard => "medium",
+        ClipQuality::High => "high",
+        ClipQuality::Max => "very_high",
+    }
+}
+
+/// Source and output size, from the screen size when it is known.
+fn out_size(t: &Tools, cfg: &ClipsConfig) -> (u32, u32) {
+    match t.screen {
+        Some((w, h)) => cfg.output_size(w, h),
+        None => (0, 0),
+    }
+}
+
+/// Everything the ffmpeg-based backends put in front of the output.
+/// Returns the children that were started (producer first).
+fn spawn_ffmpeg(t: &Tools, cfg: &ClipsConfig, backend: Backend, enc: &str, output: &[String], log: &Path) -> Result<Vec<Child>, String> {
+    let fps = cfg.fps.clamp(10, 144);
+    let mut children: Vec<Child> = Vec::new();
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin", "-y"].map(String::from).to_vec();
+    let sh = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match backend {
+        Backend::X11 => {
+            args.extend(sh(&["-thread_queue_size", "512", "-f", "x11grab", "-framerate"]));
+            args.push(fps.to_string());
+            args.extend(sh(&["-draw_mouse", "1", "-i"]));
+            args.push(std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into()));
+        }
+        Backend::Wf => {
+            let mut wf = Command::new("wf-recorder");
+            let kbps = cfg.bitrate_kbps(t.screen.map_or(1920, |s| s.0), t.screen.map_or(1080, |s| s.1));
+            wf.args(["-m", "mpegts", "-f", "/dev/stdout", "-c", enc, "-r", &fps.to_string(), "-p", "preset=veryfast", "-p"])
+                .arg(format!("b={kbps}k"))
+                .arg("-p")
+                .arg(format!("g={fps}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(open_log(&log.with_extension("wf.log")));
+            let mut child = wf.spawn().map_err(|e| format!("Couldn't start wf-recorder: {e}"))?;
+            let out = child.stdout.take().ok_or("wf-recorder gave no output")?;
+            children.push(child);
+            args.extend(sh(&["-f", "mpegts", "-i", "pipe:0"]));
+            return finish_ffmpeg(t, cfg, backend, enc, output, log, args, Some(out), children);
+        }
+        Backend::Gsr => return Err("internal: gsr has its own process".into()),
+    }
+    finish_ffmpeg(t, cfg, backend, enc, output, log, args, None, children)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ffmpeg(
+    t: &Tools,
+    cfg: &ClipsConfig,
+    backend: Backend,
+    enc: &str,
+    output: &[String],
+    log: &Path,
+    mut args: Vec<String>,
+    stdin: Option<std::process::ChildStdout>,
+    mut children: Vec<Child>,
+) -> Result<Vec<Child>, String> {
+    let fps = cfg.fps.clamp(10, 144);
+    let mut audio: Vec<String> = Vec::new();
+    if t.pulse {
+        if cfg.game_audio {
+            audio.push(cfg.output_device.as_ref().map_or("@DEFAULT_MONITOR@".to_string(), |d| format!("{d}.monitor")));
+        }
+        if cfg.mic {
+            audio.push(cfg.mic_device.clone().unwrap_or_else(|| "@DEFAULT_SOURCE@".into()));
+        }
+    }
+    for a in &audio {
+        args.extend(["-thread_queue_size", "512", "-f", "pulse", "-i", a].map(String::from));
+    }
+    let mut vf = String::new();
+    if backend == Backend::X11 {
+        let h = match cfg.resolution {
+            ClipResolution::Native => 0,
+            ClipResolution::P1080 => 1080,
+            ClipResolution::P720 => 720,
+        };
+        if h > 0 {
+            vf = format!("scale=-2:'min(ih,{h})'");
+        }
+    }
+    let n = audio.len();
+    if n == 2 {
+        args.extend(["-filter_complex", "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[a]", "-map", "0:v", "-map", "[a]"].map(String::from));
+    } else if n == 1 {
+        args.extend(["-map", "0:v", "-map", "1:a"].map(String::from));
+    } else {
+        args.extend(["-map", "0:v"].map(String::from));
+    }
+    if backend == Backend::Wf {
+        args.extend(["-c:v", "copy"].map(String::from));
+    } else {
+        if !vf.is_empty() {
+            args.extend(["-vf".to_string(), vf]);
+        }
+        let (w, h) = out_size(t, cfg);
+        let kbps = cfg.bitrate_kbps(w.max(1280), h.max(720));
+        args.extend(["-c:v", enc, "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g"].map(String::from));
+        args.push(fps.to_string());
+        args.extend(["-sc_threshold", "0", "-b:v"].map(String::from));
+        args.push(format!("{kbps}k"));
+        args.extend(["-maxrate".to_string(), format!("{}k", kbps * 3 / 2), "-bufsize".to_string(), format!("{}k", kbps * 2)]);
+        if enc == "libx265" {
+            args.extend(["-tag:v", "hvc1"].map(String::from));
+        }
+    }
+    if n > 0 {
+        args.extend(["-c:a", "aac", "-b:a", "160k"].map(String::from));
+    }
+    args.extend(output.iter().cloned());
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(&args).stdout(Stdio::null()).stderr(open_log(log));
+    match stdin {
+        Some(s) => cmd.stdin(Stdio::from(s)),
+        None => cmd.stdin(Stdio::null()),
+    };
+    match cmd.spawn() {
+        Ok(c) => {
+            children.push(c);
+            Ok(children)
+        }
+        Err(e) => {
+            for c in &mut children {
+                let _ = c.kill();
+            }
+            Err(format!("Couldn't start ffmpeg: {e}"))
+        }
+    }
+}
+
+fn gsr_args(cfg: &ClipsConfig, replay: bool, out: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["-w", "screen", "-f"].map(String::from).to_vec();
+    a.push(cfg.fps.clamp(10, 144).to_string());
+    let mut audio = Vec::new();
+    if cfg.game_audio {
+        audio.push(cfg.output_device.as_ref().map_or("default_output".to_string(), |d| format!("device:{d}.monitor")));
+    }
+    if cfg.mic {
+        audio.push(cfg.mic_device.as_ref().map_or("default_input".to_string(), |d| format!("device:{d}")));
+    }
+    if !audio.is_empty() {
+        a.push("-a".into());
+        a.push(audio.join("|"));
+    }
+    a.extend(["-k", if cfg.codec == ClipCodec::Hevc { "hevc" } else { "h264" }, "-q", quality_gsr(cfg.quality), "-c", "mp4"].map(String::from));
+    if replay {
+        a.push("-r".into());
+        a.push(cfg.seconds.clamp(5, 1200).to_string());
+    }
+    a.push("-o".into());
+    a.push(out.display().to_string());
+    a
+}
+
+fn start_replay(cfg: &ClipsConfig) -> Result<Replay, String> {
+    let t = tools();
+    let backend = pick_backend(t)?;
+    let (encoder, enc) = encoder_for(t, cfg, backend)?;
+    let root = replay_root();
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).map_err(|e| format!("Couldn't create {}: {e}", root.display()))?;
+    let log = root.join("capture.log");
+    let size = out_size(t, cfg);
+    let children = match backend {
+        Backend::Gsr => {
+            let dir = folder(cfg);
+            fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+            let mut child = Command::new("gpu-screen-recorder")
+                .args(gsr_args(cfg, true, &dir))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(open_log(&log))
+                .spawn()
+                .map_err(|e| format!("Couldn't start gpu-screen-recorder: {e}"))?;
+            if let Some(out) = child.stdout.take() {
+                std::thread::spawn(move || gsr_saved_reader(out));
+            }
+            vec![child]
+        }
+        _ => {
+            let n = cfg.seconds + 4;
+            let output: Vec<String> = [
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-segment_wrap",
+                &n.to_string(),
+                "-segment_format",
+                "mpegts",
+                "-reset_timestamps",
+                "1",
+            ]
+            .map(String::from)
+            .into_iter()
+            .chain([root.join("seg%04d.ts").display().to_string()])
+            .collect();
+            spawn_ffmpeg(t, cfg, backend, enc, &output, &log)?
+        }
+    };
+    Ok(Replay { children, dir: root, log, cfg: cfg.clone(), backend, started: Instant::now(), encoder, size })
+}
+
+/// gpu-screen-recorder prints the path of each saved replay; rename it to
+/// Lumora's naming and tell the library.
+fn gsr_saved_reader(out: std::process::ChildStdout) {
+    for line in BufReader::new(out).lines().map_while(Result::ok) {
+        let p = PathBuf::from(line.trim());
+        if !p.is_file() {
+            continue;
+        }
+        let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dest = unique_name(&dir, "Screen");
+        let final_path = if fs::rename(&p, &dest).is_ok() { dest } else { p };
+        let mut s = st();
+        s.last_clip = Some(final_path);
+        s.rev += 1;
+        s.saving = s.saving.saturating_sub(1);
+    }
+}
+
+fn stop_children(mut children: Vec<Child>, timeout: Duration) {
+    if let Some(first) = children.first() {
+        unsafe {
+            libc::kill(first.id() as i32, libc::SIGINT);
+        }
+    }
+    let end = Instant::now() + timeout;
+    loop {
+        if children.iter_mut().all(|c| c.try_wait().ok().flatten().is_some()) {
+            return;
+        }
+        if Instant::now() > end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for c in &mut children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+pub fn save_clip() {
+    let mut s = st();
+    let Some(r) = &s.replay else {
+        s.transient = Some(("Turn the replay on to save a clip.".into(), Instant::now() + Duration::from_secs(5)));
+        return;
+    };
+    let seconds = r.cfg.seconds;
+    let backend = r.backend;
+    if backend == Backend::Gsr {
+        if let Some(c) = r.children.first() {
+            unsafe {
+                libc::kill(c.id() as i32, libc::SIGUSR1);
+            }
+        }
+        s.saving += 1;
+        s.saving_since = Some(Instant::now());
+        return;
+    }
+    // Newest `seconds + 1` non-empty segments (the last one is still growing).
+    let segs = segments(&r.dir);
+    if segs.len() < 2 {
+        s.transient = Some(("Nothing buffered yet.".into(), Instant::now() + Duration::from_secs(4)));
+        return;
+    }
+    let take: Vec<PathBuf> = segs[segs.len().saturating_sub(seconds as usize + 1)..].to_vec();
+    let out_dir = folder(&r.cfg);
+    let work = r.dir.join(format!("save-{}", s.rev + u64::from(s.saving) + 1));
+    s.saving += 1;
+    s.saving_since = Some(Instant::now());
+    drop(s);
+    std::thread::Builder::new()
+        .name("clips-save".into())
+        .spawn(move || {
+            let res = write_clip(&take, &work, &out_dir);
+            let mut s = st();
+            s.saving = s.saving.saturating_sub(1);
+            match res {
+                Ok(p) => {
+                    s.last_clip = Some(p);
+                    s.rev += 1;
+                }
+                Err(e) => s.transient = Some((e, Instant::now() + Duration::from_secs(8))),
+            }
+        })
+        .ok();
+}
+
+/// Non-empty ring segments, oldest first (by modification time).
+fn segments(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut v: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "ts"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            (m.len() > 0).then(|| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    v.sort();
+    v.into_iter().map(|x| x.1).collect()
+}
+
+fn write_clip(segs: &[PathBuf], work: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(work).map_err(|e| format!("Couldn't save the clip: {e}"))?;
+    fs::create_dir_all(out_dir).map_err(|e| format!("Couldn't create {}: {e}", out_dir.display()))?;
+    // Copy first: the ring keeps overwriting its files.
+    let mut list = String::new();
+    for (i, s) in segs.iter().enumerate() {
+        let to = work.join(format!("{i:04}.ts"));
+        if fs::copy(s, &to).is_ok() {
+            list.push_str(&format!("file '{}'\n", to.display().to_string().replace('\'', "'\\''")));
+        }
+    }
+    let list_path = work.join("list.txt");
+    let result = (|| {
+        fs::write(&list_path, list).map_err(|e| format!("Couldn't save the clip: {e}"))?;
+        let dest = unique_name(out_dir, "Screen");
+        let hidden = out_dir.join(format!(".{}.part", dest.file_name().and_then(|n| n.to_str()).unwrap_or("clip")));
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&list_path)
+            .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(&hidden)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Couldn't run ffmpeg: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&hidden);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("ffmpeg couldn't write the clip: {}", err.lines().last().unwrap_or("unknown error")));
+        }
+        fs::rename(&hidden, &dest).map_err(|e| format!("Couldn't save the clip: {e}"))?;
+        Ok(dest)
+    })();
+    let _ = fs::remove_dir_all(work);
+    result
+}
+
+/// "<dir>/Screen 2026-12-06 14-03-09.mp4", with " (2)" if taken.
+fn unique_name(dir: &Path, game: &str) -> PathBuf {
+    let base = format!("{game} {}", local_stamp());
+    let mut p = dir.join(format!("{base}.mp4"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{base} ({n}).mp4"));
+        n += 1;
+    }
+    p
+}
+
+fn local_stamp() -> String {
+    unsafe {
+        let now: libc::time_t = libc::time(std::ptr::null_mut());
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        if libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
+            return "0000-00-00 00-00-00".into();
+        }
+        let tm = tm.assume_init();
+        format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+}
+
+pub fn toggle_record() {
+    let mut s = st();
+    if let Some(r) = s.rec.take() {
+        s.saving += 1;
+        s.saving_since = Some(Instant::now());
+        drop(s);
+        std::thread::Builder::new()
+            .name("clips-rec-stop".into())
+            .spawn(move || {
+                finish_recording(r, Duration::from_secs(10), false);
+                let mut s = st();
+                s.saving = s.saving.saturating_sub(1);
+            })
+            .ok();
+        return;
+    }
+    let cfg = s.cfg.clone();
+    match start_recording(&cfg) {
+        Ok(r) => {
+            s.rec = Some(r);
+        }
+        Err(e) => s.transient = Some((e, Instant::now() + Duration::from_secs(8))),
+    }
+}
+
+fn start_recording(cfg: &ClipsConfig) -> Result<Rec, String> {
+    let t = tools();
+    let backend = pick_backend(t)?;
+    let (_, enc) = encoder_for(t, cfg, backend)?;
+    let dir = folder(cfg);
+    fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    let root = replay_root();
+    fs::create_dir_all(&root).map_err(|e| format!("Couldn't create {}: {e}", root.display()))?;
+    let log = root.join("record.log");
+    let hidden = dir.join(format!(".rec-{}.mp4", local_stamp()));
+    let children = match backend {
+        Backend::Gsr => {
+            let child = Command::new("gpu-screen-recorder")
+                .args(gsr_args(cfg, false, &hidden))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(open_log(&log))
+                .spawn()
+                .map_err(|e| format!("Couldn't start gpu-screen-recorder: {e}"))?;
+            vec![child]
+        }
+        _ => {
+            let output = vec!["-movflags".to_string(), "+faststart".into(), "-f".into(), "mp4".into(), hidden.display().to_string()];
+            spawn_ffmpeg(t, cfg, backend, enc, &output, &log)?
+        }
+    };
+    Ok(Rec { children, log, hidden, since: Instant::now() })
+}
+
+/// Stop a recording (graceful, so the MP4 is finished) and move it into place.
+fn finish_recording(mut r: Rec, timeout: Duration, already_dead: bool) {
+    if !already_dead {
+        stop_children(std::mem::take(&mut r.children), timeout);
+    } else {
+        stop_children(std::mem::take(&mut r.children), Duration::from_secs(2));
+    }
+    let ok = fs::metadata(&r.hidden).map(|m| m.len() > 0).unwrap_or(false);
+    if !ok {
+        let _ = fs::remove_file(&r.hidden);
+        let tail = log_tail(&r.log);
+        st().transient = Some((format!("Nothing was recorded{}", if tail.is_empty() { String::new() } else { format!(": {tail}") }), Instant::now() + Duration::from_secs(8)));
+        return;
+    }
+    let dir = r.hidden.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dest = unique_name(&dir, "Screen");
+    let final_path = if fs::rename(&r.hidden, &dest).is_ok() { dest } else { r.hidden.clone() };
+    let mut s = st();
+    s.last_clip = Some(final_path);
+    s.rev += 1;
+}
+
+pub fn shutdown(timeout: Duration) {
+    let (replay, rec) = {
+        let mut s = st();
+        s.cfg.mode = ReplayMode::Off;
+        (s.replay.take(), s.rec.take())
+    };
+    let end = Instant::now() + timeout;
+    if let Some(r) = replay {
+        stop_children(r.children, Duration::from_secs(2).min(timeout));
+    }
+    if let Some(r) = rec {
+        finish_recording(r, timeout, false);
+    }
+    while st().saving > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = fs::remove_dir_all(replay_root());
 }
 
 pub mod library {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::time::SystemTime;
+
+    use super::which;
 
     #[derive(Clone, Debug)]
     pub struct Clip {
@@ -50,19 +835,124 @@ pub mod library {
         pub seconds: Option<f64>,
         pub file_id: Option<FileId>,
     }
+    /// (device, inode, is-reliable)
     pub type FileId = (u64, u128, bool);
-    pub fn strong_id(_id: &FileId) -> bool {
-        false
+    pub fn strong_id(id: &FileId) -> bool {
+        id.2
     }
-    pub fn recycle_verified(_path: &Path, _size: u64, _modified: SystemTime, _id: FileId, _bulk: bool) -> Deleted {
-        Deleted::Failed
+
+    pub fn file_info(path: &Path) -> Option<(u64, SystemTime, FileId)> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        Some((m.len(), m.modified().ok()?, (m.dev(), u128::from(m.ino()), true)))
     }
-    pub fn file_info(_path: &Path) -> Option<(u64, SystemTime, FileId)> {
+
+    /// Delete only if the file is still the one the list showed.
+    pub fn recycle_verified(path: &Path, size: u64, modified: SystemTime, id: FileId, _bulk: bool) -> Deleted {
+        match file_info(path) {
+            Some((s, m, i)) if s == size && m == modified && i == id => delete(path),
+            _ => Deleted::Failed,
+        }
+    }
+
+    /// Clips in `dir`, newest first.
+    pub fn list(dir: &Path) -> Vec<Clip> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dir) else { return out };
+        for e in rd.flatten() {
+            let path = e.path();
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') || path.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("mp4")) != Some(true) {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            // "Game 2026-11-30 21-04-55 (2)" -> "Game"
+            let base = match name.rsplit_once(" (") {
+                Some((b, n)) if n.ends_with(')') && n[..n.len() - 1].chars().all(|c| c.is_ascii_digit()) => b,
+                _ => name.as_str(),
+            };
+            let mut parts = base.rsplitn(3, ' ');
+            let (time, date, rest) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next());
+            let stamp = |s: &str, widths: [usize; 3]| {
+                let f: Vec<&str> = s.split('-').collect();
+                f.len() == 3 && f.iter().zip(widths).all(|(x, w)| x.len() == w && x.chars().all(|c| c.is_ascii_digit()))
+            };
+            let game = match rest {
+                Some(g) if stamp(date, [4, 2, 2]) && stamp(time, [2, 2, 2]) => g.to_string(),
+                _ => String::new(),
+            };
+            let info = file_info(&path);
+            out.push(Clip {
+                seconds: mp4_seconds(&path),
+                file_id: info.map(|i| i.2),
+                size: info.map_or(meta.len(), |i| i.0),
+                modified: info.map_or_else(|| meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), |i| i.1),
+                path,
+                name,
+                game,
+            });
+        }
+        out.sort_by(|a, b| b.modified.cmp(&a.modified));
+        out
+    }
+
+    /// Length from the MP4's movie header (moov/mvhd).
+    fn mp4_seconds(path: &Path) -> Option<f64> {
+        let mut f = File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        let mut pos = 0u64;
+        while pos + 8 <= len {
+            f.seek(SeekFrom::Start(pos)).ok()?;
+            let mut h = [0u8; 16];
+            f.read_exact(&mut h[..8]).ok()?;
+            let mut size = u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+            let kind = [h[4], h[5], h[6], h[7]];
+            let mut header = 8;
+            if size == 1 {
+                f.read_exact(&mut h[8..16]).ok()?;
+                size = u64::from_be_bytes(h[8..16].try_into().ok()?);
+                header = 16;
+            } else if size == 0 {
+                size = len - pos;
+            }
+            if size < header || size > len - pos {
+                return None;
+            }
+            if &kind == b"moov" {
+                let mut p = pos + header;
+                while p + 8 <= pos + size {
+                    f.seek(SeekFrom::Start(p)).ok()?;
+                    let mut b = [0u8; 8];
+                    f.read_exact(&mut b).ok()?;
+                    let s = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                    if &b[4..8] == b"mvhd" {
+                        let mut v = [0u8; 32];
+                        f.read_exact(&mut v).ok()?;
+                        let (scale, dur) = if v[0] == 1 {
+                            (f64::from(u32::from_be_bytes(v[20..24].try_into().ok()?)), u64::from_be_bytes(v[24..32].try_into().ok()?) as f64)
+                        } else {
+                            (f64::from(u32::from_be_bytes(v[12..16].try_into().ok()?)), f64::from(u32::from_be_bytes(v[16..20].try_into().ok()?)))
+                        };
+                        return (scale > 0.0).then(|| dur / scale);
+                    }
+                    if s < 8 || s > pos + size - p {
+                        return None;
+                    }
+                    p += s;
+                }
+                return None;
+            }
+            pos += size;
+        }
         None
     }
-    pub fn list(_dir: &Path) -> Vec<Clip> {
-        Vec::new()
-    }
+
     pub fn local_date(time: SystemTime) -> Option<(u16, u16, u16)> {
         let seconds = match time.duration_since(SystemTime::UNIX_EPOCH) {
             Ok(elapsed) => i128::from(elapsed.as_secs()),
@@ -76,12 +966,89 @@ pub mod library {
         let local = unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()).as_ref()? };
         Some(((local.tm_year + 1900).try_into().ok()?, (local.tm_mon + 1) as u16, local.tm_mday as u16))
     }
-    pub fn thumbnail(_path: &Path, _width: i32) -> Option<(usize, usize, Vec<u8>)> {
+
+    /// A frame near the start as RGBA (needs ffmpeg).
+    pub fn thumbnail(path: &Path, width: i32) -> Option<(usize, usize, Vec<u8>)> {
+        if !which("ffmpeg") {
+            return None;
+        }
+        for seek in ["1", "0"] {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-v", "error", "-nostdin", "-ss", seek, "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-vf"])
+                .arg(format!("scale={}:-2", width.max(16)))
+                .args(["-f", "image2pipe", "-vcodec", "ppm", "-"]);
+            let data = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?.stdout;
+            if let Some(img) = parse_ppm(&data) {
+                return Some(img);
+            }
+        }
         None
     }
-    pub fn play(_path: &Path) {}
-    pub fn reveal(_path: &Path) {}
-    pub fn open_folder(_dir: &Path) {}
+
+    fn parse_ppm(d: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+        // "P6\nW H\n255\n" then RGB bytes.
+        let mut pos = 0;
+        let mut tok = Vec::new();
+        while tok.len() < 4 {
+            while d.get(pos)?.is_ascii_whitespace() {
+                pos += 1;
+            }
+            let start = pos;
+            while !d.get(pos)?.is_ascii_whitespace() {
+                pos += 1;
+            }
+            tok.push(std::str::from_utf8(&d[start..pos]).ok()?.to_owned());
+        }
+        pos += 1;
+        if tok[0] != "P6" {
+            return None;
+        }
+        let (w, h): (usize, usize) = (tok[1].parse().ok()?, tok[2].parse().ok()?);
+        let rgb = d.get(pos..pos + w * h * 3)?;
+        let mut out = Vec::with_capacity(w * h * 4);
+        for px in rgb.chunks_exact(3) {
+            out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        Some((w, h, out))
+    }
+
+    fn open(arg: &Path) {
+        let _ = Command::new("xdg-open").arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+
+    pub fn play(path: &Path) {
+        open(path);
+    }
+
+    pub fn reveal(path: &Path) {
+        // The file manager's own "show item" call, else just open the folder.
+        if which("dbus-send") {
+            let uri = format!("file://{}", pct_encode(&path.display().to_string()));
+            let ok = Command::new("dbus-send")
+                .args(["--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"])
+                .arg(format!("array:string:{uri}"))
+                .arg("string:")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return;
+            }
+        }
+        if let Some(dir) = path.parent() {
+            open(dir);
+        }
+    }
+
+    pub fn open_folder(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        open(dir);
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Deleted {
         Yes,
@@ -90,7 +1057,79 @@ pub mod library {
         OneAtATime,
         KeptRenamed,
     }
-    pub fn delete(_path: &Path) -> Deleted {
-        Deleted::Failed
+
+    fn pct_encode(s: &str) -> String {
+        let mut o = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+                o.push(b as char);
+            } else {
+                o.push_str(&format!("%{b:02X}"));
+            }
+        }
+        o
+    }
+
+    fn quiet(cmd: &mut Command) -> bool {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
+    /// Move to the trash (can be restored): `gio trash`, `trash-put`, or the
+    /// freedesktop home trash by hand.
+    pub fn delete(path: &Path) -> Deleted {
+        if !path.exists() {
+            return Deleted::Failed;
+        }
+        if which("gio") && quiet(Command::new("gio").arg("trash").arg("--").arg(path)) {
+            return Deleted::Yes;
+        }
+        if which("trash-put") && quiet(Command::new("trash-put").arg("--").arg(path)) {
+            return Deleted::Yes;
+        }
+        if home_trash(path) {
+            Deleted::Yes
+        } else {
+            Deleted::Failed
+        }
+    }
+
+    fn home_trash(path: &Path) -> bool {
+        let Some(data) = dirs::data_dir() else { return false };
+        let (files, info) = (data.join("Trash/files"), data.join("Trash/info"));
+        if std::fs::create_dir_all(&files).is_err() || std::fs::create_dir_all(&info).is_err() {
+            return false;
+        }
+        let Ok(abs) = std::fs::canonicalize(path) else { return false };
+        let stem = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut name = stem.clone();
+        let mut n = 1;
+        while files.join(&name).exists() || info.join(format!("{name}.trashinfo")).exists() {
+            n += 1;
+            name = format!("{stem}.{n}");
+        }
+        let date = {
+            let (y, mo, d) = local_date(SystemTime::now()).unwrap_or((1970, 1, 1));
+            let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            // Time of day in local time: ask libc again for the fields.
+            let t = secs as libc::time_t;
+            let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+            let (h, mi, s) = unsafe {
+                match libc::localtime_r(&t, tm.as_mut_ptr()).as_ref() {
+                    Some(tm) => (tm.tm_hour, tm.tm_min, tm.tm_sec),
+                    None => (0, 0, 0),
+                }
+            };
+            format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
+        };
+        let text = format!("[Trash Info]\nPath={}\nDeletionDate={date}\n", pct_encode(&abs.display().to_string()));
+        let info_path = info.join(format!("{name}.trashinfo"));
+        if std::fs::write(&info_path, text).is_err() {
+            return false;
+        }
+        if std::fs::rename(&abs, files.join(&name)).is_err() {
+            let _ = std::fs::remove_file(&info_path);
+            return false;
+        }
+        true
     }
 }

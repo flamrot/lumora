@@ -10,6 +10,12 @@ mod gpu_adlx;
 pub mod live;
 pub mod superio;
 
+/// Current GPU temperature (Linux; for fan curves).
+#[cfg(not(windows))]
+pub fn gpu_temperature() -> Option<f32> {
+    gpu_adlx::temperature()
+}
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -150,7 +156,7 @@ impl Sampler {
                 None
             }
         };
-        let superio = if !with_fans {
+        let superio = if !with_fans || cfg!(not(windows)) {
             None
         } else {
             match superio::SuperIo::open() {
@@ -172,6 +178,16 @@ impl Sampler {
             },
         };
         Self { cpu, gpu, etw, superio, warnings, fps_history: VecDeque::new(), fps_key: None, target_pid: None }
+    }
+
+    #[cfg(windows)]
+    fn read_fans(&self) -> Vec<superio::Fan> {
+        self.superio.as_ref().map(|s| s.fans()).unwrap_or_default()
+    }
+
+    #[cfg(not(windows))]
+    fn read_fans(&self) -> Vec<superio::Fan> {
+        crate::fans::read_fans()
     }
 
     /// Measure FPS for a specific process (e.g. from the CLI, where the
@@ -245,7 +261,7 @@ impl Sampler {
             ram_used_gb: mem.map(|m| m.0),
             ram_total_gb: mem.map(|m| m.1),
             fans: if with_fans {
-                self.superio.as_ref().map(|s| s.fans()).unwrap_or_default()
+                self.read_fans()
             } else {
                 Vec::new()
             },
