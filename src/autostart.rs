@@ -194,28 +194,36 @@ fn install_copy() -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Copy `src` over `dst`. If `dst` is in use (Lumora still running from
-/// it), ask that copy to quit cleanly and retry for a few seconds.
+/// Install `src` as `dst` without ever leaving a truncated `dst` (the
+/// elevated logon task runs it): copy to .new, move the old exe aside (allowed
+/// even while it runs), move .new into place. A running installed copy is
+/// then asked to quit so the new one can start.
 fn replace_file(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
-    match std::fs::copy(src, dst) {
-        Ok(_) => return Ok(()),
-        // 32 = ERROR_SHARING_VIOLATION: the installed exe is running. Any
-        // other failure (disk full, blocked by security software) is
-        // reported as is, without touching the running Lumora.
-        Err(e) if e.raw_os_error() != Some(32) => return Err(e.into()),
-        Err(_) => {}
+    let new = dst.with_extension("exe.new");
+    let old = dst.with_extension("exe.old");
+    std::fs::copy(src, &new)?;
+    // 32 = ERROR_SHARING_VIOLATION: the installed exe is running.
+    let running = std::fs::OpenOptions::new().write(true).open(dst).err().and_then(|e| e.raw_os_error()) == Some(32);
+    // Not running: one atomic replace (MoveFileEx REPLACE_EXISTING), no moment without an exe.
+    if !running && std::fs::rename(&new, dst).is_ok() {
+        return Ok(());
     }
-    crate::tray::ask_running_to_quit(10);
-    let mut last = None;
-    for _ in 0..30 {
-        match std::fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = Some(e),
+    // Fails if an earlier .old is still running; the rename below then reports it.
+    let _ = std::fs::remove_file(&old);
+    if dst.exists() {
+        if let Err(e) = std::fs::rename(dst, &old) {
+            let _ = std::fs::remove_file(&new);
+            return Err(anyhow::Error::from(e).context("the installed copy is in use (quit Lumora from the tray and try again)"));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Err(last.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("copy failed")))
-        .context("the installed copy is still in use (quit Lumora from the tray and try again)")
+    if let Err(e) = std::fs::rename(&new, dst) {
+        let _ = std::fs::rename(&old, dst);
+        return Err(e.into());
+    }
+    if running {
+        crate::tray::ask_running_to_quit(10);
+    }
+    Ok(())
 }
 
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {

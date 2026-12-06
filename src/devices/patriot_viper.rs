@@ -39,10 +39,22 @@ pub enum Kit {
     ViperSteel,
 }
 
+/// Cached `identify` result: it switches SPD pages, so automatic reconnect
+/// rescans reuse it. Cleared by `forget_identity` (manual Rescan).
+static IDENTIFIED: std::sync::Mutex<Option<Option<Kit>>> = std::sync::Mutex::new(None);
+
+pub fn identify(bus: &Smbus) -> Option<Kit> {
+    *IDENTIFIED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| identify_uncached(bus))
+}
+
+pub fn forget_identity() {
+    *IDENTIFIED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 /// Read the DDR4 SPDs on the bus and look for Patriot's RGB tags (module
 /// maker 0x8502 at bytes 320-321; tag at maker data bytes 353-360).
 /// Read-only on the EEPROMs. None if no Patriot RGB sticks are found.
-pub fn identify(bus: &Smbus) -> Option<Kit> {
+fn identify_uncached(bus: &Smbus) -> Option<Kit> {
     let offsets: Vec<u8> = [0x40, 0x41].into_iter().chain(0x61..=0x68).collect();
     for addr in 0x50..=0x57u8 {
         // Byte 2 = memory type; 0x0C = DDR4 (the only kind with these kits).

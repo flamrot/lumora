@@ -223,10 +223,10 @@ impl EneBoard {
         if !owned.1.contains(&self.addr) {
             owned.1.push(self.addr);
         }
-        self.direct = true;
-        self.write_reg(ENE_REG_DIRECT, 1)?;
-        self.write_reg(ENE_REG_APPLY, ENE_APPLY)?;
-        Ok(())
+        let r = self.write_reg(ENE_REG_DIRECT, 1).and_then(|_| self.write_reg(ENE_REG_APPLY, ENE_APPLY));
+        // A failed switch is retried next write (OWNED still covers quit cleanup).
+        self.direct = r.is_ok();
+        r
     }
 
     /// Write one LED's colour (stored R, B, G) into the direct colour area.

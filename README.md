@@ -62,7 +62,6 @@ lumora --clip-test [SECS] [hevc] [app:EXE]    record and save a test clip
 
 Diagnostics (read-only unless noted):
 lumora --hid-list [VID]
-lumora --hid-probe [VID PID]  HID descriptor probe
 lumora --hid-reports VID PID  reports a device declares
 lumora --lamparray [RRGGBB]   list Dynamic Lighting devices; with a colour, light them for 5 s
 lumora --msi-dump             print the board's Mystic Light state

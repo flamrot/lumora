@@ -121,18 +121,11 @@ pub fn is_active() -> bool {
 }
 
 /// Save settings, remove the tray icon cleanly, and exit.
-pub fn quit(shared: &Handle) -> ! {
+pub fn quit(_shared: &Handle) -> ! {
     crate::log::line("quit (from the tray menu or Quit button)");
-    shared.lock().save_now();
-    // Hand any fans Lumora controls back to the BIOS. If that fails, say so
-    // rather than quietly leaving a fan at a fixed speed.
-    crate::power::shutdown();
-    crate::clips::shutdown(std::time::Duration::from_secs(5));
-    crate::worker::shutdown(std::time::Duration::from_secs(3));
-    crate::deck_sup::shutdown();
-    crate::devices::lamparray::release_all();
-    crate::devices::smbus_boards::release_all();
-    if !crate::fans::shutdown() {
+    // If a fan can't be handed back to the BIOS, say so rather than quietly
+    // leaving it at a fixed speed.
+    if !crate::app::shutdown_all(std::time::Duration::from_secs(5)) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
         let text = wide(
             "Lumora couldn't hand every fan back to the BIOS (another program may be using the fan controller).\n\n\
@@ -142,11 +135,6 @@ pub fn quit(shared: &Handle) -> ! {
         let title = wide("Lumora: fans");
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
     }
-    // The overlay thread's trace wouldn't be dropped by exit(), and ETW
-    // sessions outlive their process: shut the thread down (it drops the
-    // trace), then stop the session by name as a backstop.
-    crate::overlay::shutdown();
-    crate::sensors::stop_overlay_trace();
     TRAY.with(|t| drop(t.borrow_mut().take()));
     std::process::exit(0)
 }
@@ -363,7 +351,7 @@ const PRESETS: &[(&str, Rgb)] = &[
 /// Quit when a `--takeover` launch asks us to (switching to the elevated
 /// task). Runs off the UI thread, so it can't remove the tray icon itself;
 /// it saves, releases the overlay's trace and exits.
-fn listen_for_quit(shared: Handle) {
+fn listen_for_quit() {
     let ev = unsafe { CreateEventW(shared_object_attributes(), 0, 0, wide(QUIT_EVENT).as_ptr()) };
     if ev.is_null() {
         return;
@@ -372,16 +360,7 @@ fn listen_for_quit(shared: Handle) {
     std::thread::spawn(move || {
         if unsafe { WaitForSingleObject(ev as HANDLE, INFINITE) } == 0 {
             crate::log::line("quit (replaced by another Lumora starting with --takeover)");
-            shared.lock().save_now();
-            crate::fans::shutdown();
-            crate::power::shutdown();
-            crate::clips::shutdown(std::time::Duration::from_secs(5));
-            crate::worker::shutdown(std::time::Duration::from_secs(3));
-            crate::deck_sup::shutdown();
-            crate::devices::lamparray::release_all();
-            crate::devices::smbus_boards::release_all();
-            crate::overlay::shutdown();
-            crate::sensors::stop_overlay_trace();
+            crate::app::shutdown_all(std::time::Duration::from_secs(5));
             std::process::exit(0);
         }
     });
@@ -389,7 +368,7 @@ fn listen_for_quit(shared: Handle) {
 
 /// Create the tray icon (kept in main-thread storage, see `TRAY`).
 pub fn create(shared: Handle, window: Window, ctx: egui::Context) -> Result<()> {
-    listen_for_quit(shared.clone());
+    listen_for_quit();
     let menu = Menu::new();
     let show = MenuItem::new("Show Lumora", true, None);
     let scenes = Submenu::new("Scenes", true);

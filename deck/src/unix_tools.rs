@@ -160,7 +160,8 @@ pub fn xdotool_key_args(combo: &str) -> Vec<String> {
 }
 
 pub fn xdotool_type_args(text: &str) -> Vec<String> {
-    ["type", "--clearmodifiers", "--", text].map(String::from).to_vec()
+    // 2 ms per key (default 12) so MAX_TEXT fits inside the phone's action timeout.
+    ["type", "--clearmodifiers", "--delay", "2", "--", text].map(String::from).to_vec()
 }
 
 pub fn ydotool_key_args(seq: Vec<String>) -> Vec<String> {
@@ -168,7 +169,8 @@ pub fn ydotool_key_args(seq: Vec<String>) -> Vec<String> {
 }
 
 pub fn ydotool_type_args(text: &str) -> Vec<String> {
-    ["type", "--", text].map(String::from).to_vec()
+    // --key-delay is spelled the same in ydotool 0.1.x and 1.x.
+    ["type", "--key-delay", "2", "--", text].map(String::from).to_vec()
 }
 
 /// ydotool types by keycode, so anything outside plain ASCII depends on the keyboard layout.
@@ -842,9 +844,9 @@ mod tests {
         assert_eq!(xdotool_combo(&s(&["alt", "enter"])).unwrap(), "alt+Return");
         assert_eq!(ydotool_sequence(&s(&["ctrl", "shift", "m"])).unwrap(), ["29:1", "42:1", "50:1", "50:0", "42:0", "29:0"]);
         assert_eq!(xdotool_key_args("ctrl+a"), ["key", "--clearmodifiers", "ctrl+a"]);
-        assert_eq!(xdotool_type_args("-rf"), ["type", "--clearmodifiers", "--", "-rf"]);
+        assert_eq!(xdotool_type_args("-rf"), ["type", "--clearmodifiers", "--delay", "2", "--", "-rf"]);
         assert_eq!(ydotool_key_args(s(&["1:1", "1:0"])), ["key", "1:1", "1:0"]);
-        assert_eq!(ydotool_type_args("-x"), ["type", "--", "-x"]);
+        assert_eq!(ydotool_type_args("-x"), ["type", "--key-delay", "2", "--", "-x"]);
     }
 
     #[test]

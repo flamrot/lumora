@@ -20,6 +20,31 @@ use std::time::{Duration, Instant};
 /// the UI design.
 pub static SHOT_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// Set once the window exists, so every quit path (tray, takeover, sign-out)
+/// can save settings.
+static SHARED: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
+
+/// The one quit sequence, for every exit path: fans first (a fan stuck at a
+/// fixed speed is the real risk), then everything else, settings last.
+/// Returns false if a fan couldn't be handed back to the BIOS.
+pub fn shutdown_all(clips_timeout: Duration) -> bool {
+    let fans_ok = crate::fans::shutdown();
+    crate::power::shutdown();
+    crate::clips::shutdown(clips_timeout);
+    worker::shutdown(Duration::from_secs(3));
+    crate::deck_sup::shutdown();
+    crate::devices::lamparray::release_all();
+    crate::devices::smbus_boards::release_all();
+    // ETW sessions outlive their process: the overlay thread drops its trace,
+    // then the session is stopped by name as a backstop.
+    crate::overlay::shutdown();
+    crate::sensors::stop_overlay_trace();
+    if let Some(s) = SHARED.get() {
+        s.lock().save_now();
+    }
+    fans_ok
+}
+
 #[derive(Default)]
 struct Shots {
     index: usize,
@@ -91,6 +116,7 @@ impl LumoraApp {
         let epoch = Instant::now();
         let (tx, rx) = worker::spawn(config.clone(), epoch);
         let shared = Handle::new(config, tx);
+        let _ = SHARED.set(shared.clone());
         let window = Window::from_cc(cc);
 
         tray::listen_for_other_instances(window, cc.egui_ctx.clone());

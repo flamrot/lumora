@@ -134,7 +134,7 @@ fn is_saver_or_performance(g: &GUID) -> bool {
 fn balanced_plan() -> GUID {
     let installed = plans();
     let has = |g: &GUID| installed.iter().any(|p| same(p, g));
-    if let Some(g) = *BALANCED_PLAN.lock().unwrap() {
+    if let Some(g) = *BALANCED_PLAN.lock().unwrap_or_else(|p| p.into_inner()) {
         if has(&g) {
             return g;
         }
@@ -155,7 +155,7 @@ pub fn current() -> State {
         Some(Mode::Performance)
     } else if same(&active, &BALANCED) || name.to_lowercase().contains("balanced") {
         // A balanced plan: the Windows 11 power mode decides.
-        *BALANCED_PLAN.lock().unwrap() = Some(active);
+        *BALANCED_PLAN.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
         match current_overlay() {
             Some(o) if same(&o, &OVERLAY_EFFICIENCY) => Some(Mode::Saver),
             Some(o) if same(&o, &OVERLAY_PERFORMANCE) => Some(Mode::Performance),
@@ -164,12 +164,12 @@ pub fn current() -> State {
     } else {
         None // e.g. "Ultimate Performance" or a custom plan
     };
-    State { mode, plan_name: name, game_boost: BOOST.lock().unwrap().is_some() }
+    State { mode, plan_name: name, game_boost: BOOST.lock().unwrap_or_else(|p| p.into_inner()).is_some() }
 }
 
 /// Switch to a mode. Returns false if Windows refused.
 pub fn set(mode: Mode) -> bool {
-    let _t = TRANSITION.lock().unwrap();
+    let _t = TRANSITION.lock().unwrap_or_else(|p| p.into_inner());
     set_locked(mode)
 }
 
@@ -177,7 +177,7 @@ fn set_locked(mode: Mode) -> bool {
     // Remember the user's balanced plan before leaving it.
     if let Some(a) = active_plan() {
         if !is_saver_or_performance(&a) && plan_name(&a).to_lowercase().contains("balanced") {
-            *BALANCED_PLAN.lock().unwrap() = Some(a);
+            *BALANCED_PLAN.lock().unwrap_or_else(|p| p.into_inner()) = Some(a);
         }
     }
     let installed = plans();
@@ -240,7 +240,7 @@ pub fn set_game_switch(on: bool) {
             // The game's profile decides; otherwise "Performance while gaming".
             let profile_mode = if gaming { crate::profiles::active().and_then(|p| p.power) } else { None };
             {
-                let _t = TRANSITION.lock().unwrap();
+                let _t = TRANSITION.lock().unwrap_or_else(|p| p.into_inner());
                 // Checked under the lock: after shutdown() nothing switches.
                 let want = if STOPPED.load(Ordering::SeqCst) || !gaming {
                     None
@@ -248,8 +248,8 @@ pub fn set_game_switch(on: bool) {
                     profile_mode.or(GAME_SWITCH.load(Ordering::SeqCst).then_some(Mode::Performance))
                 };
                 // A boost restored from disk at startup has no recorded mode.
-                let boosted = if BOOST.lock().unwrap().is_some() {
-                    BOOST_MODE.lock().unwrap().or(Some(Mode::Performance))
+                let boosted = if BOOST.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                    BOOST_MODE.lock().unwrap_or_else(|p| p.into_inner()).or(Some(Mode::Performance))
                 } else {
                     None
                 };
@@ -278,8 +278,8 @@ fn start_boost(mode: Mode) {
         let saved = Saved { plan, overlay, boosted_plan: active_plan(), boosted_overlay: current_overlay() };
         // On disk too: if Lumora is killed mid-game, the next start puts it back.
         persist(Some(&saved));
-        *BOOST.lock().unwrap() = Some(saved);
-        *BOOST_MODE.lock().unwrap() = Some(mode);
+        *BOOST.lock().unwrap_or_else(|p| p.into_inner()) = Some(saved);
+        *BOOST_MODE.lock().unwrap_or_else(|p| p.into_inner()) = Some(mode);
         crate::log::line(&format!("power: game in front, switched to {mode:?}"));
     }
 }
@@ -328,22 +328,27 @@ fn persist(saved: Option<&Saved>) {
 /// At startup: a boost left behind by a killed run is undone (if the user
 /// hasn't changed the power mode since).
 pub fn recover() {
-    let Some(path) = boost_file() else { return };
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
-    let parts: Vec<Option<GUID>> = text.split_whitespace().filter_map(unhex).collect();
-    if let [Some(plan), overlay, boosted_plan, boosted_overlay] = parts[..] {
-        let _t = TRANSITION.lock().unwrap();
-        *BOOST.lock().unwrap() = Some(Saved { plan, overlay, boosted_plan, boosted_overlay });
-        end_boost();
-        crate::log::line("power: undid a game boost left by an earlier run");
+    // The killed run may have had other elevation (so another boost_file()); an
+    // unelevated run can't remove the elevated copy, so only elevated checks both.
+    let install = crate::autostart::is_elevated().then(|| crate::autostart::install_dir().ok()).flatten();
+    for dir in [install, crate::config::app_dir()].into_iter().flatten() {
+        let path = dir.join("power-boost.txt");
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let parts: Vec<Option<GUID>> = text.split_whitespace().filter_map(unhex).collect();
+        if let [Some(plan), overlay, boosted_plan, boosted_overlay] = parts[..] {
+            let _t = TRANSITION.lock().unwrap_or_else(|p| p.into_inner());
+            *BOOST.lock().unwrap_or_else(|p| p.into_inner()) = Some(Saved { plan, overlay, boosted_plan, boosted_overlay });
+            end_boost();
+            crate::log::line("power: undid a game boost left by an earlier run");
+        }
+        let _ = std::fs::remove_file(&path);
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Caller holds TRANSITION.
 fn end_boost() {
-    *BOOST_MODE.lock().unwrap() = None;
-    let Some(saved) = BOOST.lock().unwrap().take() else { return };
+    *BOOST_MODE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let Some(saved) = BOOST.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
     persist(None);
     // Only undo it if the user hasn't changed the plan or the power mode
     // (e.g. in Windows Settings) meanwhile.
@@ -364,7 +369,7 @@ fn end_boost() {
 
 /// On exit: put back the mode from before a game boost.
 pub fn shutdown() {
-    let _t = TRANSITION.lock().unwrap();
+    let _t = TRANSITION.lock().unwrap_or_else(|p| p.into_inner());
     GAME_SWITCH.store(false, Ordering::SeqCst);
     STOPPED.store(true, Ordering::SeqCst);
     end_boost();

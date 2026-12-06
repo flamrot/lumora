@@ -250,6 +250,8 @@ impl Auth {
         d.touched = now;
         d.last_seen = iso(now);
         let list = inner.devices.clone();
+        // Not under the device lock: every socket reads it while this fsyncs.
+        drop(inner);
         // last_seen is not worth failing a request for.
         let _ = self.persist(&list);
     }
@@ -303,7 +305,11 @@ fn base64url(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn sanitize_name(name: &str) -> String {
-    let clean: String = name.chars().filter(|c| !(c.is_control() || *c == '\u{2028}' || *c == '\u{2029}')).collect();
+    // Bidi embeddings/isolates too: they could make a name read as another in Lumora's list.
+    let clean: String = name
+        .chars()
+        .filter(|c| !(c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')))
+        .collect();
     let short: String = clean.trim().chars().take(40).collect();
     if short.is_empty() { "Device".into() } else { short }
 }
@@ -387,6 +393,7 @@ mod tests {
         assert!(auth.pairing().is_none());
         assert!(auth.lock().pairing.is_none(), "an expired window is cleared when noticed");
         assert_eq!(sanitize_name(" \u{7} "), "Device");
+        assert_eq!(sanitize_name("a\u{202E}b\u{2066}c\u{2069}"), "abc");
     }
 
     #[test]

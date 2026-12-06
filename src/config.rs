@@ -6,7 +6,7 @@ use crate::effects::{Effect, EffectKind};
 use crate::overlay::OverlayConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,19 +188,36 @@ fn path() -> Option<PathBuf> {
 
 impl Config {
     pub fn load() -> Self {
-        let p = path();
-        let Some(text) = p.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        let Some(p) = path() else {
+            crate::log::line("config: no settings folder; using defaults");
+            return Self::default();
+        };
+        Self::load_from(&p)
+    }
+
+    fn load_from(p: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(p) else {
             crate::log::line(&format!("config: could not read {p:?}; using defaults"));
             return Self::default();
         };
+        // Keep a copy of a broken file: the next autosave overwrites it with defaults.
+        let keep_bad = || {
+            if let Err(e) = std::fs::copy(p, p.with_extension("json.bad")) {
+                // No backup: saving would destroy the only copy, so don't save this session.
+                crate::log::line(&format!("config: couldn't back up the broken file ({e}); not saving settings this session"));
+                SAVE_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            crate::log::line(&format!("config: {p:?} is not valid JSON; using defaults"));
+            crate::log::line(&format!("config: {p:?} is not valid JSON; using defaults (copy kept as config.json.bad)"));
+            keep_bad();
             return Self::default();
         };
         let mut cfg: Config = match serde_json::from_value(value.clone()) {
             Ok(c) => c,
             Err(e) => {
-                crate::log::line(&format!("config: {p:?} didn't parse ({e}); using defaults"));
+                crate::log::line(&format!("config: {p:?} didn't parse ({e}); using defaults (copy kept as config.json.bad)"));
+                keep_bad();
                 Config::default()
             }
         };
@@ -221,11 +238,20 @@ impl Config {
     }
 
     pub fn try_save(&self) -> anyhow::Result<()> {
-        let p = path().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
+        self.save_to(&path().ok_or_else(|| anyhow::anyhow!("no settings folder"))?)
+    }
+
+    /// Temp file + rename, so a crash mid-write never leaves a truncated config.
+    fn save_to(&self, p: &Path) -> anyhow::Result<()> {
+        if SAVE_BLOCKED.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("not saving: the broken {} couldn't be backed up", p.display());
+        }
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&p, serde_json::to_string_pretty(self)?)
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)
+            .and_then(|_| std::fs::rename(&tmp, p))
             .map_err(|e| anyhow::anyhow!("could not save {}: {e}", p.display()))
     }
 
@@ -334,3 +360,26 @@ impl Config {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_is_atomic_and_bad_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("lumora-config-test-{}", std::process::id()));
+        let p = dir.join("config.json");
+        let mut cfg = Config::default();
+        cfg.sync_all = !cfg.sync_all;
+        cfg.save_to(&p).unwrap();
+        assert!(!p.with_extension("json.tmp").exists());
+        assert_eq!(Config::load_from(&p).sync_all, cfg.sync_all);
+        std::fs::write(&p, "{ truncated").unwrap();
+        assert_eq!(Config::load_from(&p).sync_all, Config::default().sync_all);
+        assert_eq!(std::fs::read_to_string(p.with_extension("json.bad")).unwrap(), "{ truncated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Set when a broken config couldn't be backed up (see load_from).
+static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

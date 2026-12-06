@@ -365,9 +365,7 @@ impl Audio {
                 }
             }
         }
-        if WATCHING.load(Ordering::Relaxed) {
-            *LATEST.lock().unwrap() = Some(Arc::new(self.snapshot()));
-        }
+        // The thread loop snapshots once after draining all commands.
         Ok(())
     }
 }

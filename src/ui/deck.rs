@@ -18,6 +18,8 @@ pub struct DeckPanel {
     /// The last network answer from a host that had settled (running or blocked).
     last_network: bool,
     confirm: Option<(String, Instant)>,
+    /// The last Remove reached no host, so the device is still paired.
+    revoke_failed: bool,
     pairing: Option<(String, Instant)>,
     show_command: bool,
 }
@@ -163,6 +165,9 @@ impl DeckPanel {
             } else if devices.is_empty() {
                 ui.label(RichText::new("No devices yet.").color(MUTED));
             }
+            if self.revoke_failed {
+                ui.label(RichText::new("Deck was not connected, so the device was not removed. Try again.").color(WARNING));
+            }
             for device in devices {
                 ui.horizontal(|ui| {
                     let (dot, response) =
@@ -198,7 +203,7 @@ impl DeckPanel {
                             .clicked()
                         {
                             if confirming {
-                                deck_sup::revoke(&device.id);
+                                self.revoke_failed = !deck_sup::revoke(&device.id);
                                 self.confirm = None;
                             } else {
                                 self.confirm = Some((

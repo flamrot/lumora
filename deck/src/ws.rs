@@ -128,7 +128,8 @@ impl Session<'_> {
             "t": "ready",
             "device": { "id": device.id, "name": device.name },
             "pc": { "name": a.pc_name(), "platform": a.platform() },
-            "photosDir": shared.deps.photos.dir().display().to_string(),
+            // Folder name only: the full path would tell every phone the PC's user name.
+            "photosDir": shared.deps.photos.dir().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             "app": "lumora",
         }));
         {

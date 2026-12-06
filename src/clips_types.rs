@@ -93,6 +93,12 @@ impl Default for ClipsConfig {
 }
 
 impl ClipsConfig {
+    /// Settings with fps and clip length in a sane range (a hand-edited
+    /// config could hold 0 fps or u32::MAX seconds).
+    pub fn clamped(&self) -> Self {
+        Self { fps: self.fps.clamp(10, 144), seconds: self.seconds.clamp(5, 600), ..self.clone() }
+    }
+
     /// Output size for a source of `w` x `h` (never upscaled; even numbers).
     pub fn output_size(&self, w: u32, h: u32) -> (u32, u32) {
         let target = match self.resolution {

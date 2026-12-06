@@ -14,6 +14,11 @@ use super::Packet;
 const HNS: i64 = 10_000_000;
 /// Start a new chunk file after this much video.
 const CHUNK_HNS: i64 = 5 * HNS;
+/// Audio is dropped once video has been silent this long (lock screen):
+/// trimming follows video, so audio alone would pile up forever.
+const AUDIO_LEAD_HNS: i64 = 3 * HNS;
+/// How long audio may arrive before the first video packet.
+const AUDIO_GRACE_HNS: i64 = 10 * HNS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
@@ -71,6 +76,9 @@ impl Ring {
     }
 
     pub fn push(&mut self, p: &Packet) -> Result<()> {
+        if !p.video && self.end_time().map_or(p.time > AUDIO_GRACE_HNS, |e| p.time - e > AUDIO_LEAD_HNS) {
+            return Ok(());
+        }
         let rotate = self.writer.is_none() || (p.video && p.key && p.time - self.chunk_start >= CHUNK_HNS);
         if rotate {
             if let Some(mut w) = self.writer.take() {
@@ -184,8 +192,11 @@ impl Ring {
     pub fn dir(&self) -> PathBuf {
         self.dir.clone()
     }
+}
 
-    pub fn close(mut self) {
+/// The buffer folder goes when the last owner (session or a save) lets go.
+impl Drop for Ring {
+    fn drop(&mut self) {
         self.writer = None;
         let _ = fs::remove_dir_all(&self.dir);
     }
@@ -212,5 +223,73 @@ impl Reader {
         let mut v = vec![0u8; e.len as usize];
         f.read_exact(&mut v)?;
         Ok(v)
+    }
+}
+
+// Ring needs `super::Packet` from the Windows-only clips module.
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn ring(name: &str, keep: u32) -> Ring {
+        Ring::new(std::env::temp_dir().join(format!("lumora-ring-{name}-{}", std::process::id())), keep).unwrap()
+    }
+
+    /// Video at 10 fps, a keyframe every `gop` frames, from `from` to `to` seconds.
+    fn video(r: &mut Ring, from: i64, to: i64, gop: i64) {
+        for i in from * 10..to * 10 {
+            r.push(&Packet { video: true, time: i * HNS / 10, dur: HNS / 10, key: i % gop == 0, data: vec![0; 64] }).unwrap();
+        }
+    }
+
+    fn audio(r: &mut Ring, from: i64, to: i64) {
+        for i in from * 50..to * 50 {
+            r.push(&Packet { video: false, time: i * HNS / 50, dur: HNS / 50, key: true, data: vec![0; 16] }).unwrap();
+        }
+    }
+
+    #[test]
+    fn pinned_chunk_survives_trim() {
+        let mut r = ring("pin", 5);
+        video(&mut r, 0, 3, 10);
+        let (list, pin) = r.snapshot(0, None).unwrap();
+        assert_eq!(list[0].chunk, 0);
+        video(&mut r, 3, 30, 10);
+        r.trim();
+        assert!(r.path(0).exists());
+        r.unpin(pin);
+        r.trim();
+        assert!(!r.path(0).exists());
+    }
+
+    #[test]
+    fn trim_starts_on_keyframe() {
+        let mut r = ring("key", 5);
+        video(&mut r, 0, 20, 25);
+        r.trim();
+        let f = r.index.front().unwrap();
+        assert!(f.video && f.key);
+        // Newest keyframe at or before the 15 s cutoff.
+        assert_eq!(f.time, 15 * HNS);
+    }
+
+    #[test]
+    fn audio_alone_is_bounded() {
+        let mut r = ring("audio", 5);
+        video(&mut r, 0, 2, 10);
+        audio(&mut r, 0, 120);
+        assert!(r.index.iter().filter(|e| !e.video).count() <= 5 * 50 + 1);
+        let mut r = ring("noaudio", 5);
+        audio(&mut r, 0, 120);
+        assert!(r.index.len() <= 10 * 50 + 1);
+    }
+
+    #[test]
+    fn drop_removes_folder() {
+        let r = ring("drop", 5);
+        let dir = r.dir();
+        assert!(dir.exists());
+        drop(r);
+        assert!(!dir.exists());
     }
 }

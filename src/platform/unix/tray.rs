@@ -25,13 +25,9 @@ pub fn is_active() -> bool {
 }
 
 /// Save settings, release devices and exit.
-pub fn quit(shared: &Handle) -> ! {
+pub fn quit(_shared: &Handle) -> ! {
     crate::log::line("quit");
-    shared.lock().save_now();
-    crate::worker::shutdown(std::time::Duration::from_secs(3));
-    crate::deck_sup::shutdown();
-    crate::devices::lamparray::release_all();
-    crate::devices::smbus_boards::release_all();
+    crate::app::shutdown_all(std::time::Duration::from_secs(5));
     std::process::exit(0)
 }
 

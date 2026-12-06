@@ -554,7 +554,8 @@ impl Adapter for UnixAdapter {
         if text.is_empty() {
             return Ok(());
         }
-        self.input_run(if x { t::xdotool_type_args(text) } else { t::ydotool_type_args(text) }, 10)
+        // Under ws.rs ACTION_TIMEOUT (5 s): a slow run fails here instead of holding the worker.
+        self.input_run(if x { t::xdotool_type_args(text) } else { t::ydotool_type_args(text) }, 4)
     }
 
     fn media(&self, key: MediaKey) -> ActionResult {
@@ -585,7 +586,7 @@ impl Adapter for UnixAdapter {
             .hint("Needs loginctl, the KDE screensaver service, or xdg-screensaver on X11."))
     }
 
-    // shortcut: any private IPv4 address counts as the home network (no NetworkManager metered/zone check); add an approved-network list before wider use.
+    // shortcut: any private IPv4 address counts as the home network, so the Deck also serves on public Wi-Fi with private addressing (the firewall rule only limits sources to private ranges); add an approved-network list (gateway MAC/SSID) before wider use.
     fn network_status(&self) -> NetworkStatus {
         let default = if MAC {
             mac_default_iface()

@@ -8,7 +8,7 @@
 //! - `status() -> DeckStatus`: cheap snapshot, any thread. The UI is repainted when it changes.
 //!   `host` is the host's last report (None while it isn't connected), `error` is
 //!   one plain sentence when Deck can't run, `firewall` says whether phones can reach it.
-//! - `open_pairing()`, `close_pairing()`, `revoke(id)`: passed to the host; nothing happens while it isn't connected.
+//! - `open_pairing()`, `close_pairing()`, `revoke(id)`: passed to the host; nothing happens while it isn't connected (`revoke` says so).
 //! - `shutdown()`: stop the host (Lumora quitting).
 //!
 //! The control connection is a privilege boundary (Lumora may be elevated, the
@@ -110,8 +110,9 @@ pub fn close_pairing() {
     to_host(&ToHost::ClosePairing);
 }
 
-pub fn revoke(id: &str) {
-    to_host(&ToHost::Revoke { id: id.to_string() });
+/// False if the host was not connected, so nothing was removed.
+pub fn revoke(id: &str) -> bool {
+    SUP.get().is_some_and(|(core, _)| send(core, &ToHost::Revoke { id: id.to_string() }))
 }
 
 /// After "Set up Deck" (a click in the Deck tab, never anything the host sends): re-read the
@@ -1169,21 +1170,35 @@ impl LinuxFw {
     pub(crate) fn commands(&self, port: u16, by_hand: bool) -> String {
         let tool = |path: &str, name: &str| if by_hand { format!("sudo {name}") } else { path.to_string() };
         match self {
-            // shortcut: firewalld opens the port to every source, unlike ufw's home ranges and
-            // Windows' remoteip=localsubnet; upgrade to a rich rule with the same source ranges.
+            // Home ranges only, as rich rules (single-quoted: one argument each for sh).
             LinuxFw::Firewalld(p) => {
                 let t = tool(p, "firewall-cmd");
-                format!("{t} --permanent --add-port={port}/tcp && {t} --add-port={port}/tcp")
+                // Older versions opened the port to everyone; firewalld only warns (exit 0) if it's gone.
+                let drop_old = format!("{t} --permanent --remove-port={port}/tcp && {t} --remove-port={port}/tcp");
+                let add = firewalld_rules(port)
+                    .map(|r| format!("{t} --permanent --add-rich-rule='{r}' && {t} --add-rich-rule='{r}'"))
+                    .join(" && ");
+                format!("{drop_old} && {add}")
             }
             // Home ranges only: the nearest thing to remoteip=localsubnet.
             LinuxFw::Ufw(p) => {
                 let t = tool(p, "ufw");
-                ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+                HOME_RANGES
                     .map(|r| format!("{t} allow from {r} to any port {port} proto tcp"))
                     .join(" && ")
             }
         }
     }
+}
+
+/// Private IPv4 ranges: the nearest thing to Windows' remoteip=localsubnet.
+#[cfg(any(target_os = "linux", test))]
+const HOME_RANGES: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+
+/// The firewalld rich rules that open `port` to the home ranges.
+#[cfg(any(target_os = "linux", test))]
+fn firewalld_rules(port: u16) -> [String; 3] {
+    HOME_RANGES.map(|r| format!("rule family=ipv4 source address={r} port port={port} protocol=tcp accept"))
 }
 
 /// ufw.conf is shell-sourced and ufw writes `ENABLED=yes`: no spaces around `=`, the last
@@ -1231,11 +1246,17 @@ fn linux_status(
     probe: &dyn Fn(&str, &[&str]) -> Option<(i32, String)>,
 ) -> Firewall {
     let open = match fw {
-        // Exit 0: open; any other exit: closed; no answer at all: don't know.
-        LinuxFw::Firewalld(f) => match probe(f, &[&format!("--query-port={port}/tcp")]) {
-            Some((code, _)) => code == 0,
-            None => return Firewall::Unknown,
-        },
+        // Exit 0 for every rule: open; any other exit: closed; no answer at all: don't know.
+        LinuxFw::Firewalld(f) => {
+            let mut open = true;
+            for r in firewalld_rules(port) {
+                match probe(f, &[&format!("--query-rich-rule={r}")]) {
+                    Some((code, _)) => open &= code == 0,
+                    None => return Firewall::Unknown,
+                }
+            }
+            open
+        }
         LinuxFw::Ufw(_) => remembered == Some(port),
     };
     if open {
@@ -1462,14 +1483,16 @@ mod tests {
     fn linux_firewall_detection() {
         const FC: &str = "/usr/bin/firewall-cmd";
         const UFW: &str = "/usr/sbin/ufw";
-        // firewalld: `--state` prints (exit 0) or fails (exit 252); `--query-port` exits 0 (Some(true)),
+        // firewalld: `--state` prints (exit 0) or fails (exit 252); `--query-rich-rule` exits 0 (Some(true)),
         // 1 (Some(false)), or could not run / timed out (None).
         let fake = |state: Option<&'static str>, open: Option<bool>| {
             move |tool: &str, args: &[&str]| -> Option<(i32, String)> {
                 assert_eq!(tool, FC);
                 match args {
                     ["--state"] => Some(state.map_or((252, String::new()), |s| (0, s.into()))),
-                    ["--query-port=7777/tcp"] => open.map(|o| if o { (0, "yes\n".into()) } else { (1, "no\n".into()) }),
+                    [q] if q.starts_with("--query-rich-rule=rule family=ipv4 source address=") && q.ends_with(" port port=7777 protocol=tcp accept") => {
+                        open.map(|o| if o { (0, "yes\n".into()) } else { (1, "no\n".into()) })
+                    }
                     other => panic!("unexpected probe {other:?}"),
                 }
             }
@@ -1480,13 +1503,13 @@ mod tests {
                 .map(|fw| linux_status(&fw, 7777, remembered, &probe))
                 .unwrap_or(Firewall::Unknown)
         };
-        let fwd_cmd = "sudo firewall-cmd --permanent --add-port=7777/tcp && sudo firewall-cmd --add-port=7777/tcp";
+        let fwd_cmd = LinuxFw::Firewalld(FC.into()).commands(7777, true);
         let ufw_cmd = "sudo ufw allow from 10.0.0.0/8 to any port 7777 proto tcp && sudo ufw allow from 172.16.0.0/12 to any port 7777 proto tcp && sudo ufw allow from 192.168.0.0/16 to any port 7777 proto tcp";
         let needs = |c: &str| Firewall::NeedsRule { command: c.into() };
         let on = Some("# /etc/ufw/ufw.conf\n#\n\n# Set to yes to start on boot.\nENABLED=yes\n\nLOGLEVEL=low\n");
         // firewalld wins over an enabled ufw.
         assert_eq!(detect(Some("running\n"), Some(true), on, None), Firewall::Allowed);
-        assert_eq!(detect(Some("running\n"), Some(false), on, Some(7777)), needs(fwd_cmd));
+        assert_eq!(detect(Some("running\n"), Some(false), on, Some(7777)), needs(&fwd_cmd));
         // The port query could not run or timed out: no button.
         assert_eq!(detect(Some("running\n"), None, on, None), Firewall::Unknown);
         // firewalld installed but not running: ufw decides.
@@ -1517,21 +1540,26 @@ mod tests {
     fn linux_setup_scripts() {
         let fwd = LinuxFw::Firewalld("/usr/bin/firewall-cmd".into()).commands(7777, false);
         let ufw = LinuxFw::Ufw("/usr/sbin/ufw".into()).commands(7777, false);
+        let rule = |r: &str| format!("rule family=ipv4 source address={r} port port=7777 protocol=tcp accept");
+        let add = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+            .map(|r| format!("/usr/bin/firewall-cmd --permanent --add-rich-rule='{0}' && /usr/bin/firewall-cmd --add-rich-rule='{0}'", rule(r)))
+            .join(" && ");
         assert_eq!(
             fwd,
-            "/usr/bin/firewall-cmd --permanent --add-port=7777/tcp && /usr/bin/firewall-cmd --add-port=7777/tcp"
+            format!("/usr/bin/firewall-cmd --permanent --remove-port=7777/tcp && /usr/bin/firewall-cmd --remove-port=7777/tcp && {add}")
         );
         assert_eq!(
             ufw,
             "/usr/sbin/ufw allow from 10.0.0.0/8 to any port 7777 proto tcp && /usr/sbin/ufw allow from 172.16.0.0/12 to any port 7777 proto tcp && /usr/sbin/ufw allow from 192.168.0.0/16 to any port 7777 proto tcp"
         );
-        // Only the path and the number go in: nothing sh could read as quoting or expansion.
+        // Only the path and the number go in: nothing sh could read as expansion; quotes only wrap whole rules.
         for port in [1024, 7777, 65535] {
             for fw in [LinuxFw::Firewalld("/usr/sbin/firewall-cmd".into()), LinuxFw::Ufw("/sbin/ufw".into())] {
                 let s = fw.commands(port, false);
-                assert!(s.contains(&format!("port {port} ")) || s.contains(&format!("={port}/tcp")));
+                assert!(s.contains(&format!("port {port} ")) || s.contains(&format!("port={port} ")));
+                assert_eq!(s.matches('\'').count() % 2, 0, "{s}");
                 assert!(
-                    s.chars().all(|c| c.is_ascii_alphanumeric() || " ./&=-".contains(c)),
+                    s.chars().all(|c| c.is_ascii_alphanumeric() || " ./&=-'".contains(c)),
                     "{s}"
                 );
             }

@@ -197,7 +197,8 @@ pub(crate) fn serve(shared: &Arc<Shared>, listen: &Arc<Listen>, mut s: TcpStream
             };
         }
         let photo_id = path.strip_prefix("/photos/").filter(|id| id.len() == 32 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
-        if let Some(file) = photo_id.and_then(|id| shared.deps.photos.open(id)) {
+        // Over 50 MB is no slideshow photo, and would tie up this connection for minutes.
+        if let Some(file) = photo_id.and_then(|id| shared.deps.photos.open(id)).filter(|f| f.size <= 50 << 20) {
             return send_file(&mut s, &file.path, file.content_type, head_only);
         }
         return plain(&mut s, 404, head_only);

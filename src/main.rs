@@ -11,6 +11,7 @@ mod audio;
 mod audio_types;
 #[cfg_attr(not(windows), path = "platform/unix/autostart.rs")]
 mod autostart;
+mod clip_files;
 #[cfg_attr(not(windows), path = "platform/unix/clips.rs")]
 mod clips;
 mod clips_types;
@@ -57,38 +58,6 @@ fn parse_hex(s: &str) -> Option<Rgb> {
     }
     let v = u32::from_str_radix(s, 16).ok()?;
     Some(Rgb::new((v >> 16) as u8, (v >> 8) as u8, v as u8))
-}
-
-/// Minimal HID report-descriptor walk: returns (kind, report id, byte size).
-fn parse_reports(d: &[u8]) -> Vec<(&'static str, u8, usize)> {
-    let (mut id, mut size, mut count) = (0u8, 0u32, 0u32);
-    let mut totals: Vec<(&'static str, u8, u32)> = Vec::new();
-    let mut i = 0;
-    while i < d.len() {
-        let prefix = d[i];
-        let len = match prefix & 0x03 { 3 => 4, n => n as usize };
-        let mut val = 0u32;
-        for k in 0..len {
-            val |= (*d.get(i + 1 + k).unwrap_or(&0) as u32) << (8 * k);
-        }
-        let kind = match prefix & 0xFC {
-            0x84 => { id = val as u8; None }
-            0x74 => { size = val; None }
-            0x94 => { count = val; None }
-            0x80 => Some("input"),
-            0x90 => Some("output"),
-            0xB0 => Some("feature"),
-            _ => None,
-        };
-        if let Some(k) = kind {
-            match totals.iter_mut().find(|t| t.0 == k && t.1 == id) {
-                Some(t) => t.2 += size * count,
-                None => totals.push((k, id, size * count)),
-            }
-        }
-        i += 1 + len;
-    }
-    totals.into_iter().map(|(k, id, bits)| (k, id, bits.div_ceil(8) as usize)).collect()
 }
 
 /// Set by Ctrl+C during `--sensors`; the sampling loop sees it, drops its
@@ -332,21 +301,6 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Some("--viper-probe") => {
-            // Diagnostics for the Viper Steel controller at 0x77 (admin).
-            // Only with the kit chosen: an ACK at 0x77 doesn't identify it.
-            anyhow::ensure!(
-                config::Config::load().ram_kit == config::RamKit::PatriotViperSteel,
-                "set the RAM kit first: lumora --ram-kit viper-steel"
-            );
-            let bus = smbus::Smbus::open()?;
-            anyhow::ensure!(bus.probe(0x77), "quick write to 0x77: no ack");
-            println!("quick write: ack");
-            // No read: reading 0x77 hangs the bus on Viper Steel kits.
-            devices::patriot_viper_steel::write_led(&bus, 0, Rgb::new(255, 0, 0))?;
-            println!("LED 1 set to red");
-            return Ok(());
-        }
         #[cfg(windows)]
         Some("--clip-test") => {
             // Record a few seconds of the screen and save them as a clip.
@@ -394,79 +348,6 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Some("--viper-app") => {
-            // Replays what Patriot's ViperRGB app (MsIo32_Patriot.dll) sends
-            // for a static colour, write-only to 0x77: SetPattern(0) =
-            // start frame, static, palette 0x36..0x3A, mode 0; then
-            // SetRGB = colour registers 0x3B..0x3F. Each register write is
-            // (reg, R) then (G, B). `lumora --viper-app [r g b]`.
-                        let rest: Vec<u8> = std::env::args().skip(2).filter_map(|s| s.parse().ok()).collect();
-            let (r, g, b) = match rest[..] {
-                [r, g, b] => (r, g, b),
-                _ => (0, 255, 0),
-            };
-            let bus = smbus::Smbus::open()?;
-            // Both Patriot controllers ACK 0x77: only send this protocol to
-            // sticks whose SPD says they are Viper RGB.
-            anyhow::ensure!(
-                devices::patriot_viper::identify(&bus) == Some(devices::patriot_viper::Kit::Viper),
-                "no Patriot Viper RGB sticks found (lumora --ram-id shows what is installed)"
-            );
-            anyhow::ensure!(bus.probe(0x77), "quick write to 0x77: no ack");
-            let w = |reg: u8, v0: u8, v1: u8, v2: u8| bus.write_byte_data_pair(0x77, (reg, v0), (v1, v2));
-            w(0xFF, 0xFF, 0xFF, 0xFF)?; // start frame
-            w(0x01, 0x04, 0x00, 0x00)?; // static
-            for led in 0..5u8 {
-                w(0x36 + led, r, g, b)?; // pattern palette
-            }
-            // Mode 0 is "dark"; 7 is direct (per-LED colours).
-            let mode: u8 = std::env::var("VIPER_MODE").ok().and_then(|m| m.parse().ok()).unwrap_or(7);
-            w(0x03, mode, 0x00, 0x00)?;
-            for led in 0..5u8 {
-                w(0x3B + led, r, g, b)?; // SetRGB
-            }
-            if std::env::var("VIPER_APPLY").is_ok() {
-                for led in 0..5u8 {
-                    w(0x30 + led, r, g, b)?; // direct colour registers
-                }
-                w(0x35, 0x01, 0x00, 0x00)?; // apply
-            }
-            println!("sent colour {r},{g},{b} the ViperRGB app's way");
-            return Ok(());
-        }
-        Some("--viper-experiment") => {
-            // Write-only experiment on the Viper controller at 0x77 (admin):
-            // A) direct-mode sequence + RED via Viper Steel regs 0x17..0x1B
-            // B) direct-mode sequence + BLUE via original Viper regs 0x30..0x34 + apply
-            anyhow::ensure!(
-                config::Config::load().ram_kit == config::RamKit::PatriotViperSteel,
-                "set the RAM kit first: lumora --ram-kit viper-steel"
-            );
-            let bus = smbus::Smbus::open()?;
-            anyhow::ensure!(bus.probe(0x77), "quick write to 0x77: no ack");
-            // Viper register write: (reg, v0) then (v2, v1), as one locked pair.
-            let w = |reg: u8, v0: u8, v1: u8, v2: u8| bus.write_byte_data_pair(0x77, (reg, v0), (v2, v1));
-            let direct_mode = || -> anyhow::Result<()> {
-                w(0xFF, 0xFF, 0xFF, 0xFF)?; // start frame
-                w(0x01, 0x04, 0x00, 0x00)?; // static
-                w(0x03, 0x07, 0x00, 0x00) // mode = direct
-            };
-            println!("A: direct mode + red via 0x17..0x1B");
-            direct_mode()?;
-            for led in 0..5u8 {
-                w(0x17 + led, 0xFF, 0x00, 0x00)?; // R=ff, B=00, G=00
-            }
-            println!("A done; waiting 8 s");
-            std::thread::sleep(std::time::Duration::from_secs(8));
-            println!("B: direct mode + blue via 0x30..0x34 + apply");
-            direct_mode()?;
-            for led in 0..5u8 {
-                w(0x30 + led, 0x00, 0xFF, 0x00)?; // R=00, B=ff, G=00
-            }
-            w(0x35, 0x01, 0x00, 0x00)?; // apply
-            println!("B done");
-            return Ok(());
-        }
         Some("--smbus-map") => {
             // Read-only map of both chipset SMBus ports (admin). Never reads
             // 0x77; SPD (0x50..0x53) is read with one memory-type byte only.
@@ -479,7 +360,14 @@ fn main() -> anyhow::Result<()> {
                         continue;
                     }
                 }
-                let (ctrl, base) = bus.identity()?;
+                // No `?` here: port 0 must be selected again before returning.
+                let (ctrl, base) = match bus.identity() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        println!("port {port}: no identity ({e:#})");
+                        continue;
+                    }
+                };
                 println!("== port {port} ({ctrl} @ 0x{base:04X})");
                 for a in 0x50..=0x53u8 {
                     match bus.read_spd_byte(a, 2) {
@@ -666,51 +554,6 @@ fn main() -> anyhow::Result<()> {
                         Err(e) => println!("   descriptor parse failed: {e:#}"),
                     },
                     Err(e) => println!("   no descriptor: {e}"),
-                }
-            }
-            return Ok(());
-        }
-        Some("--hid-probe") => {
-            // Read-only: descriptor + GET feature reports on vendor pages.
-            let vid = args.get(1).and_then(|s| u16::from_str_radix(s, 16).ok()).unwrap_or(0x28e9);
-            let pid = args.get(2).and_then(|s| u16::from_str_radix(s, 16).ok()).unwrap_or(0x3214);
-            let api = hidapi::HidApi::new()?;
-            for info in api.device_list().filter(|d| d.vendor_id() == vid && d.product_id() == pid && d.usage_page() >= 0xFF00) {
-                println!("== page 0x{:04x} usage 0x{:04x} if {}", info.usage_page(), info.usage(), info.interface_number());
-                let dev = match info.open_device(&api) {
-                    Ok(d) => d,
-                    Err(e) => { println!("   open failed: {e}"); continue; }
-                };
-                let mut desc = [0u8; 4096];
-                let reports = match dev.get_report_descriptor(&mut desc) {
-                    Ok(n) => {
-                        let hex: Vec<String> = desc[..n].iter().map(|b| format!("{b:02x}")).collect();
-                        println!("   descriptor ({n} bytes): {}", hex.join(" "));
-                        parse_reports(&desc[..n])
-                    }
-                    Err(e) => { println!("   descriptor failed: {e}"); vec![] }
-                };
-                for (kind, id, bytes) in &reports {
-                    println!("   {kind:<7} report id 0x{id:02x}: {bytes} bytes");
-                }
-                for (_, id, bytes) in reports.iter().filter(|r| r.0 == "feature") {
-                    let mut buf = vec![0u8; bytes + 1];
-                    buf[0] = *id;
-                    match dev.get_feature_report(&mut buf) {
-                        Ok(n) => {
-                            let hex: Vec<String> = buf[..n].iter().map(|b| format!("{b:02x}")).collect();
-                            println!("   GET feature 0x{id:02x} -> {}", hex.join(" "));
-                        }
-                        Err(e) => println!("   GET feature 0x{id:02x} failed: {e}"),
-                    }
-                }
-                // Anything the interface sends on its own?
-                let mut rx = [0u8; 128];
-                if let Ok(n) = dev.read_timeout(&mut rx, 300) {
-                    if n > 0 {
-                        let hex: Vec<String> = rx[..n].iter().map(|b| format!("{b:02x}")).collect();
-                        println!("   unsolicited input: {}", hex.join(" "));
-                    }
                 }
             }
             return Ok(());
@@ -987,14 +830,6 @@ fn main() -> anyhow::Result<()> {
     log::line(&format!("window closed; exiting ({:?})", result.as_ref().err()));
     // Every exit path (also closing the window when there's no tray icon)
     // must hand fans back and stop the machine-wide frame trace.
-    fans::shutdown();
-    power::shutdown();
-    clips::shutdown(std::time::Duration::from_secs(5));
-    worker::shutdown(std::time::Duration::from_secs(3));
-    deck_sup::shutdown();
-    devices::lamparray::release_all();
-    devices::smbus_boards::release_all();
-    overlay::shutdown();
-    sensors::stop_overlay_trace();
+    app::shutdown_all(std::time::Duration::from_secs(5));
     result.map_err(|e| anyhow::anyhow!("UI failed: {e}"))
 }

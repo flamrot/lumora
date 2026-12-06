@@ -49,7 +49,8 @@ static STOPPED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 /// dropped too. Call before exiting the process.
 pub fn shutdown() {
     let tid = THREAD_ID.load(Ordering::SeqCst);
-    if tid == 0 {
+    // On the overlay thread itself (WM_ENDSESSION) it can't wait for itself.
+    if tid == 0 || tid == unsafe { GetCurrentThreadId() } {
         return;
     }
     let (lock, cv) = &STOPPED;
@@ -708,14 +709,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             });
             crate::sensors::stop_overlay_trace();
-            // And hand controlled fans back to the BIOS.
-            crate::fans::shutdown();
-            crate::power::shutdown();
-            crate::clips::shutdown(std::time::Duration::from_secs(5));
-            crate::worker::shutdown(std::time::Duration::from_secs(3));
-            crate::deck_sup::shutdown();
-            crate::devices::lamparray::release_all();
-            crate::devices::smbus_boards::release_all();
+            // Then the normal quit sequence; short clips wait, Windows won't wait long.
+            crate::app::shutdown_all(std::time::Duration::from_secs(1));
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

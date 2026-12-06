@@ -87,7 +87,13 @@ fn persist(saved: &BTreeMap<usize, (u8, u8)>) -> anyhow::Result<()> {
     }
     let tmp = p.with_extension("json.tmp");
     let journal = Journal { boot_minute: boot_minute(), fans: saved.clone() };
-    std::fs::write(&tmp, serde_json::to_vec(&journal)?)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(&journal)?)?;
+        // Flush to disk before the rename, or a power cut can leave an empty journal.
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, &p)?;
     Ok(())
 }
@@ -103,8 +109,26 @@ fn load_backup() -> anyhow::Result<BTreeMap<usize, (u8, u8)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(anyhow::anyhow!("couldn't read fan journal {}: {e}", p.display())),
     };
-    let journal: Journal = serde_json::from_str(&text)
-        .map_err(|e| anyhow::anyhow!("fan journal {} is unreadable ({e}); leaving it untouched", p.display()))?;
+    let journal: Journal = match serde_json::from_str(&text) {
+        Ok(j) => j,
+        Err(e) => {
+            // Written before this boot: the firmware has reset the fans since, so
+            // it's safe to drop (otherwise it would block fan control forever).
+            let boot_secs = boot_minute() * 60;
+            let old = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                // shortcut: wall-clock guess at "earlier boot"; a >10 min forward clock fix could misjudge it, use a boot id if that matters.
+                .is_some_and(|d| d.as_secs() + 600 < boot_secs);
+            if old {
+                crate::log::line(&format!("fans: journal {} is unreadable ({e}) and from an earlier boot; discarding it", p.display()));
+                let _ = std::fs::remove_file(&p);
+                return Ok(BTreeMap::new());
+            }
+            return Err(anyhow::anyhow!("fan journal {} is unreadable ({e}); leaving it untouched", p.display()));
+        }
+    };
     if journal.boot_minute.abs_diff(boot_minute()) > 2 {
         crate::log::line("fans: journal is from an earlier boot; firmware has reset the fans, discarding it");
         let _ = std::fs::remove_file(&p);
@@ -280,6 +304,10 @@ pub fn shutdown() -> bool {
 /// worker holding the lock; it restores itself after unwinding). Whatever
 /// can't be restored here is recovered from the journal on the next start.
 pub fn shutdown_from_panic() {
+    // Only a main (UI) or fan thread panic ends fan control; other threads' panics are survivable.
+    if !matches!(std::thread::current().name(), Some("main" | "fans")) {
+        return;
+    }
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     if let Ok(mut g) = CONTROLLER.try_lock() {
         if let Some(c) = g.as_mut() {
@@ -324,10 +352,16 @@ pub fn spawn(initial: FanSettings) {
             // Ownership lives out here so it outlasts `run`, including a
             // panic: fans are restored first, ownership is released last.
             let mut owner: Option<FanOwner> = None;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut owner)));
-            if result.is_err() {
-                shutdown();
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut owner)));
+            // Safe to repeat: also tells us whether the quit path's own shutdown() got every fan back.
+            let handed_back = shutdown();
+            // run() only returns on shutdown: don't let the UI keep showing "controlled".
+            let msg = if handed_back {
+                "Fan control stopped; fans are back on BIOS control"
+            } else {
+                "Fan control stopped but some fans couldn't be handed back; restart Lumora or reboot"
+            };
+            set_status(|st| st.error = Some(msg.into()));
             drop(owner);
         })
         .expect("failed to start fan thread");

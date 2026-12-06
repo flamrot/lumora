@@ -172,6 +172,7 @@ fn key(cfg: &ClipsConfig) -> ClipsConfig {
 }
 
 pub fn apply(cfg: &ClipsConfig) {
+    let cfg = &cfg.clamped();
     let mut s = st();
     s.cfg = cfg.clone();
     if s.err_cfg.as_ref().is_some_and(|e| key(e) != key(cfg) || e.mode != cfg.mode) {
@@ -852,8 +853,6 @@ pub fn shutdown(timeout: Duration) {
 }
 
 pub mod library {
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -907,25 +906,10 @@ pub mod library {
             if !meta.is_file() {
                 continue;
             }
-            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-            // "Game 2026-11-30 21-04-55 (2)" -> "Game"
-            let base = match name.rsplit_once(" (") {
-                Some((b, n)) if n.ends_with(')') && n[..n.len() - 1].chars().all(|c| c.is_ascii_digit()) => b,
-                _ => name.as_str(),
-            };
-            let mut parts = base.rsplitn(3, ' ');
-            let (time, date, rest) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next());
-            let stamp = |s: &str, widths: [usize; 3]| {
-                let f: Vec<&str> = s.split('-').collect();
-                f.len() == 3 && f.iter().zip(widths).all(|(x, w)| x.len() == w && x.chars().all(|c| c.is_ascii_digit()))
-            };
-            let game = match rest {
-                Some(g) if stamp(date, [4, 2, 2]) && stamp(time, [2, 2, 2]) => g.to_string(),
-                _ => String::new(),
-            };
+            let (name, game) = crate::clip_files::parse_name(path.file_stem().and_then(|s| s.to_str()).unwrap_or_default());
             let info = file_info(&path);
             out.push(Clip {
-                seconds: mp4_seconds(&path),
+                seconds: crate::clip_files::mp4_seconds(&path),
                 file_id: info.map(|i| i.2),
                 size: info.map_or(meta.len(), |i| i.0),
                 modified: info.map_or_else(|| meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), |i| i.1),
@@ -936,57 +920,6 @@ pub mod library {
         }
         out.sort_by(|a, b| b.modified.cmp(&a.modified));
         out
-    }
-
-    /// Length from the MP4's movie header (moov/mvhd).
-    fn mp4_seconds(path: &Path) -> Option<f64> {
-        let mut f = File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
-        let mut pos = 0u64;
-        while pos + 8 <= len {
-            f.seek(SeekFrom::Start(pos)).ok()?;
-            let mut h = [0u8; 16];
-            f.read_exact(&mut h[..8]).ok()?;
-            let mut size = u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
-            let kind = [h[4], h[5], h[6], h[7]];
-            let mut header = 8;
-            if size == 1 {
-                f.read_exact(&mut h[8..16]).ok()?;
-                size = u64::from_be_bytes(h[8..16].try_into().ok()?);
-                header = 16;
-            } else if size == 0 {
-                size = len - pos;
-            }
-            if size < header || size > len - pos {
-                return None;
-            }
-            if &kind == b"moov" {
-                let mut p = pos + header;
-                while p + 8 <= pos + size {
-                    f.seek(SeekFrom::Start(p)).ok()?;
-                    let mut b = [0u8; 8];
-                    f.read_exact(&mut b).ok()?;
-                    let s = u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                    if &b[4..8] == b"mvhd" {
-                        let mut v = [0u8; 32];
-                        f.read_exact(&mut v).ok()?;
-                        let (scale, dur) = if v[0] == 1 {
-                            (f64::from(u32::from_be_bytes(v[20..24].try_into().ok()?)), u64::from_be_bytes(v[24..32].try_into().ok()?) as f64)
-                        } else {
-                            (f64::from(u32::from_be_bytes(v[12..16].try_into().ok()?)), f64::from(u32::from_be_bytes(v[16..20].try_into().ok()?)))
-                        };
-                        return (scale > 0.0).then(|| dur / scale);
-                    }
-                    if s < 8 || s > pos + size - p {
-                        return None;
-                    }
-                    p += s;
-                }
-                return None;
-            }
-            pos += size;
-        }
-        None
     }
 
     pub fn local_date(time: SystemTime) -> Option<(u16, u16, u16)> {
