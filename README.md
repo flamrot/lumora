@@ -71,6 +71,7 @@ lumora --smbus-detect [--aux] SMBus scan (admin)
 lumora --smbus-map            map both chipset SMBus ports (admin)
 lumora --ram-id               identify the RAM's RGB kit from its SPD (admin)
 lumora --ram-kit auto|viper-steel|none   choose the RAM lighting controller
+lumora --update                          install this build over the Start-with-Windows copy and restart it
 lumora --ram-scan             ENE RAM scan (admin)
 lumora --fan-test FAN DUTY    hold one fan at a duty for 10 s, then hand it back (admin, writes)
 lumora --shots DIR            save a screenshot of every tab

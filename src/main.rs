@@ -538,6 +538,19 @@ fn main() -> anyhow::Result<()> {
             autostart::apply_elevated(enable, sid)?;
             return Ok(());
         }
+        Some("--update") => {
+            // Install this exe over the Start-with-Windows copy and start it.
+            // Re-running the "on" path does the elevated copy (it quits the
+            // running copy first) and refreshes the task: one UAC prompt.
+            anyhow::ensure!(autostart::is_enabled(), "Start with Windows is off, so there is no installed copy to update. Turn it on in Settings first.");
+            autostart::set(true)?;
+            if autostart::run_task_now().is_ok() {
+                println!("updated and restarted Lumora {}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!("updated to {}; it starts at next sign-in", env!("CARGO_PKG_VERSION"));
+            }
+            return Ok(());
+        }
         Some("--ram-kit") => {
             // `lumora --ram-kit auto|viper-steel|none`: which RAM lighting to drive.
             let kit = match args.get(1).map(String::as_str) {
