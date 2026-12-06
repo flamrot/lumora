@@ -33,7 +33,7 @@ fn num(p: &std::path::Path) -> Option<f64> {
 pub fn find_amd() -> Option<(PathBuf, PathBuf)> {
     for e in std::fs::read_dir("/sys/class/hwmon").ok()?.flatten() {
         let p = e.path();
-        if std::fs::read_to_string(p.join("name")).ok()?.trim() == "amdgpu" {
+        if std::fs::read_to_string(p.join("name")).is_ok_and(|n| n.trim() == "amdgpu") && p.join("device/mem_info_vram_total").exists() {
             return Some((p.join("device"), p));
         }
     }

@@ -187,15 +187,20 @@ pub fn apply(cfg: &ClipsConfig) {
 
 fn monitor() {
     loop {
-        {
+        // finish_recording locks the state itself, so run it after the guard is gone.
+        let finished = {
             let mut s = st();
-            tick(&mut s);
+            tick(&mut s)
+        };
+        if let Some(r) = finished {
+            finish_recording(r, Duration::from_secs(5), true);
         }
         std::thread::sleep(Duration::from_millis(500));
     }
 }
 
-fn tick(s: &mut State) {
+fn tick(s: &mut State) -> Option<Rec> {
+    let mut finished = None;
     // Reap dead processes.
     if let Some(r) = &mut s.replay {
         if let Some(code) = r.children.iter_mut().find_map(|c| c.try_wait().ok().flatten()) {
@@ -217,7 +222,7 @@ fn tick(s: &mut State) {
             if !tail.is_empty() && fs::metadata(&r.hidden).map_or(true, |m| m.len() < 4096) {
                 s.err = Some(format!("The recording stopped: {tail}"));
             }
-            finish_recording(r, Duration::from_secs(5), true);
+            finished = Some(r);
         }
     }
     if s.saving > 0 && s.saving_since.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
@@ -250,6 +255,7 @@ fn tick(s: &mut State) {
         // Nothing is wanted: a stale failure message has no meaning.
         s.err = None;
     }
+    finished
 }
 
 fn tools() -> &'static Tools {

@@ -14,7 +14,7 @@ fn read_cmdline(pid: u32) -> Vec<String> {
 fn ppid(pid: u32) -> Option<u32> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // comm may contain spaces/parens: parse after the last ')'.
-    let rest = &stat[stat.rfind(')')? + 2..];
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
     rest.split(' ').nth(1)?.parse().ok()
 }
 
