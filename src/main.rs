@@ -47,6 +47,7 @@ mod power_types;
 mod profiles;
 mod sensors;
 mod shared;
+#[cfg_attr(not(windows), path = "platform/unix/smbus.rs")]
 mod smbus;
 #[cfg_attr(target_os = "macos", path = "platform/macos/toast.rs")]
 #[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/toast.rs")]
