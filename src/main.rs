@@ -770,6 +770,8 @@ fn main() -> anyhow::Result<()> {
     log::install_crash_handler();
     log::start_cpu_profiler();
     autostart::migrate_legacy();
+    #[cfg(target_os = "linux")]
+    autostart::register_app();
     // Fans first: if an earlier run was killed while controlling fans, hand
     // them back to the BIOS before anything else; then start the controller.
     // A panic anywhere also hands them back before the process dies.
@@ -811,6 +813,8 @@ fn main() -> anyhow::Result<()> {
     let icon = eframe::egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Lumora")
+        // Wayland finds the taskbar icon through this (lumora.desktop).
+        .with_app_id("lumora")
         .with_icon(icon)
         .with_visible(!start_hidden)
         .with_inner_size([520.0, 680.0])
