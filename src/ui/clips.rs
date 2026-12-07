@@ -884,10 +884,19 @@ fn quality_card(ui: &mut Ui, cfg: &mut ClipsConfig, folder: &Path, audio: Option
 }
 
 fn audio_rows(ui: &mut Ui, cfg: &mut ClipsConfig, audio: Option<&Snapshot>, locked: bool) {
+    // Linux records the output device's whole mix; it can't pick one app.
+    let per_app = cfg!(any(windows, target_os = "macos"));
+    if !per_app {
+        cfg.sound = SoundSource::All;
+    }
     ui.horizontal(|ui| {
         let label = label_column(ui, "Sound");
         ui.add_enabled_ui(cfg.game_audio && !locked, |ui| {
-            sound_picker(ui, &mut cfg.sound, audio).labelled_by(label.id);
+            if per_app {
+                sound_picker(ui, &mut cfg.sound, audio).labelled_by(label.id);
+            } else {
+                ui.label("All PC sound").labelled_by(label.id);
+            }
         });
         ui.checkbox(&mut cfg.game_audio, "On").labelled_by(label.id);
     });

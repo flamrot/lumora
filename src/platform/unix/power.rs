@@ -1,6 +1,6 @@
 //! Power modes on Linux through power-profiles-daemon (`powerprofilesctl`).
-//! "Performance while gaming" switches up while a game runs and restores the
-//! previous profile afterwards.
+//! While a game runs, its own power choice (Games tab) or else "Performance
+//! while gaming" switches the profile, and the previous one comes back afterwards.
 
 pub use crate::power_types::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +9,12 @@ use std::time::Duration;
 
 static GAME_SWITCH: AtomicBool = AtomicBool::new(false);
 static WATCHER: AtomicBool = AtomicBool::new(false);
-/// The profile to go back to after a game-triggered boost.
-static BOOST: Mutex<Option<String>> = Mutex::new(None);
+/// Set by shutdown(): no more game switches after that.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+/// Held for each switch and by shutdown(), so quitting never lands mid-switch.
+static TRANSITION: Mutex<()> = Mutex::new(());
+/// The profile to go back to after a game-triggered switch, and the mode switched to.
+static BOOST: Mutex<Option<(String, Mode)>> = Mutex::new(None);
 
 fn ctl(args: &[&str]) -> Option<String> {
     crate::platform::output_timeout("powerprofilesctl", args, Duration::from_secs(4))
@@ -41,27 +45,47 @@ fn ensure_watcher() {
     }
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(3));
-        let want = GAME_SWITCH.load(Ordering::SeqCst) && crate::gaming::fullscreen_app_in_front();
-        // Never hold the lock across powerprofilesctl: the UI reads it too.
-        let boosted = BOOST.lock().unwrap_or_else(|p| p.into_inner()).is_some();
-        if want && !boosted {
-            if let Some(prev) = ctl(&["get"]).filter(|p| p != "performance") {
-                if ctl(&["set", "performance"]).is_some() {
-                    *BOOST.lock().unwrap_or_else(|p| p.into_inner()) = Some(prev);
+        let gaming = crate::gaming::fullscreen_app_in_front();
+        // The game's profile decides; otherwise "Performance while gaming".
+        let want = if gaming {
+            crate::profiles::active().and_then(|p| p.power).or(GAME_SWITCH.load(Ordering::SeqCst).then_some(Mode::Performance))
+        } else {
+            None
+        };
+        let _t = TRANSITION.lock().unwrap_or_else(|p| p.into_inner());
+        if STOPPED.load(Ordering::SeqCst) {
+            continue;
+        }
+        // Never hold BOOST across powerprofilesctl: the UI reads it too.
+        let boost = BOOST.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if want == boost.as_ref().map(|b| b.1) {
+            continue;
+        }
+        // The user's own profile from before the first game switch; it stays
+        // the one to go back to when one game's choice follows another.
+        let base = boost.as_ref().map(|b| b.0.clone()).or_else(|| ctl(&["get"]));
+        let Some(base) = base else { continue };
+        match want {
+            Some(mode) if base != name(mode) => {
+                if ctl(&["set", name(mode)]).is_some() {
+                    *BOOST.lock().unwrap_or_else(|p| p.into_inner()) = Some((base, mode));
                 }
             }
-        } else if !want && boosted {
-            let prev = BOOST.lock().unwrap_or_else(|p| p.into_inner()).take();
-            if let Some(prev) = prev {
-                ctl(&["set", &prev]);
+            // Back to the user's profile (no game, or the game wants it);
+            // forgotten only once that worked.
+            _ => {
+                if boost.is_none() || ctl(&["set", &base]).is_some() {
+                    *BOOST.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                }
             }
         }
     });
 }
 
+/// Also called when game profiles change: the watcher runs once anything needs it.
 pub fn set_game_switch(on: bool) {
     GAME_SWITCH.store(on, Ordering::SeqCst);
-    if on {
+    if on || crate::profiles::any_power_choice() {
         ensure_watcher();
     }
 }
@@ -72,8 +96,11 @@ pub fn recover() {
 }
 
 pub fn shutdown() {
+    let _t = TRANSITION.lock().unwrap_or_else(|p| p.into_inner());
+    STOPPED.store(true, Ordering::SeqCst);
     GAME_SWITCH.store(false, Ordering::SeqCst);
-    if let Some(prev) = BOOST.lock().unwrap_or_else(|p| p.into_inner()).take() {
+    let prev = BOOST.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some((prev, _)) = prev {
         ctl(&["set", &prev]);
     }
 }

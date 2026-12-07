@@ -23,8 +23,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Held for a whole tick and for shutdown, so they never interleave.
 static CTL: Mutex<()> = Mutex::new(());
-/// Fans we switched to manual: enable file -> original pwmN_enable value.
-static TAKEN: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+/// Fans we switched to manual: enable file -> (original pwmN_enable value, stable key).
+static TAKEN: Mutex<BTreeMap<PathBuf, (String, String)>> = Mutex::new(BTreeMap::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -35,17 +35,45 @@ fn journal_path() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join("Lumora").join("fans-journal"))
 }
 
-fn save_journal(taken: &BTreeMap<PathBuf, String>) {
-    let Some(p) = journal_path() else { return };
+/// Was this file last written after the current boot began? (btime in /proc/stat.)
+fn written_this_boot(p: &Path) -> bool {
+    let btime = fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok()));
+    let mtime = fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    matches!((btime, mtime), (Some(b), Some(m)) if m >= b)
+}
+
+/// This boot's id: fan modes don't survive a reboot, so neither may the journal.
+fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// Write the journal in one step (temp file, then rename). Returns false if
+/// it couldn't be saved: then no fan may be taken.
+fn save_journal(taken: &BTreeMap<PathBuf, (String, String)>) -> bool {
+    let Some(p) = journal_path() else { return false };
     if taken.is_empty() {
-        let _ = fs::remove_file(p);
-        return;
+        return fs::remove_file(&p).is_ok() || !p.exists();
+    }
+    // Recovery trusts only a journal from this boot.
+    let boot = boot_id();
+    if boot.is_empty() {
+        return false;
     }
     if let Some(dir) = p.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let text: String = taken.iter().map(|(k, v)| format!("{}\t{}\n", k.display(), v)).collect();
-    let _ = fs::write(p, text);
+    let mut text = format!("boot\t{boot}\n");
+    for (enable, (orig, key)) in taken {
+        text.push_str(&format!("{}\t{orig}\t{key}\n", enable.display()));
+    }
+    let tmp = p.with_extension("tmp");
+    let ok = fs::File::create(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()).and_then(|_| f.sync_all())).is_ok() && fs::rename(&tmp, &p).is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+    }
+    ok
 }
 
 /// One fan channel. `key` identifies the fan across reboots (chip name, the
@@ -126,7 +154,7 @@ fn cpu_temp() -> Option<f32> {
 /// Hand one fan back to its original mode; it stays on the list until that works.
 fn give_back_path(enable: &Path) -> bool {
     let mut taken = lock(&TAKEN);
-    let Some(orig) = taken.get(enable).cloned() else { return true };
+    let Some((orig, _)) = taken.get(enable).cloned() else { return true };
     if fs::write(enable, &orig).is_ok() {
         taken.remove(enable);
         save_journal(&taken);
@@ -164,12 +192,31 @@ fn tick() {
         let duty = if critical { 100 } else { setting.profile.duty_for(t) };
         wanted.push(c.enable.clone());
         if !lock(&TAKEN).contains_key(&c.enable) {
-            let orig = fs::read_to_string(&c.enable).map(|s| s.trim().to_string()).unwrap_or_else(|_| "2".into());
-            // Record before writing so a crash in between still gets restored.
-            {
+            // Crash recovery finds a fan by its key: one it can't tell apart
+            // from another is never taken.
+            if chans.iter().filter(|o| o.key == c.key).count() > 1 {
+                st.safeguards.insert(i, "This fan can't be told apart from another one, left on automatic".into());
+                continue;
+            }
+            // Without the original mode there is nothing safe to give back.
+            let Some(orig) = read_num(&c.enable) else {
+                st.safeguards.insert(i, "Couldn't read the fan's mode, left on automatic".into());
+                continue;
+            };
+            // Record before writing so a crash in between still gets restored;
+            // if the record can't be saved, don't take the fan at all.
+            let saved = {
                 let mut taken = lock(&TAKEN);
-                taken.insert(c.enable.clone(), orig);
-                save_journal(&taken);
+                taken.insert(c.enable.clone(), (orig.to_string(), c.key.clone()));
+                let saved = save_journal(&taken);
+                if !saved {
+                    taken.remove(&c.enable);
+                }
+                saved
+            };
+            if !saved {
+                st.error = Some("Couldn't save the fan recovery file in Lumora's data folder, so fans stay on automatic".into());
+                continue;
             }
             if fs::write(&c.enable, "1").is_err() {
                 give_back_path(&c.enable);
@@ -225,15 +272,44 @@ pub fn shutdown_from_panic() {
 }
 
 /// After a crash or kill: fans the last run took go back to how they were.
+/// Only in the same boot (a reboot resets the fans and may renumber hwmonN),
+/// and each fan is found again by its stable key, not its old path.
 pub fn recover_leftovers() {
     let Some(p) = journal_path() else { return };
     let Ok(text) = fs::read_to_string(&p) else { return };
+    let mut lines = text.lines();
+    let first = lines.clone().next().unwrap_or_default();
     let mut failed = false;
-    for line in text.lines() {
-        if let Some((path, orig)) = line.split_once('\t') {
-            // Only ever write into hwmon files.
-            if path.starts_with("/sys/class/hwmon/") && path.ends_with("_enable") && fs::write(path, orig).is_err() {
-                failed = true;
+    if !first.starts_with("boot\t") {
+        // Older Lumora: "path<TAB>mode" lines, no boot id. Trust the paths
+        // only if the journal was written after this boot started.
+        if written_this_boot(&p) {
+            for line in text.lines() {
+                if let Some((path, orig)) = line.split_once('\t') {
+                    if path.starts_with("/sys/class/hwmon/") && path.ends_with("_enable") && orig.parse::<u32>().is_ok() && fs::write(path, orig).is_err() {
+                        failed = true;
+                    }
+                }
+            }
+        }
+    } else if lines.next().and_then(|l| l.strip_prefix("boot\t")).is_some_and(|b| !b.is_empty() && b == boot_id()) {
+        let chans = channels();
+        for line in lines {
+            let mut f = line.split('\t');
+            let (Some(_), Some(orig), Some(key)) = (f.next(), f.next(), f.next()) else { continue };
+            if orig.parse::<u32>().is_err() {
+                continue;
+            }
+            // Two fans with one key can't be told apart: keep the journal.
+            let mut same = chans.iter().filter(|c| c.key == key);
+            match (same.next(), same.next()) {
+                (Some(c), None) => {
+                    if fs::write(&c.enable, orig).is_err() {
+                        failed = true;
+                    }
+                }
+                (Some(_), Some(_)) => failed = true,
+                _ => {}
             }
         }
     }

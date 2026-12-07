@@ -32,7 +32,7 @@ pub fn write_mp4(path: &Path, entries: &[Entry], reader: &mut Reader, video: &Fo
     let last_video = list.iter().rposition(|e| e.video);
     let last_audio = list.iter().rposition(|e| !e.video);
 
-    // The writer won't replace a file (the reserved .part is empty).
+    // The writer won't replace a file (a leftover from a failed save).
     let _ = std::fs::remove_file(path);
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let file_type = unsafe { AVFileTypeMPEG4 }.ok_or_else(|| anyhow!("no MP4 support"))?;

@@ -44,7 +44,15 @@ const HELPERS: &[&str] = &[
     "wine-preloader",
 ];
 
-/// (pid, exe) of the running game, if any: a descendant of a Steam `reaper`.
+/// Launchers that start Wine/Proton games outside Steam (Lutris, Heroic, ...).
+const LAUNCHERS: &[&str] = &["lutris-wrapper", "legendary", "gogdl", "nile", "umu-run", "heroic"];
+
+/// (pid, exe) of the running game, if any: a descendant of a Steam `reaper`,
+/// or a Windows program that a launcher (Lutris, Heroic) runs through Wine.
+/// Wine's own tools and Windows programs started by hand don't count, and
+/// neither does a native game started outside Steam. gamescope isn't a sign:
+/// in SteamOS/Bazzite game mode it runs the whole session.
+
 fn find_game() -> Option<(u32, String)> {
     // Many callers ask often; scanning /proc each time is wasteful.
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<(u32, String)>)>> = std::sync::Mutex::new(None);
@@ -61,15 +69,29 @@ fn find_game() -> Option<(u32, String)> {
 
 fn scan_game() -> Option<(u32, String)> {
     let pids = all_pids();
-    let reapers: Vec<u32> = pids
-        .iter()
-        .copied()
-        .filter(|p| {
-            let a = read_cmdline(*p);
-            a.first().is_some_and(|f| f.ends_with("/reaper") || f == "reaper") && a.iter().any(|x| x.contains("SteamLaunch") || x.starts_with("AppId="))
-        })
-        .collect();
-    if reapers.is_empty() {
+    // Anything below these is the game (minus helpers).
+    let mut roots: Vec<u32> = Vec::new();
+    // Below these only a Windows program counts: launchers run their own
+    // helpers too.
+    let mut launchers: Vec<u32> = Vec::new();
+    // Wine shows a Windows program's own path as its first argument.
+    let mut wine: Vec<u32> = Vec::new();
+    for p in &pids {
+        let a = read_cmdline(*p);
+        let Some(f) = a.first() else { continue };
+        let base = |x: &String| x.rsplit('/').next().unwrap_or_default().to_string();
+        let steam = base(f) == "reaper" && a.iter().any(|x| x.contains("SteamLaunch") || x.starts_with("AppId="));
+        let lower = f.to_lowercase();
+        if steam {
+            roots.push(*p);
+        // Launchers written in Python or shell run as "python3 /usr/bin/lutris-wrapper ...".
+        } else if a.iter().take(2).any(|x| LAUNCHERS.contains(&base(x).as_str())) {
+            launchers.push(*p);
+        } else if lower.ends_with(".exe") && !lower.contains("\\windows\\") {
+            wine.push(*p);
+        }
+    }
+    if roots.is_empty() && launchers.is_empty() {
         return None;
     }
     let mut best: Option<(u32, String)> = None;
@@ -79,7 +101,7 @@ fn scan_game() -> Option<(u32, String)> {
         for _ in 0..24 {
             match ppid(cur) {
                 Some(pp) if pp > 1 => {
-                    if reapers.contains(&pp) {
+                    if roots.contains(&pp) || (launchers.contains(&pp) && wine.contains(&p)) {
                         under = true;
                         break;
                     }
@@ -130,4 +152,30 @@ pub fn find_process(exe: &str) -> Option<u32> {
 
 pub fn pid_exe(pid: u32) -> Option<String> {
     exe_of(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::time::Duration;
+
+    fn scan_with(script: &str) -> Option<String> {
+        let mut p = Command::new("bash").args(["-c", script]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let found = super::scan_game();
+        let _ = p.kill();
+        let _ = p.wait();
+        found.map(|g| g.1)
+    }
+
+    #[test]
+    fn wine_games_count_only_when_a_launcher_started_them() {
+        // Wine shows the Windows program's path as the first argument.
+        let by_lutris = r#"exec -a lutris-wrapper bash -c '(exec -a "C:\Games\lumoratest.exe" sleep 30); true'"#;
+        assert_eq!(scan_with(by_lutris).as_deref(), Some("lumoratest.exe"));
+        // Started by hand, or one of Wine's own tools: not a game.
+        assert_eq!(scan_with(r"exec -a 'C:\Games\lumoratest.exe' sleep 30"), None);
+        let tool = r#"exec -a lutris-wrapper bash -c '(exec -a "C:\windows\system32\winecfg.exe" sleep 30); true'"#;
+        assert_eq!(scan_with(tool), None);
+    }
 }

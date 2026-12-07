@@ -7,6 +7,13 @@
 
 pub use crate::overlay_types::*;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+/// The last settings applied, for the game watcher and recheck().
+static CFG: Mutex<Option<OverlayConfig>> = Mutex::new(None);
+static WATCHER: AtomicBool = AtomicBool::new(false);
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// MangoHud's own in-game toggle, set to Lumora's usual keys.
 pub const HOTKEY_LABEL: &str = "Ctrl+Shift+F9";
@@ -89,22 +96,59 @@ pub fn apply(cfg: OverlayConfig) {
         return;
     }
     let (Some(conf), Some(env)) = (config_path(), env_path()) else { return };
-    write_if_changed(&conf, &mangohud_conf(&cfg));
+    *CFG.lock().unwrap_or_else(|p| p.into_inner()) = Some(cfg.clone());
+    write_if_changed(&conf, &mangohud_conf(&for_game(&cfg)));
     // The layer stays loaded once on (hiding goes through no_display, live);
     // turning it fully off only takes effect at the next login, like turning it on.
-    if cfg.enabled {
+    // A game profile that shows or hides the overlay needs the layer too.
+    let choices = crate::profiles::any_overlay_choice();
+    if cfg.enabled || choices {
         write_if_changed(&env, &format!("MANGOHUD=1\nMANGOHUD_CONFIGFILE={}\n", conf.display()));
     } else {
         let _ = std::fs::remove_file(&env);
     }
+    if choices && !WATCHER.swap(true, Ordering::SeqCst) {
+        // MangoHud reloads the config live, so follow the game in front.
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            // Held while writing, so shutdown's write always comes last.
+            let cfg = CFG.lock().unwrap_or_else(|p| p.into_inner());
+            if STOPPED.load(Ordering::SeqCst) {
+                return;
+            }
+            if let (Some(cfg), Some(conf)) = (cfg.as_ref(), config_path()) {
+                write_if_changed(&conf, &mangohud_conf(&for_game(cfg)));
+            }
+        });
+    }
 }
 
-pub fn shutdown() {}
+/// The settings for the game in front: its profile's show/hide choice wins
+/// over the overlay's own on/off.
+fn for_game(cfg: &OverlayConfig) -> OverlayConfig {
+    let show = crate::profiles::active().and_then(|p| p.overlay).unwrap_or(cfg.enabled);
+    OverlayConfig { enabled: show, ..cfg.clone() }
+}
+
+/// Leave the overlay's own settings in the config, not a game's override:
+/// games started after Lumora quits must follow the global on/off.
+pub fn shutdown() {
+    STOPPED.store(true, Ordering::SeqCst);
+    let cfg = CFG.lock().unwrap_or_else(|p| p.into_inner());
+    if let (Some(cfg), Some(conf)) = (cfg.as_ref(), config_path()) {
+        write_if_changed(&conf, &mangohud_conf(cfg));
+    }
+}
 
 pub fn on_hotkey_toggle(_cb: fn(bool)) {}
 
-/// Nothing to re-evaluate: MangoHud shows itself only inside games.
-pub fn recheck() {}
+/// Re-apply after a game profile's overlay choice changed.
+pub fn recheck() {
+    let cfg = CFG.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(cfg) = cfg {
+        apply(cfg);
+    }
+}
 
 #[cfg(test)]
 mod tests {

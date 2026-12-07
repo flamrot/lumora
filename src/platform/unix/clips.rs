@@ -93,6 +93,12 @@ struct State {
     saving_since: Option<Instant>,
     buffered: (f32, Option<Instant>),
     monitor: bool,
+    /// The monitor is starting or stopping a recorder without the lock;
+    /// shutdown waits for it so no recorder outlives Lumora.
+    busy: bool,
+    /// Saves still copying segments out of the replay folder; a new replay
+    /// (which empties that folder) waits for them.
+    copying: u32,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -163,6 +169,33 @@ fn replay_root() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Lumora").join("replay")
 }
 
+/// Work folders of clip saves. Apart from the replay folder, which a restart
+/// of the replay deletes while a save may still be reading its copies.
+fn saves_root() -> PathBuf {
+    replay_root().with_file_name("saves")
+}
+
+/// Remove the save work folders ("save-N") and nothing else: whatever else
+/// might be in that folder isn't ours.
+fn clear_saves() {
+    let root = saves_root();
+    for e in fs::read_dir(&root).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("save-") {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+    let _ = fs::remove_dir(&root);
+}
+
+/// The replay should run: always, or in games while one runs.
+fn wanted(cfg: &ClipsConfig, in_game: bool) -> bool {
+    match cfg.mode {
+        ReplayMode::Off => false,
+        ReplayMode::InGames => in_game,
+        ReplayMode::Always => true,
+    }
+}
+
 /// Settings that need a restart of the capture process when they change.
 fn key(cfg: &ClipsConfig) -> ClipsConfig {
     let mut k = cfg.clone();
@@ -182,16 +215,20 @@ pub fn apply(cfg: &ClipsConfig) {
     if !s.monitor {
         s.monitor = true;
         let _ = fs::remove_dir_all(replay_root());
+        clear_saves();
         std::thread::Builder::new().name("clips".into()).spawn(monitor).ok();
     }
 }
 
 fn monitor() {
     loop {
+        // Game detection reads /proc, so it runs without the lock.
+        let in_games = st().cfg.mode == ReplayMode::InGames;
+        let in_game = in_games && crate::profiles::foreground().is_some();
         // finish_recording locks the state itself, so run it after the guard is gone.
         let work = {
             let mut s = st();
-            tick(&mut s)
+            tick(&mut s, in_game)
         };
         // Slow work (stopping and starting recorders) happens without the lock,
         // so the UI's status() never waits on it.
@@ -205,12 +242,13 @@ fn monitor() {
             let res = start_replay(&cfg);
             let mut s = st();
             match res {
-                Ok(r) if s.cfg.mode != ReplayMode::Off && key(&s.cfg) == key(&cfg) => {
+                Ok(r) if wanted(&s.cfg, in_game) && key(&s.cfg) == key(&cfg) => {
                     s.err = None;
                     s.replay = Some(r);
                 }
                 Ok(r) => {
-                    // Settings changed while it was starting: let the next tick sort it out.
+                    // Settings changed (or Lumora is quitting) while it was
+                    // starting: stop it; the next tick sorts out the rest.
                     drop(s);
                     stop_children(r.children, Duration::from_secs(3));
                 }
@@ -220,6 +258,7 @@ fn monitor() {
                 }
             }
         }
+        st().busy = false;
         std::thread::sleep(Duration::from_millis(500));
     }
 }
@@ -231,7 +270,7 @@ struct Work {
     start: Option<ClipsConfig>,
 }
 
-fn tick(s: &mut State) -> Work {
+fn tick(s: &mut State, in_game: bool) -> Work {
     let mut work = Work::default();
     // Reap dead processes.
     if let Some(r) = &mut s.replay {
@@ -263,7 +302,7 @@ fn tick(s: &mut State) -> Work {
 
     // Start/stop the replay buffer to match the settings.
     let cfg = s.cfg.clone();
-    let wanted = cfg.mode != ReplayMode::Off;
+    let wanted = wanted(&cfg, in_game);
     if let Some(r) = &s.replay {
         if !wanted || key(&r.cfg) != key(&cfg) {
             if let Some(r) = s.replay.take() {
@@ -271,13 +310,14 @@ fn tick(s: &mut State) -> Work {
             }
         }
     }
-    if wanted && s.replay.is_none() && s.err_cfg.as_ref().map_or(true, |e| key(e) != key(&cfg) || e.mode != cfg.mode) {
+    if wanted && s.replay.is_none() && s.copying == 0 && s.err_cfg.as_ref().map_or(true, |e| key(e) != key(&cfg) || e.mode != cfg.mode) {
         work.start = Some(cfg);
     }
     if !wanted && s.rec.is_none() && s.replay.is_none() && s.err_cfg.is_none() {
         // Nothing is wanted: a stale failure message has no meaning.
         s.err = None;
     }
+    s.busy = work.stop.is_some() || work.start.is_some();
     work
 }
 
@@ -596,8 +636,7 @@ fn gsr_saved_reader(out: std::process::ChildStdout) {
             continue;
         }
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-        let dest = unique_name(&dir, "Screen");
-        let final_path = if fs::rename(&p, &dest).is_ok() { dest } else { p };
+        let final_path = publish(&p, &dir);
         let mut s = st();
         s.last_clip = Some(final_path);
         s.rev += 1;
@@ -605,29 +644,37 @@ fn gsr_saved_reader(out: std::process::ChildStdout) {
     }
 }
 
-fn stop_children(mut children: Vec<Child>, timeout: Duration) {
-    // A child that already exited was reaped: its pid may belong to someone else now.
-    if let Some(first) = children.first_mut() {
-        if first.try_wait().ok().flatten().is_none() {
-            unsafe {
-                libc::kill(first.id() as i32, libc::SIGINT);
-            }
-        }
-    }
+/// Stop the children gracefully, producer first: SIGINT lets ffmpeg and the
+/// recorders finish their files. Returns false if the last one (the one that
+/// writes the file) had to be killed.
+fn stop_children(mut children: Vec<Child>, timeout: Duration) -> bool {
     let end = Instant::now() + timeout;
-    loop {
-        if children.iter_mut().all(|c| c.try_wait().ok().flatten().is_some()) {
-            return;
+    // Each child gets an equal part of the time. A consumer (ffmpeg behind
+    // wf-recorder) also records live sound, so it never stops on its own.
+    let n = children.len().max(1) as u32;
+    let last = children.len().saturating_sub(1);
+    for (i, c) in children.iter_mut().enumerate() {
+        // A child that already exited was reaped: its pid may belong to someone else now.
+        if c.try_wait().ok().flatten().is_some() {
+            continue;
         }
-        if Instant::now() > end {
-            break;
+        unsafe {
+            libc::kill(c.id() as i32, libc::SIGINT);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let until = if i == last { end } else { (Instant::now() + timeout / n).min(end) };
+        while c.try_wait().ok().flatten().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
-    for c in &mut children {
-        let _ = c.kill();
-        let _ = c.wait();
+    let mut clean = true;
+    for (i, c) in children.iter_mut().enumerate() {
+        if c.try_wait().ok().flatten().is_none() {
+            clean &= i != last;
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
+    clean
 }
 
 pub fn save_clip() {
@@ -661,25 +708,33 @@ pub fn save_clip() {
     }
     let take: Vec<PathBuf> = segs[segs.len().saturating_sub(seconds as usize + 1)..].to_vec();
     let out_dir = folder(&r.cfg);
-    let work = r.dir.join(format!("save-{}", s.rev + u64::from(s.saving) + 1));
+    static SAVE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let work = saves_root().join(format!("save-{}", SAVE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     s.saving += 1;
+    s.copying += 1;
     s.saving_since = Some(Instant::now());
     drop(s);
-    std::thread::Builder::new()
-        .name("clips-save".into())
-        .spawn(move || {
-            let res = write_clip(&take, &work, &out_dir);
-            let mut s = st();
-            s.saving = s.saving.saturating_sub(1);
-            match res {
-                Ok(p) => {
-                    s.last_clip = Some(p);
-                    s.rev += 1;
-                }
-                Err(e) => s.transient = Some((e, Instant::now() + Duration::from_secs(8))),
+    let started = std::thread::Builder::new().name("clips-save".into()).spawn(move || {
+        let copied = copy_segments(&take, &work);
+        st().copying -= 1;
+        let res = copied.and_then(|list| write_clip(&list, &work, &out_dir));
+        let _ = fs::remove_dir_all(&work);
+        let mut s = st();
+        s.saving = s.saving.saturating_sub(1);
+        match res {
+            Ok(p) => {
+                s.last_clip = Some(p);
+                s.rev += 1;
             }
-        })
-        .ok();
+            Err(e) => s.transient = Some((e, Instant::now() + Duration::from_secs(8))),
+        }
+    });
+    if let Err(e) = started {
+        let mut s = st();
+        s.saving = s.saving.saturating_sub(1);
+        s.copying = s.copying.saturating_sub(1);
+        s.transient = Some((format!("Couldn't save the clip: {e}"), Instant::now() + Duration::from_secs(8)));
+    }
 }
 
 /// Non-empty ring segments, oldest first (by modification time).
@@ -697,10 +752,10 @@ fn segments(dir: &Path) -> Vec<PathBuf> {
     v.into_iter().map(|x| x.1).collect()
 }
 
-fn write_clip(segs: &[PathBuf], work: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+/// Copy the segments out first: the ring keeps overwriting its files.
+/// Returns the concat list for ffmpeg.
+fn copy_segments(segs: &[PathBuf], work: &Path) -> Result<String, String> {
     fs::create_dir_all(work).map_err(|e| format!("Couldn't save the clip: {e}"))?;
-    fs::create_dir_all(out_dir).map_err(|e| format!("Couldn't create {}: {e}", out_dir.display()))?;
-    // Copy first: the ring keeps overwriting its files.
     let mut list = String::new();
     for (i, s) in segs.iter().enumerate() {
         let to = work.join(format!("{i:04}.ts"));
@@ -708,11 +763,17 @@ fn write_clip(segs: &[PathBuf], work: &Path, out_dir: &Path) -> Result<PathBuf, 
             list.push_str(&format!("file '{}'\n", to.display().to_string().replace('\'', "'\\''")));
         }
     }
+    Ok(list)
+}
+
+fn write_clip(list: &str, work: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("Couldn't create {}: {e}", out_dir.display()))?;
     let list_path = work.join("list.txt");
     let result = (|| {
         fs::write(&list_path, list).map_err(|e| format!("Couldn't save the clip: {e}"))?;
-        let dest = unique_name(out_dir, "Screen");
-        let hidden = out_dir.join(format!(".{}.part", dest.file_name().and_then(|n| n.to_str()).unwrap_or("clip")));
+        // The reservation is ffmpeg's own output file, renamed into place at the end.
+        let dest = unique_name(out_dir, "Screen").ok_or_else(|| "Couldn't save the clip: no free file name".to_string())?;
+        let hidden = part_of(&dest);
         let out = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i"])
             .arg(&list_path)
@@ -729,20 +790,34 @@ fn write_clip(segs: &[PathBuf], work: &Path, out_dir: &Path) -> Result<PathBuf, 
         fs::rename(&hidden, &dest).map_err(|e| format!("Couldn't save the clip: {e}"))?;
         Ok(dest)
     })();
-    let _ = fs::remove_dir_all(work);
     result
 }
 
-/// "<dir>/Screen 2026-12-06 14-03-09.mp4", with " (2)" if taken.
-fn unique_name(dir: &Path, game: &str) -> PathBuf {
+/// "<dir>/Screen 2026-12-06 14-03-09.mp4", with " (2)" if taken. Reserved
+/// by creating its hidden `.part` file, so two saves in the same second
+/// never pick the same name; `publish` (or the caller's rename) removes it.
+fn unique_name(dir: &Path, game: &str) -> Option<PathBuf> {
     let base = format!("{game} {}", local_stamp());
-    let mut p = dir.join(format!("{base}.mp4"));
-    let mut n = 2;
-    while p.exists() {
-        p = dir.join(format!("{base} ({n}).mp4"));
-        n += 1;
+    (1..1000).map(|n| dir.join(if n == 1 { format!("{base}.mp4") } else { format!("{base} ({n}).mp4") })).find(|p| {
+        !p.exists() && fs::OpenOptions::new().write(true).create_new(true).open(part_of(p)).is_ok()
+    })
+}
+
+/// The hidden reservation (and work file) of a clip name.
+fn part_of(dest: &Path) -> PathBuf {
+    dest.with_file_name(format!(".{}.part", dest.file_name().and_then(|n| n.to_str()).unwrap_or("clip")))
+}
+
+/// Move a finished file to a fresh clip name in `dir`. Returns where it ended up.
+fn publish(file: &Path, dir: &Path) -> PathBuf {
+    let Some(dest) = unique_name(dir, "Screen") else { return file.to_path_buf() };
+    let moved = fs::rename(file, &dest).is_ok();
+    let _ = fs::remove_file(part_of(&dest));
+    if moved {
+        dest
+    } else {
+        file.to_path_buf()
     }
-    p
 }
 
 fn local_stamp() -> String {
@@ -813,12 +888,14 @@ fn start_recording(cfg: &ClipsConfig) -> Result<Rec, String> {
 
 /// Stop a recording (graceful, so the MP4 is finished) and move it into place.
 fn finish_recording(mut r: Rec, timeout: Duration, already_dead: bool) {
-    if !already_dead {
-        stop_children(std::mem::take(&mut r.children), timeout);
-    } else {
-        stop_children(std::mem::take(&mut r.children), Duration::from_secs(2));
-    }
+    let clean = stop_children(std::mem::take(&mut r.children), if already_dead { Duration::from_secs(2) } else { timeout });
     let ok = fs::metadata(&r.hidden).map(|m| m.len() > 0).unwrap_or(false);
+    if ok && !clean {
+        // Killed before it could finish the MP4: the file has no index and
+        // won't play. Keep it hidden rather than list a broken clip.
+        st().transient = Some((format!("The recording didn't finish cleanly. The raw file is {}", r.hidden.display()), Instant::now() + Duration::from_secs(12)));
+        return;
+    }
     if !ok {
         let _ = fs::remove_file(&r.hidden);
         let tail = log_tail(&r.log);
@@ -826,8 +903,7 @@ fn finish_recording(mut r: Rec, timeout: Duration, already_dead: bool) {
         return;
     }
     let dir = r.hidden.parent().map(Path::to_path_buf).unwrap_or_default();
-    let dest = unique_name(&dir, "Screen");
-    let final_path = if fs::rename(&r.hidden, &dest).is_ok() { dest } else { r.hidden.clone() };
+    let final_path = publish(&r.hidden, &dir);
     let mut s = st();
     s.last_clip = Some(final_path);
     s.rev += 1;
@@ -843,6 +919,11 @@ pub fn shutdown(timeout: Duration) {
     if let Some(r) = replay {
         stop_children(r.children, Duration::from_secs(2).min(timeout));
     }
+    // A recorder the monitor is starting right now has no entry yet: wait
+    // for the monitor, which stops it because the mode is now Off.
+    while st().busy && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     if let Some(r) = rec {
         finish_recording(r, timeout, false);
     }
@@ -850,6 +931,7 @@ pub fn shutdown(timeout: Duration) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = fs::remove_dir_all(replay_root());
+    clear_saves();
 }
 
 pub mod library {
@@ -1100,5 +1182,46 @@ pub mod library {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_games_mode_needs_a_game() {
+        let mut cfg = ClipsConfig { mode: ReplayMode::InGames, ..Default::default() };
+        assert!(!wanted(&cfg, false) && wanted(&cfg, true));
+        cfg.mode = ReplayMode::Always;
+        assert!(wanted(&cfg, false));
+        cfg.mode = ReplayMode::Off;
+        assert!(!wanted(&cfg, true));
+    }
+
+    #[test]
+    fn names_are_reserved_and_released() {
+        let dir = std::env::temp_dir().join(format!("lumora-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = unique_name(&dir, "Screen").unwrap();
+        let b = unique_name(&dir, "Screen").unwrap();
+        assert_ne!(a, b, "two saves in the same second got one name");
+        assert!(part_of(&a).exists());
+        // Publishing moves the file in and drops its own reservation.
+        let src = dir.join("raw.mp4");
+        fs::write(&src, b"x").unwrap();
+        let p = publish(&src, &dir);
+        assert!(p.exists() && !src.exists() && !part_of(&p).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_reports_a_clean_stop() {
+        let kids = vec![Command::new("sleep").arg("30").spawn().unwrap(), Command::new("sleep").arg("30").spawn().unwrap()];
+        assert!(stop_children(kids, Duration::from_secs(3)), "SIGINT ends sleep");
+        // One that ignores SIGINT has to be killed.
+        let stubborn = Command::new("sh").args(["-c", "trap '' INT; sleep 30"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!stop_children(vec![stubborn], Duration::from_millis(500)));
     }
 }

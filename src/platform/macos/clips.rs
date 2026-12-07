@@ -585,13 +585,21 @@ fn run_session(cfg: &ClipsConfig, rx: &Receiver<Cmd>, record_now: bool) -> Resul
 fn save(job: SaveJob, ring: Arc<Mutex<ring::Ring>>, done: Sender<()>) {
     SAVES_ACTIVE.fetch_add(1, Ordering::SeqCst);
     let dir = lock(&ring).dir();
+    // The empty .part file reserves the name (see clip_path) until the clip
+    // is in place; the writer works in a file of its own.
     let part = job.path.with_extension("mp4.part");
+    let writing = job.path.with_extension("mp4.writing");
     let r = (|| -> Result<f64> {
         let mut reader = ring::Reader::new(dir);
-        let secs = mux::write_mp4(&part, &job.entries, &mut reader, &job.video)?;
-        std::fs::rename(&part, &job.path)?;
+        let secs = mux::write_mp4(&writing, &job.entries, &mut reader, &job.video)?;
+        std::fs::rename(&writing, &job.path)?;
         Ok(secs)
     })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&writing);
+    }
+    // Only now: the name stays reserved until its files are settled.
+    let _ = std::fs::remove_file(&part);
     lock(&ring).unpin(job.pin);
     match r {
         Ok(secs) => {
@@ -604,7 +612,6 @@ fn save(job: SaveJob, ring: Arc<Mutex<ring::Ring>>, done: Sender<()>) {
             });
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&part);
             crate::log::line(&format!("clips: save failed: {e:#}"));
             crate::toast::show("Clip could not be saved", (255, 90, 90));
             set_status(|s| s.error = Some(format!("Saving failed: {e}")));

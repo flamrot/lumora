@@ -163,8 +163,12 @@ impl Capture {
         let display = pick_display(&content).ok_or_else(|| anyhow!("no display found"))?;
         let no_windows = NSArray::<SCWindow>::new();
         let filter = unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &no_windows) };
-        // Display sizes are in points; capture the real pixels (Retina).
-        let scale = f64::from(unsafe { SCShareableContent::infoForFilter(&filter).pointPixelScale() }).max(1.0);
+        // Display sizes are in points; capture the real pixels (Retina). The
+        // display mode's pixel width gives the scale on macOS 13 too
+        // (SCShareableContent.infoForFilter needs 14).
+        let points = unsafe { display.width() }.max(1) as f64;
+        let mode = objc2_core_graphics::CGDisplayCopyDisplayMode(unsafe { display.displayID() });
+        let scale = (objc2_core_graphics::CGDisplayMode::pixel_width(mode.as_deref()) as f64 / points).clamp(1.0, 4.0);
         let (pw, ph) = unsafe { ((display.width() as f64 * scale).round() as u32, (display.height() as f64 * scale).round() as u32) };
         let (w, h) = cfg.output_size(pw, ph);
         if w < 16 || h < 16 {
