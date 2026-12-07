@@ -163,7 +163,9 @@ impl GamesPanel {
                 });
             });
             ui.horizontal(|ui| {
-                let width = widgets::column_width(ui, 3);
+                // macOS needs a password for each power change, so profiles don't switch it there.
+                let power = !cfg!(target_os = "macos");
+                let width = widgets::column_width(ui, if power { 3 } else { 2 });
                 let selected_scene = profile.scene.as_deref().unwrap_or("Normal");
                 picker(ui, width, "Lighting", selected_scene, |ui| {
                     ui.selectable_value(&mut choices.scene, None, "Normal");
@@ -175,18 +177,20 @@ impl GamesPanel {
                         );
                     }
                 });
-                picker(
-                    ui,
-                    width,
-                    "Power",
-                    profile.power.map_or("Normal", power_label),
-                    |ui| {
-                        ui.selectable_value(&mut choices.power, None, "Normal");
-                        for mode in Mode::ALL {
-                            ui.selectable_value(&mut choices.power, Some(mode), power_label(mode));
-                        }
-                    },
-                );
+                if power {
+                    picker(
+                        ui,
+                        width,
+                        "Power",
+                        profile.power.map_or("Normal", power_label),
+                        |ui| {
+                            ui.selectable_value(&mut choices.power, None, "Normal");
+                            for mode in Mode::ALL {
+                                ui.selectable_value(&mut choices.power, Some(mode), power_label(mode));
+                            }
+                        },
+                    );
+                }
                 picker(ui, width, "Overlay", overlay_label(profile.overlay), |ui| {
                     for value in [None, Some(true), Some(false)] {
                         ui.selectable_value(&mut choices.overlay, value, overlay_label(value));
@@ -226,13 +230,13 @@ impl GamesPanel {
         ui.horizontal(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.new_exe)
-                    .hint_text("game.exe")
+                    .hint_text(if cfg!(windows) { "game.exe" } else { "game" })
                     .desired_width(132.0),
             );
             let exe = self.new_exe.trim().to_lowercase();
-            let valid = exe
-                .strip_suffix(".exe")
-                .is_some_and(|stem| !stem.trim().is_empty())
+            // Windows matches "game.exe"; Linux and macOS match the program's file name.
+            let stem = if cfg!(windows) { exe.strip_suffix(".exe") } else { Some(exe.as_str()) };
+            let valid = stem.is_some_and(|stem| !stem.trim().is_empty())
                 && !exe.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
                 && !exe.chars().any(char::is_control)
                 && !cfg.game_profiles.iter().any(|p| p.exe == exe);

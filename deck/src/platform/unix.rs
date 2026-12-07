@@ -560,11 +560,10 @@ impl Adapter for UnixAdapter {
 
     fn media(&self, key: MediaKey) -> ActionResult {
         if MAC {
-            // shortcut: play/pause/next/prev need NX system-defined events (AppKit FFI, untestable here); add them once there is a Mac to test on.
-            let Some(script) = t::mac_volume_script(key) else {
-                return Err(ActionError::new("unavailable", "Play, pause and track skipping are not supported on macOS yet.")
-                    .hint("Volume and mute work; use the player's own controls for now."));
-            };
+            if let Some(a) = t::mac_media_args(key) {
+                return mac_input(a);
+            }
+            let Some(script) = t::mac_volume_script(key) else { return Err(ActionError::failed("Unknown media key.")) };
             return checked("osascript", run(t::MAC_OSASCRIPT, &t::osascript_args(script), &[], t::MAC_TOOL_SECS), "").map(|_| ());
         }
         match key {

@@ -13,12 +13,12 @@
 
 use crate::adapter::NetworkStatus;
 use crate::auth::Auth;
-use crate::control::{Device, FromHost, Hello, HostStatus, Live, LumoraCmd, ToHost, MAX_LINE};
+use crate::control::{Audio, AudioApp, AudioDevice, Device, FromHost, Hello, HostStatus, Live, LumoraCmd, ToHost, VolumeSet, VolumeTarget, MAX_LINE};
 use crate::errors::{ActionError, ActionResult};
 use crate::store::{make_private_dir, starter_config, Store, Validate};
 use crate::validate::Config;
 use crate::validate::{validate_config, ValidateOpts};
-use crate::ws::{self, Job, SessionRef, WeatherWait};
+use crate::ws::{self, Job, SessionRef, VolumeQueue, WeatherWait};
 use crate::{http, HostDeps, HostOptions};
 use serde_json::json;
 use std::collections::HashMap;
@@ -39,6 +39,10 @@ const MAX_PENDING_LOGINS_PER_IP: usize = 4;
 const NETWORK_CHECK: Duration = Duration::from_secs(30);
 const WEATHER_EVERY: Duration = Duration::from_secs(15 * 60);
 const LUMORA_WAIT: Duration = Duration::from_secs(5);
+/// A volume change is a quick call in the app; a slower answer means it is busy, and the next change will follow.
+const VOLUME_WAIT: Duration = Duration::from_secs(2);
+/// How often the development feed (`LUMORA_DECK_FAKE_LIVE`) sends sound state, like the app.
+const FAKE_AUDIO_TICK: Duration = Duration::from_millis(125);
 /// A phone that logs in gets the latest `live` only if it is younger than this.
 const LIVE_FRESH: Duration = Duration::from_secs(5);
 /// After a settings restart the old host may still hold the port for a moment.
@@ -184,6 +188,43 @@ pub(crate) fn fake_live(tick: u64) -> Live {
     }
 }
 
+/// Invented sound state for development: levels the phone sets stick, meters move.
+pub(crate) fn fake_audio() -> Audio {
+    let app = |i: u8, name: &str, level: u8| AudioApp { id: format!("{:016x}", 0xa0 + u64::from(i)), name: name.into(), level, muted: false, active: true, peak: Some(0) };
+    Audio {
+        output: Some(AudioDevice { name: "Speakers".into(), level: 42, muted: false, peak: Some(0) }),
+        mic: Some(AudioDevice { name: "Microphone".into(), level: 80, muted: false, peak: None }),
+        apps: vec![app(1, "Spotify", 70), app(2, "Discord", 55), app(3, "Firefox", 100), app(4, "Game", 90), app(5, "System sounds", 100)],
+        per_app: true,
+        note: None,
+    }
+}
+
+/// One tick of the fake meters: a slow beat per app, scaled by its level and mute, and the output follows the loudest.
+fn fake_meters(a: &mut Audio, tick: u64) {
+    for (i, app) in a.apps.iter_mut().enumerate() {
+        let beat = [90u64, 35, 70, 20, 55, 15, 80, 40][((tick + i as u64 * 3) % 8) as usize];
+        app.peak = Some(if app.muted || !app.active { 0 } else { (beat * u64::from(app.level) / 100) as u8 });
+    }
+    let loudest = a.apps.iter().filter_map(|x| x.peak).max().unwrap_or(0);
+    if let Some(o) = &mut a.output {
+        o.peak = Some(if o.muted { 0 } else { (u64::from(loudest) * u64::from(o.level) / 100) as u8 });
+    }
+}
+
+/// Applies a checked change to the fake state (development only).
+fn apply_fake(a: &mut Audio, set: &VolumeSet) {
+    let dev = match set.target {
+        VolumeTarget::Output => a.output.as_mut().map(|d| (&mut d.level, &mut d.muted)),
+        VolumeTarget::Mic => a.mic.as_mut().map(|d| (&mut d.level, &mut d.muted)),
+        VolumeTarget::App => a.apps.iter_mut().find(|x| Some(&x.id) == set.app.as_ref()).map(|x| (&mut x.level, &mut x.muted)),
+    };
+    if let Some((level, muted)) = dev {
+        *level = set.level.unwrap_or(*level);
+        *muted = set.muted.unwrap_or(*muted);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Presses {
     pub per_device: HashMap<String, usize>,
@@ -213,6 +254,12 @@ pub(crate) struct Shared {
     pub lumora: Arc<Mutex<LumoraState>>,
     /// Latest `live` message (JSON text) and when it arrived. Display data only.
     pub live: Mutex<Option<(Instant, String)>>,
+    /// Latest sound state, its `audio` message, and when it arrived. Volume changes are checked against it.
+    pub audio: Mutex<Option<(Instant, Audio, String)>>,
+    /// Development only (`LUMORA_DECK_FAKE_LIVE`): the invented sound state that volume changes go to.
+    fake_audio: Option<Mutex<Audio>>,
+    /// Volume changes waiting to go to the app, one per target (`ws::volume_worker`).
+    pub volume: (Mutex<VolumeQueue>, Condvar),
     pub sessions: Mutex<Vec<SessionRef>>,
     admission: Mutex<Admission>,
     conns: AtomicUsize,
@@ -261,6 +308,23 @@ impl Shared {
         }
     }
 
+    /// Clamps, remembers and pushes one sound state; like `live`, each phone keeps only the newest.
+    fn on_audio(&self, audio: Audio) {
+        let audio = audio.clamped();
+        let mut m = serde_json::to_value(&audio).unwrap_or_default();
+        m["t"] = "audio".into();
+        let m = m.to_string();
+        *lock(&self.audio) = Some((Instant::now(), audio, m.clone()));
+        for s in lock(&self.sessions).iter() {
+            s.push_audio(m.clone());
+        }
+    }
+
+    /// The latest sound state, if it is fresh enough to act on.
+    pub fn fresh_audio(&self) -> Option<Audio> {
+        lock(&self.audio).as_ref().filter(|(at, ..)| live_is_fresh(at.elapsed())).map(|(_, a, _)| a.clone())
+    }
+
     /// Sends the current config to every session. Read under the sessions lock, which login holds
     /// while it sends its snapshot and registers, so each phone gets revisions in order and misses none.
     pub fn broadcast_config(&self) -> Arc<Config> {
@@ -288,6 +352,7 @@ impl Shared {
             reason: blocked.as_ref().map(|b| b.0.clone()),
             hint: blocked.and_then(|b| b.1),
             pairing: self.auth.pairing(),
+            audio: !online.is_empty() && self.store.get().has_volume_widget(),
             devices: self
                 .auth
                 .devices()
@@ -373,6 +438,8 @@ impl Shared {
     fn request_stop(&self) {
         lock(&self.wake.0).stop = true;
         self.wake.1.notify_all();
+        lock(&self.volume.0).stop = true;
+        self.volume.1.notify_all();
     }
 
     fn send_control(&self, msg: &FromHost) -> std::io::Result<()> {
@@ -395,19 +462,34 @@ impl Shared {
             (self.log)(&format!("dry run: lumora {name}"));
             return Ok(());
         }
+        answered(self.ask(c, |req| FromHost::Run { req, cmd }, LUMORA_WAIT))
+    }
+
+    /// Sends one checked volume change to the app (or the development fake) and waits for its answer.
+    pub fn run_volume(&self, set: VolumeSet) -> ActionResult {
+        if let Some(fake) = &self.fake_audio {
+            apply_fake(&mut lock(fake), &set);
+            return Ok(());
+        }
+        let Some(c) = &self.control else { return Err(ActionError::new("unavailable", "Volume needs Lumora running on this PC.")) };
+        if self.dry_run {
+            (self.log)(&format!("dry run: volume {:?}", set.target));
+            return Ok(());
+        }
+        answered(self.ask(c, |req| FromHost::Volume { req, set }, VOLUME_WAIT))
+    }
+
+    /// One request to the app; None when it could not be sent or no answer came within `wait`.
+    fn ask(&self, c: &Control, msg: impl FnOnce(u64) -> FromHost, wait: Duration) -> Option<Answer> {
         let req = c.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         lock(&c.waiting).insert(req, tx);
-        let answer = match self.send_control(&FromHost::Run { req, cmd }) {
-            Ok(()) => rx.recv_timeout(LUMORA_WAIT).ok(),
+        let answer = match self.send_control(&msg(req)) {
+            Ok(()) => rx.recv_timeout(wait).ok(),
             Err(_) => None,
         };
         lock(&c.waiting).remove(&req);
-        match answer {
-            Some((true, _)) => Ok(()),
-            Some((false, msg)) => Err(ActionError::failed(msg.filter(|m| !m.is_empty()).unwrap_or_else(|| "Lumora could not do that.".into()))),
-            None => Err(ActionError::new("timeout", "Lumora did not answer in time.").hint("Check that Lumora is running.")),
-        }
+        answer
     }
 
     fn on_control(&self, msg: ToHost) {
@@ -423,6 +505,7 @@ impl Shared {
                 self.broadcast(&m);
             }
             ToHost::Live { live } => self.on_live(live),
+            ToHost::Audio { audio } => self.on_audio(audio),
             ToHost::OpenPairing => {
                 self.auth.open_pairing();
             }
@@ -442,6 +525,14 @@ impl Shared {
             }
             ToHost::Stop => self.request_stop(),
         }
+    }
+}
+
+fn answered(answer: Option<Answer>) -> ActionResult {
+    match answer {
+        Some((true, _)) => Ok(()),
+        Some((false, msg)) => Err(ActionError::failed(msg.filter(|m| !m.is_empty()).unwrap_or_else(|| "Lumora could not do that.".into()))),
+        None => Err(ActionError::new("timeout", "Lumora did not answer in time.").hint("Check that Lumora is running.")),
     }
 }
 
@@ -549,12 +640,21 @@ fn watcher(shared: Arc<Shared>) {
     shared.drop_listener();
 }
 
-/// Development only: feeds `fake_live` through the same path as a real reading, once a second, until the host stops.
+/// Development only: feeds `fake_live` once a second and the fake sound state 8 times a second,
+/// through the same paths as the app's, until the host stops.
 fn fake_live_feed(shared: Arc<Shared>) {
     for tick in 0u64.. {
-        shared.on_live(fake_live(tick));
+        if tick % 8 == 0 {
+            shared.on_live(fake_live(tick / 8));
+        }
+        if let Some(fake) = &shared.fake_audio {
+            let mut a = lock(fake);
+            fake_meters(&mut a, tick);
+            let a = a.clone();
+            shared.on_audio(a);
+        }
         let w = lock(&shared.wake.0);
-        let (w, _) = shared.wake.1.wait_timeout_while(w, Duration::from_secs(1), |w| !w.stop).unwrap_or_else(|p| p.into_inner());
+        let (w, _) = shared.wake.1.wait_timeout_while(w, FAKE_AUDIO_TICK, |w| !w.stop).unwrap_or_else(|p| p.into_inner());
         if w.stop {
             break;
         }
@@ -648,6 +748,9 @@ impl Host {
             auth,
             lumora,
             live: Mutex::new(None),
+            audio: Mutex::new(None),
+            fake_audio: opts.fake_live.then(|| Mutex::new(fake_audio())),
+            volume: (Mutex::new(VolumeQueue::default()), Condvar::new()),
             sessions: Mutex::new(Vec::new()),
             admission: Mutex::new(Admission::default()),
             conns: AtomicUsize::new(0),
@@ -670,6 +773,8 @@ impl Host {
         let s = shared.clone();
         // Detached on stop: an action stuck in the adapter must not hang shutdown.
         spawn("deck-actions", Box::new(move || ws::action_worker(s, jobs_rx)))?;
+        let s = shared.clone();
+        threads.push(spawn("deck-volume", Box::new(move || ws::volume_worker(s)))?);
         let s = shared.clone();
         threads.push(spawn("deck-watch", Box::new(move || watcher(s)))?);
         if opts.fake_live {
@@ -1078,6 +1183,69 @@ pub(crate) mod tests {
         sup.send(&ToHost::Revoke { id });
         assert_eq!(phone.closed(), 4003);
         sup.status_until(|s| s.devices.is_empty());
+    }
+
+    #[test]
+    fn volume_widgets_get_audio_and_their_changes_reach_the_app() {
+        let (ctx, mut sup) = with_supervisor();
+        let mut phone = logged_in(&ctx);
+        let cfg = phone.next("config")["config"].clone();
+        assert!(!sup.status_until(|s| s.devices.first().is_some_and(|d| d.online)).audio, "no volume widget yet");
+        let deck = json!({ "buttons": [
+            { "id": "b_volmixer00", "size": "2x2", "action": { "type": "widget", "widget": "volume", "target": "mixer" } },
+            { "id": "b_mediaplay", "action": { "type": "media", "key": "mute" } },
+        ] });
+        phone.send(json!({ "t": "saveConfig", "req": 1, "rev": cfg["revision"], "config": deck }));
+        let rev = phone.next("saved")["rev"].clone();
+        sup.status_until(|s| s.audio);
+
+        let mut audio = fake_audio();
+        audio.output.as_mut().unwrap().level = 250;
+        let app = audio.apps[1].id.clone();
+        sup.send(&ToHost::Audio { audio });
+        let got = phone.next("audio");
+        assert_eq!((got["output"]["level"].clone(), got["apps"][1]["id"].clone()), (json!(100), json!(app)), "clamped and forwarded");
+
+        phone.send(json!({ "t": "set", "req": 2, "id": "b_volmixer00", "rev": rev, "app": app, "level": 30 }));
+        let (req, set) = loop {
+            if let FromHost::Volume { req, set } = sup.next() {
+                break (req, set);
+            }
+        };
+        assert_eq!(set, VolumeSet { target: VolumeTarget::App, app: Some(app.clone()), level: Some(30), muted: None });
+        sup.send(&ToHost::Ran { req, ok: true, message: None });
+        assert_eq!(phone.next("setResult"), json!({ "t": "setResult", "req": 2, "id": "b_volmixer00", "ok": true }));
+
+        phone.send(json!({ "t": "set", "req": 3, "id": "b_mediaplay", "rev": rev, "muted": true }));
+        assert_eq!(phone.next("setResult")["ok"], false, "not a widget");
+        phone.send(json!({ "t": "set", "req": 4, "id": "b_volmixer00", "rev": rev, "app": "0123456789abcdef", "level": 5 }));
+        assert_eq!(phone.next("setResult")["error"]["code"], "unavailable", "unknown app");
+        phone.send(json!({ "t": "set", "req": 5, "id": "b_volmixer00", "rev": 0, "muted": true }));
+        assert_eq!(phone.next("stale")["req"], 5);
+        phone.send(json!({ "t": "set", "req": 6, "id": "b_volmixer00", "rev": rev, "muted": true }));
+        let set = loop {
+            if let FromHost::Volume { req, set } = sup.next() {
+                sup.send(&ToHost::Ran { req, ok: false, message: Some("No speakers.".into()) });
+                break set;
+            }
+        };
+        assert_eq!(set.target, VolumeTarget::Output);
+        assert_eq!(phone.next("setResult")["error"]["message"], "No speakers.");
+    }
+
+    #[test]
+    fn standalone_volume_is_unavailable_and_fake_audio_takes_changes() {
+        let ctx = setup();
+        let set = VolumeSet { target: VolumeTarget::Output, app: None, level: Some(5), muted: None };
+        assert_eq!(ctx.host().shared.run_volume(set.clone()).unwrap_err().code, "unavailable");
+        let mut a = fake_audio();
+        apply_fake(&mut a, &set);
+        let first = a.apps[0].id.clone();
+        apply_fake(&mut a, &VolumeSet { target: VolumeTarget::App, app: Some(first), level: None, muted: Some(true) });
+        assert_eq!((a.output.as_ref().unwrap().level, a.apps[0].muted), (5, true));
+        fake_meters(&mut a, 3);
+        assert_eq!(a.apps[0].peak, Some(0), "a muted app is silent");
+        assert_eq!(a.clone().clamped(), a, "fake state stays in range");
     }
 
     #[test]

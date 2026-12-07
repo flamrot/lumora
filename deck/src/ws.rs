@@ -12,7 +12,8 @@ use crate::auth::{DeviceInfo, PairError};
 use crate::errors::{ActionError, ActionResult};
 use crate::host::{live_is_fresh, lock, AdmitGuard, Listen, Shared};
 use crate::store::SaveOutcome;
-use crate::validate::Action;
+use crate::control::{valid_app_id, VolumeSet, VolumeTarget};
+use crate::validate::{Action, Widget};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -43,6 +44,8 @@ const QUEUE_WAIT: Duration = Duration::from_secs(3);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long after its timeout a stuck action may hold the worker before the host gives up and exits.
 const STUCK_LIMIT: Duration = Duration::from_secs(30);
+/// Least time between two volume changes sent to the app, for all phones together (a phone sends at most 10 a second).
+const VOLUME_GAP: Duration = Duration::from_millis(60);
 
 /// A logged-in socket, as other threads see it.
 pub(crate) struct SessionRef {
@@ -53,6 +56,8 @@ pub(crate) struct SessionRef {
     gone: Arc<AtomicBool>,
     /// Newest `live` not yet written. One slot, overwritten: a slow phone skips readings instead of queueing them.
     live: Arc<Mutex<Option<String>>>,
+    /// Newest `audio`, kept the same way.
+    audio: Arc<Mutex<Option<String>>>,
 }
 
 impl SessionRef {
@@ -61,6 +66,9 @@ impl SessionRef {
     }
     pub fn push_live(&self, msg: String) {
         *lock(&self.live) = Some(msg);
+    }
+    pub fn push_audio(&self, msg: String) {
+        *lock(&self.audio) = Some(msg);
     }
     /// Makes the socket close and drops its queued presses.
     pub fn close(&self) {
@@ -102,6 +110,7 @@ struct Session<'a> {
     tx: SyncSender<String>,
     gone: Arc<AtomicBool>,
     live: Arc<Mutex<Option<String>>>,
+    audio: Arc<Mutex<Option<String>>>,
     guard: Option<AdmitGuard>,
     device: Option<DeviceInfo>,
     slow: Option<SyncSender<Value>>,
@@ -136,13 +145,17 @@ impl Session<'_> {
             // Snapshot and registration under the lock `broadcast_config` takes: no save falls between them.
             let mut sessions = lock(&shared.sessions);
             self.out(json!({ "t": "config", "config": *shared.store.get() }));
-            sessions.push(SessionRef { device_id: device.id.clone(), conn: self.conn, tx: self.tx.clone(), gone: self.gone.clone(), live: self.live.clone() });
+            sessions.push(SessionRef { device_id: device.id.clone(), conn: self.conn, tx: self.tx.clone(), gone: self.gone.clone(), live: self.live.clone(), audio: self.audio.clone() });
         }
         self.out(json!({ "t": "capabilities", "caps": a.capabilities() }));
         self.out(lock(&shared.lumora).message());
         let latest = lock(&shared.live).clone();
         if let Some((_, m)) = latest.filter(|(at, _)| live_is_fresh(at.elapsed())) {
             lock(&self.live).get_or_insert(m); // not over a newer reading that arrived since registering
+        }
+        let latest = lock(&shared.audio).as_ref().filter(|(at, ..)| live_is_fresh(at.elapsed())).map(|(_, _, m)| m.clone());
+        if let Some(m) = latest {
+            lock(&self.audio).get_or_insert(m);
         }
         push_weather(shared, Some((self.tx.clone(), self.gone.clone())));
         let (slow_tx, slow_rx) = mpsc::sync_channel(SLOW_QUEUE);
@@ -209,6 +222,7 @@ impl Session<'_> {
         match t {
             "ping" => self.out(json!({ "t": "pong" })),
             "press" => self.press(&device, req, &msg),
+            "set" => self.set(&device, req, &msg),
             "saveConfig" | "listApps" | "listPhotos" => {
                 let queued = self.slow.as_ref().is_some_and(|s| s.try_send(msg.clone()).is_ok());
                 if !queued {
@@ -249,6 +263,138 @@ impl Session<'_> {
     }
 }
 
+impl Session<'_> {
+    /// A volume widget change: checked here against the tile's own config and the latest sound
+    /// state, then queued for the app with any earlier change to the same target folded in.
+    fn set(&self, device: &DeviceInfo, req: Value, msg: &Value) {
+        let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let refuse = |code: &'static str, message: &str| {
+            let e = ActionError::new(code, message);
+            self.out(json!({ "t": "setResult", "req": req, "id": id, "ok": false, "error": e }));
+        };
+        let cfg = self.shared.store.get();
+        if msg.get("rev").and_then(Value::as_u64) != Some(cfg.revision) {
+            self.out(json!({ "t": "stale", "req": req, "rev": cfg.revision }));
+            self.out(json!({ "t": "config", "config": *cfg }));
+            return;
+        }
+        let set = match check_set(&cfg, msg, self.shared.fresh_audio().as_ref()) {
+            Ok(s) => s,
+            Err((code, message)) => return refuse(code, message),
+        };
+        let pending = PendingSet { set, device_id: device.id.clone(), tx: self.tx.clone(), gone: self.gone.clone(), req, id, rev: cfg.revision, generation: self.generation };
+        if let Some(old) = lock(&self.shared.volume.0).put(pending) {
+            // Folded into the newer change, which carries its value on.
+            push(&old.tx, &old.gone, json!({ "t": "setResult", "req": old.req, "id": old.id, "ok": true }).to_string());
+        }
+        self.shared.volume.1.notify_all();
+    }
+}
+
+/// The change a `set` message asks for, if the tile allows it: a volume widget, a level of 0..=100
+/// and/or a mute state, and for a mixer's app strip an app in the latest sound state. Err: (code, message).
+fn check_set(cfg: &crate::validate::Config, msg: &Value, audio: Option<&crate::control::Audio>) -> Result<VolumeSet, (&'static str, &'static str)> {
+    let id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+    let Some(button) = cfg.find_button(id) else { return Err(("not-found", "That button no longer exists.")) };
+    let Action::Widget { widget: Widget::Volume { target } } = &button.action else { return Err(("failed", "This button has no volume control.")) };
+    let level = match msg.get("level") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= 100 => Some(n as u8),
+            _ => return Err(("failed", "That volume is out of range.")),
+        },
+    };
+    let muted = match msg.get("muted") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(("failed", "That mute setting is not valid.")),
+    };
+    if level.is_none() && muted.is_none() {
+        return Err(("failed", "Nothing to change."));
+    }
+    let app = match msg.get("app") {
+        None => None,
+        Some(Value::String(a)) if target == "mixer" && valid_app_id(a) => Some(a.clone()),
+        Some(_) => return Err(("failed", "This button can't change that app.")),
+    };
+    let Some(audio) = audio else { return Err(("unavailable", "No sound data from the PC yet.")) };
+    let target = match (target.as_str(), &app) {
+        (_, Some(a)) if !audio.per_app || !audio.apps.iter().any(|x| &x.id == a) => return Err(("unavailable", "That app isn't playing sound any more.")),
+        (_, Some(_)) => VolumeTarget::App,
+        ("mic", _) if audio.mic.is_none() => return Err(("unavailable", "No microphone found on the PC.")),
+        ("mic", _) => VolumeTarget::Mic,
+        _ if audio.output.is_none() => return Err(("unavailable", "No speakers or headphones found on the PC.")),
+        _ => VolumeTarget::Output,
+    };
+    Ok(VolumeSet { target, app, level, muted })
+}
+
+/// A checked volume change and who to answer.
+pub(crate) struct PendingSet {
+    set: VolumeSet,
+    device_id: String,
+    tx: SyncSender<String>,
+    gone: Arc<AtomicBool>,
+    req: Value,
+    id: String,
+    rev: u64,
+    generation: u64,
+}
+
+/// Changes waiting for the app: at most one per target, oldest first. A fast drag on a phone
+/// therefore never builds a backlog, only replaces the value still waiting.
+#[derive(Default)]
+pub(crate) struct VolumeQueue {
+    waiting: VecDeque<PendingSet>,
+    pub stop: bool,
+}
+
+impl VolumeQueue {
+    /// Queues `p`, folding in (and returning) a change for the same target still waiting.
+    fn put(&mut self, mut p: PendingSet) -> Option<PendingSet> {
+        let same = |q: &PendingSet| q.set.target == p.set.target && q.set.app == p.set.app;
+        let old = self.waiting.iter().position(same).and_then(|i| self.waiting.remove(i));
+        if let Some(o) = &old {
+            p.set.level = p.set.level.or(o.set.level);
+            p.set.muted = p.set.muted.or(o.set.muted);
+        }
+        self.waiting.push_back(p);
+        old
+    }
+}
+
+/// Sends queued volume changes to the app one at a time, at most one per `VOLUME_GAP`.
+pub(crate) fn volume_worker(shared: Arc<Shared>) {
+    loop {
+        let p = {
+            let q = lock(&shared.volume.0);
+            let mut q = shared.volume.1.wait_while(q, |q| q.waiting.is_empty() && !q.stop).unwrap_or_else(|e| e.into_inner());
+            if q.stop {
+                return;
+            }
+            match q.waiting.pop_front() {
+                Some(p) => p,
+                None => continue,
+            }
+        };
+        // Re-checked right before sending, like a press: revoked, disconnected, a new network or a new config means nothing is sent.
+        if p.gone.load(Ordering::SeqCst) || !shared.auth.is_paired(&p.device_id) || p.generation != shared.generation.load(Ordering::SeqCst) {
+            continue;
+        }
+        let rev = shared.store.get().revision;
+        let v = if rev != p.rev {
+            json!({ "t": "stale", "req": p.req, "rev": rev })
+        } else {
+            match catch_unwind(AssertUnwindSafe(|| shared.run_volume(p.set.clone()))).unwrap_or_else(|_| Err(ActionError::failed("Something went wrong on the PC."))) {
+                Ok(()) => json!({ "t": "setResult", "req": p.req, "id": p.id, "ok": true }),
+                Err(e) => json!({ "t": "setResult", "req": p.req, "id": p.id, "ok": false, "error": e }),
+            }
+        };
+        push(&p.tx, &p.gone, v.to_string());
+        thread::sleep(VOLUME_GAP);
+    }
+}
+
 /// Runs one socket until it closes. `rest` is whatever arrived behind the upgrade head.
 pub(crate) fn run_session(shared: &Arc<Shared>, listen: &Arc<Listen>, stream: TcpStream, rest: Vec<u8>, guard: AdmitGuard) {
     static CONN: AtomicU64 = AtomicU64::new(1);
@@ -269,6 +415,7 @@ pub(crate) fn run_session(shared: &Arc<Shared>, listen: &Arc<Listen>, stream: Tc
         tx,
         gone: Arc::new(AtomicBool::new(false)),
         live: Arc::default(),
+        audio: Arc::default(),
         guard: Some(guard),
         device: None,
         slow: None,
@@ -319,8 +466,10 @@ pub(crate) fn run_session(shared: &Arc<Shared>, listen: &Arc<Listen>, stream: Tc
             }
             // Taken even when not sent, so a closing or revoked socket never writes it; checked now, not when `close` was decided.
             let allowed = close.is_none() && s.device.as_ref().is_none_or(|d| shared.auth.is_paired(&d.id)) && listen.generation == shared.generation.load(Ordering::SeqCst);
-            if let Some(m) = take_live(&s.live, allowed).filter(|_| !failed) {
-                failed = ws.write(Message::Text(m)).is_err();
+            for slot in [&s.live, &s.audio] {
+                if let Some(m) = take_live(slot, allowed).filter(|_| !failed) {
+                    failed = ws.write(Message::Text(m)).is_err();
+                }
             }
             if failed || ws.flush().is_err() {
                 break;
@@ -604,6 +753,64 @@ mod tests {
     use super::*;
     use crate::adapter::FakeAdapter;
     use crate::host::tests::*;
+
+    fn widget_config() -> crate::validate::Config {
+        let w = |id: &str, t: &str| json!({ "id": id, "size": "2x2", "action": { "type": "widget", "widget": "volume", "target": t } });
+        let raw = json!({ "buttons": [w("b_voloutput", "output"), w("b_volmic0000", "mic"), w("b_volmixer00", "mixer"), { "id": "b_mediaplay", "action": { "type": "media", "key": "mute" } }] });
+        crate::validate::validate_config(&raw, &crate::validate::ValidateOpts { has_app: &|_| true, allow_missing_apps: true, previous: None, lumora_scenes: None }).unwrap()
+    }
+
+    #[test]
+    fn set_messages_are_bounded_by_the_tile_and_the_sound_state() {
+        let cfg = widget_config();
+        let audio = crate::host::fake_audio();
+        let app = audio.apps[0].id.clone();
+        let check = |m: Value| check_set(&cfg, &m, Some(&audio));
+        let ok = |target, app: Option<&str>, level, muted| Ok(VolumeSet { target, app: app.map(String::from), level, muted });
+        assert_eq!(check(json!({ "id": "b_voloutput", "level": 40 })), ok(VolumeTarget::Output, None, Some(40), None));
+        assert_eq!(check(json!({ "id": "b_volmic0000", "muted": true })), ok(VolumeTarget::Mic, None, None, Some(true)));
+        assert_eq!(check(json!({ "id": "b_volmixer00", "level": 0, "muted": false })), ok(VolumeTarget::Output, None, Some(0), Some(false)), "a mixer without an app is its master strip");
+        assert_eq!(check(json!({ "id": "b_volmixer00", "app": app, "level": 100 })), ok(VolumeTarget::App, Some(&app), Some(100), None));
+        let refused = [
+            (json!({ "id": "b_voloutput", "level": 101 }), "failed"),
+            (json!({ "id": "b_voloutput", "level": -1 }), "failed"),
+            (json!({ "id": "b_voloutput", "level": 4.5 }), "failed"),
+            (json!({ "id": "b_voloutput", "level": "50" }), "failed"),
+            (json!({ "id": "b_voloutput", "muted": "yes" }), "failed"),
+            (json!({ "id": "b_voloutput" }), "failed"),
+            (json!({ "id": "b_voloutput", "app": app, "level": 5 }), "failed"),
+            (json!({ "id": "b_volmixer00", "app": "../../x", "level": 5 }), "failed"),
+            (json!({ "id": "b_volmixer00", "app": "ffffffffffffffff", "level": 5 }), "unavailable"),
+            (json!({ "id": "b_mediaplay", "level": 5 }), "failed"),
+            (json!({ "id": "b_nothere00", "level": 5 }), "not-found"),
+        ];
+        for (m, code) in refused {
+            assert_eq!(check(m.clone()).unwrap_err().0, code, "{m}");
+        }
+        assert_eq!(check_set(&cfg, &json!({ "id": "b_voloutput", "level": 5 }), None).unwrap_err().0, "unavailable", "no sound data yet");
+        let no_mic = crate::control::Audio { mic: None, per_app: false, ..audio.clone() };
+        assert_eq!(check_set(&cfg, &json!({ "id": "b_volmic0000", "level": 5 }), Some(&no_mic)).unwrap_err().1, "No microphone found on the PC.");
+        assert_eq!(check_set(&cfg, &json!({ "id": "b_volmixer00", "app": app, "level": 5 }), Some(&no_mic)).unwrap_err().0, "unavailable", "per-app off");
+    }
+
+    #[test]
+    fn a_waiting_change_is_replaced_not_queued_behind() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let p = |req: u64, target, level: Option<u8>, muted: Option<bool>| PendingSet {
+            set: VolumeSet { target, app: None, level, muted },
+            device_id: "d".into(), tx: tx.clone(), gone: Arc::default(), req: json!(req), id: "b".into(), rev: 1, generation: 0,
+        };
+        let mut q = VolumeQueue::default();
+        assert!(q.put(p(1, VolumeTarget::Output, Some(10), None)).is_none());
+        assert!(q.put(p(2, VolumeTarget::Mic, None, Some(true))).is_none());
+        for (req, level) in (3..50).zip(11..) {
+            assert!(q.put(p(req, VolumeTarget::Output, Some(level), None)).is_some());
+        }
+        assert_eq!(q.put(p(50, VolumeTarget::Output, None, Some(true))).unwrap().req, json!(49));
+        assert_eq!(q.waiting.len(), 2, "one per target");
+        let out = q.waiting.iter().find(|w| w.set.target == VolumeTarget::Output).unwrap();
+        assert_eq!((out.set.level, out.set.muted, out.req.clone()), (Some(57), Some(true), json!(50)), "the newest value, with the earlier level folded in");
+    }
 
     #[test]
     fn a_revoked_phone_gets_no_live_after_the_revoke() {

@@ -43,6 +43,18 @@ impl Config {
     pub fn find_button(&self, id: &str) -> Option<&Button> {
         find_button(&self.buttons, id).or_else(|| self.decks.iter().find_map(|d| find_button(&d.buttons, id)))
     }
+
+    /// Any deck has a volume widget, folders included: the app then sends sound state.
+    pub fn has_volume_widget(&self) -> bool {
+        fn any(list: &[Button]) -> bool {
+            list.iter().any(|b| match &b.action {
+                Action::Widget { widget: Widget::Volume { .. } } => true,
+                Action::Folder { children } => any(children),
+                _ => false,
+            })
+        }
+        any(&self.buttons) || self.decks.iter().any(|d| any(&d.buttons))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -109,7 +121,24 @@ pub enum Action {
         #[serde(flatten)]
         cmd: LumoraCmd,
     },
+    /// A tile the phone draws and drives itself. Wire form `{ "type": "widget", "widget": "volume", "target": "output" }`.
+    Widget {
+        #[serde(flatten)]
+        widget: Widget,
+    },
 }
+
+/// The widget kinds. A new kind is a new variant with its own fields.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "widget", rename_all = "lowercase")]
+pub enum Widget {
+    /// `target`: one of `VOLUME_TARGETS`.
+    Volume { target: String },
+}
+
+/// What a volume widget controls: the default output, the default mic, or the
+/// output plus the apps playing sound (a mixer at 2x2).
+pub const VOLUME_TARGETS: [&str; 3] = ["output", "mic", "mixer"];
 
 /// A sentence fit to show the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,7 +289,7 @@ fn button(b: &Value, where_: &str, ctx: &mut Ctx, depth: u8) -> R<Button> {
 }
 
 fn action(a: &Value, where_: &str, ctx: &mut Ctx, depth: u8) -> R<Action> {
-    let m = obj(a, where_, &["type", "appId", "url", "keys", "toggle", "onAir", "key", "text", "children", "cmd", "scene"])?;
+    let m = obj(a, where_, &["type", "appId", "url", "keys", "toggle", "onAir", "key", "text", "children", "cmd", "scene", "widget", "target"])?;
     let allow = |fields: &[&str]| obj(a, where_, &[&["type"], fields].concat()).map(|_| ());
     match m.get("type").and_then(Value::as_str).unwrap_or("") {
         "app" => {
@@ -356,6 +385,13 @@ fn action(a: &Value, where_: &str, ctx: &mut Ctx, depth: u8) -> R<Action> {
             };
             let cmd = serde_json::from_value(wire).map_err(|_| ConfigError(format!("{where_} has an unknown Lumora command.")))?;
             Ok(Action::Lumora { cmd })
+        }
+        "widget" => {
+            // Volume is the only kind so far; the next one becomes a match on this value.
+            one_of(m.get("widget"), &format!("{where_} widget"), &["volume"], None)?;
+            allow(&["widget", "target"])?;
+            let target = one_of(m.get("target"), &format!("{where_} volume target"), &VOLUME_TARGETS, None)?;
+            Ok(Action::Widget { widget: Widget::Volume { target } })
         }
         _ => fail(format!("{where_} has an unknown action type.")),
     }
@@ -775,6 +811,37 @@ mod tests {
         }
         let unknown = json!({ "buttons": [btn(1, json!({ "type": "lumora", "cmd": "brightness-set" }))] });
         assert!(validate_config(&unknown, &opts()).is_err());
+    }
+
+    #[test]
+    fn volume_widgets_validate_round_trip_and_are_found() {
+        let w = |t: &str| json!({ "type": "widget", "widget": "volume", "target": t });
+        let mut folder = btn(4, json!({ "type": "folder", "children": [btn(5, w("mixer"))] }));
+        folder["size"] = json!("1x1");
+        let raw = json!({ "buttons": [btn(1, w("output")), btn(2, w("mic")), folder] });
+        let c = validate_config(&raw, &opts()).unwrap();
+        assert_eq!(c.buttons[0].action, Action::Widget { widget: Widget::Volume { target: "output".into() } });
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["buttons"][1]["action"], w("mic"));
+        assert_eq!(validate_config(&v, &opts()).unwrap(), c, "a stored widget validates back to itself");
+        assert!(c.has_volume_widget());
+        let in_folder_only = validate_config(&json!({ "buttons": [btn(4, json!({ "type": "folder", "children": [btn(5, w("mixer"))] }))] }), &opts()).unwrap();
+        assert!(in_folder_only.has_volume_widget(), "folders count");
+        let in_deck = validate_config(&json!({ "decks": [{ "id": "d_widgetdeck", "name": "W", "buttons": [btn(6, w("output"))] }] }), &opts()).unwrap();
+        assert!(in_deck.has_volume_widget(), "other decks count");
+        assert!(!validate_config(&good(), &opts()).unwrap().has_volume_widget());
+        for bad in [
+            json!({ "type": "widget", "widget": "volume", "target": "speakers" }),
+            json!({ "type": "widget", "widget": "volume" }),
+            json!({ "type": "widget", "widget": "clock", "target": "output" }),
+            json!({ "type": "widget", "target": "output" }),
+            json!({ "type": "widget", "widget": "volume", "target": "output", "level": 50 }),
+            json!({ "type": "widget", "widget": "volume", "target": "output", "app": "x" }),
+            json!({ "type": "widget", "widget": "volume", "target": "output", "cmd": "toggle-mic" }),
+            json!({ "type": "media", "key": "mute", "target": "output" }),
+        ] {
+            assert!(validate_config(&json!({ "buttons": [btn(1, bad.clone())] }), &opts()).is_err(), "{bad}");
+        }
     }
 
     #[test]

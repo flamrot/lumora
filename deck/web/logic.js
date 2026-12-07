@@ -155,7 +155,7 @@ export function deckItems(cfg, folderId, edit, deck) {
 
 // ---- tile appearance ----
 
-export const CAT = { media: '#7cdef0', hotkey: '#f6e88b', url: '#8fb0ff', text: '#8fb0ff', folder: '#8fb0ff', photo: '#8fb0ff', system: '#e9ecf2', lumora: '#e9ecf2' };
+export const CAT = { media: '#7cdef0', widget: '#7cdef0', hotkey: '#f6e88b', url: '#8fb0ff', text: '#8fb0ff', folder: '#8fb0ff', photo: '#8fb0ff', system: '#e9ecf2', lumora: '#e9ecf2' };
 const MEDIA_ICON = { playpause: 'play', next: 'next', prev: 'prev', mute: 'mute', volup: 'vup', voldown: 'vdown' };
 // Lumora commands the editor knows: [cmd, select label, default tile label, icon].
 export const LUMORA = [['save-replay', 'Save replay', 'Save replay', 'replay'], ['toggle-record', 'Start or stop recording', 'Record', 'record'], ['toggle-overlay', 'Show or hide overlay', 'Overlay', 'overlay'], ['toggle-mic', 'Mute or unmute mic', 'Mic', 'mic'],
@@ -211,7 +211,82 @@ export const statsAria = (live, stale) => (stale ? 'Readings are out of date. ' 
 // The phone portrait strip's single reading: fps, else GPU temperature, else CPU load, else ''.
 export const stripReading = live => has(live?.fps) ? `${Math.round(live.fps)} FPS` : has(live?.gpuTemp) ? `GPU ${Math.round(live.gpuTemp)}°` : has(live?.cpu) ? `CPU ${Math.round(live.cpu)}%` : '';
 
-export const defaultIcon = a => a.type === 'media' ? MEDIA_ICON[a.key] || 'play'
+// ---- volume widgets (DECK.md "Volume widget") ----
+// [target, edit-sheet name, default tile label]
+export const VOL_TARGETS = [['output', 'PC volume (speakers or headphones)', 'Volume'], ['mic', 'Microphone', 'Mic'], ['mixer', 'Mixer: PC volume and the apps playing sound', 'Mixer']];
+export const volTarget = a => a?.type === 'widget' && a.widget === 'volume' ? a.target : null;
+export const volLabel = target => VOL_TARGETS.find(t => t[0] === target)?.[2] || 'Volume';
+// What a tile of this target and placed span draws: 'ring' (1x1, mute), 'h' / 'v' (a fader), 'big' (2x2 fader and meter), 'mix' (2x2 mixer).
+export const volKind = (target, w, hh) => w > 1 && hh > 1 ? target === 'mixer' ? 'mix' : 'big' : w > 1 ? 'h' : hh > 1 ? 'v' : 'ring';
+// At most 10 changes a second leave the phone while a finger drags; the last one always follows on release.
+export const VOL_SEND_MS = 100;
+export const clampLevel = v => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+// Relative drag: the level moves with the finger from where it was, so touching a fader never makes it jump.
+export const dragLevel = (start, delta, length) => clampLevel(start + (length > 0 ? delta / length * 100 : 0));
+// Axis lock for a touch on a fader: 'drag' once it moves mostly along the fader, 'pass' once it moves mostly
+// across (a page swipe or a slip), 'wait' until either is clear.
+export function dragIntent(along, across, slop = 8) {
+  const a = Math.abs(along), c = Math.abs(across);
+  if (a >= slop && a >= c) return 'drag';
+  if (c >= slop * 1.5 && c > a) return 'pass';
+  return 'wait';
+}
+// Keyboard steps for role=slider: the new level, or null for a key the slider does not use.
+export function keyLevel(key, level) {
+  const step = { ArrowUp: 2, ArrowRight: 2, ArrowDown: -2, ArrowLeft: -2, PageUp: 10, PageDown: -10 }[key];
+  if (step) return clampLevel(level + step);
+  return key === 'Home' ? 0 : key === 'End' ? 100 : null;
+}
+// Milliseconds until the next change may be sent (0 = now).
+export const sendDelay = (now, lastSentAt, gap = VOL_SEND_MS) => lastSentAt == null ? 0 : Math.max(0, lastSentAt + gap - now);
+// Whether a control keeps showing its own value for `field` instead of the PC's report `rep`. The phone's
+// value wins while the finger is down, while a change is queued or unanswered, and for a moment after the
+// answer until the PC's next report carries it; never longer than 4 s after the last local change.
+// c: { level, muted, dragging, changed, queued, inflight, acked }.
+export function volHold(c, rep, now, field) {
+  if (!c || c[field] == null) return false;
+  if (c.dragging) return true;
+  if (!(now - c.changed < 4000)) return false;
+  if (c.queued || c.inflight > 0) return true;
+  if (rep === c[field]) return false;
+  return now - c.acked < 700;
+}
+export const volShown = (c, rep, now) => ({
+  level: volHold(c, rep.level, now, 'level') ? c.level : rep.level,
+  muted: volHold(c, rep.muted, now, 'muted') ? c.muted : rep.muted,
+});
+// Meter position 0..1 on a dB scale (-48 dBFS to 0) from a linear percent of full scale.
+export const meterPos = pct => pct > 0 ? Math.max(0, Math.min(1, (20 * Math.log10(pct / 100) + 48) / 48)) : 0;
+// Zones as on mixing desks: green below -20 dBFS, amber to -9, red above (the audiocn.dev meter's defaults).
+export const METER_WARN = (48 - 20) / 48, METER_CLIP = (48 - 9) / 48;
+export const meterZone = pos => pos >= METER_CLIP ? 'clip' : pos >= METER_WARN ? 'warn' : 'ok';
+// One meter reading with peak hold: the highest position is held for holdMs, then falls at fallPerS of full scale a second.
+// m: the previous result or null. -> { pos, hold, peak, at }
+export function meterStep(m, pct, now, holdMs = 1200, fallPerS = 1) {
+  const pos = meterPos(pct);
+  const held = m ? Math.max(0, m.peak - Math.max(0, now - m.at - holdMs) / 1000 * fallPerS) : 0;
+  return pos >= held ? { pos, hold: pos, peak: pos, at: now } : { pos, hold: held, peak: m.peak, at: m.at };
+}
+// Mixer strips: apps already shown stay in place while they still play (or are being touched), so strips
+// don't jump under a finger; free places go to the busiest others. apps: busiest first.
+export function pickStrips(prev, apps, n, held = new Set()) {
+  const by = new Map(apps.map(a => [a.id, a]));
+  const keep = prev.filter(id => by.has(id) && (by.get(id).active || held.has(id))).slice(0, n);
+  for (const a of apps) { if (keep.length >= n) break; if (!keep.includes(a.id)) keep.push(a.id); }
+  return keep;
+}
+// How many strips (master included) fit across a 2x2 mixer of this width in px: each needs about 58 px for a 44 px mute button.
+export const stripCount = w => Math.max(1, Math.min(5, Math.floor((w + 6) / 64)));
+// The device a widget drives, or why it can't: { dev } or { reason }. Mixer tiles drive the output.
+export function volStatus(target, audio, fresh) {
+  if (!fresh || !audio) return { reason: 'No sound data from the PC yet.' };
+  const dev = target === 'mic' ? audio.mic : audio.output;
+  if (dev && typeof dev.level === 'number') return { dev };
+  return { reason: audio.note || (target === 'mic' ? 'No microphone found on the PC.' : 'No speakers or headphones found on the PC.') };
+}
+
+export const defaultIcon = a => a.type === 'widget' ? (a.target === 'mic' ? 'mic' : 'vup')
+  : a.type === 'media' ? MEDIA_ICON[a.key] || 'play'
   : a.type === 'lumora' ? lumoraRow(a.cmd)?.[3] || 'key'
   : ({ hotkey: 'key', url: 'globe', text: 'text', folder: 'folder', photo: 'image', system: 'lock', app: 'app' })[a.type] || 'key';
 

@@ -389,6 +389,7 @@ mod tests {
             hint: None,
             pairing: None,
             devices: vec![],
+            audio: false,
         };
         let mut s = DeckStatus::default();
         assert!(!needs(&s).any());

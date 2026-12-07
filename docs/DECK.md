@@ -26,7 +26,7 @@ Standalone mode (development and tests): `lumora --deck-host --standalone` runs 
 | `LUMORA_DECK_DATA` | One folder that replaces the data and cache folders (`data/`, `cache/` under it). |
 | `LUMORA_DECK_PHOTOS` | Photo folder. |
 | `LUMORA_DECK_DRY_RUN=1` | Actions are logged, not run (wraps the adapter in `DryRun`). Works in every mode. |
-| `LUMORA_DECK_FAKE_LIVE=1` | `--standalone` only: the host invents slowly changing `live` readings once a second. Ignored when started with `--control`. |
+| `LUMORA_DECK_FAKE_LIVE=1` | `--standalone` only: the host invents slowly changing `live` readings once a second, and sound state for volume widgets about 8 times a second (volume changes apply to that invented state). Ignored when started with `--control`. |
 
 `--pair` (standalone only) opens a pairing window at start and logs the PIN.
 
@@ -517,8 +517,11 @@ argument, never put into the script), volume up/down in 5% steps and mute, and
 lock (Control-Command-Q). The Lumora tiles for lighting work; clips, power,
 overlay and mic are Windows features.
 
-What does not work yet: play/pause, next and previous ("not supported on macOS
-yet"); F21-F24, Print Screen, Pause and Insert; the firewall check (reports
+Play/pause, next and previous (added 2026-12-07) post the keyboard's media keys
+(NX system-defined events) through osascript's JavaScript bridge; they need the
+same Accessibility permission and fail with its hint when it is missing.
+
+What does not work yet: F21-F24, Print Screen, Pause and Insert; the firewall check (reports
 unknown, and "Set up Deck" has no macOS step).
 
 Permissions the user must grant: Accessibility for Lumora (System Settings >
@@ -546,3 +549,164 @@ pinned. Not taken: the icon PNG has a predictable name in the per-user temp
 folder; no limit on simultaneous icon conversions; apps with only an
 asset-catalog icon get the fallback icon; the editor still offers Play/pause,
 Next, Previous and F21-F24, which fail on a Mac when pressed.
+
+## Volume widget (added 2026-12-07)
+
+A tile that shows and changes the PC's sound: the output device, the
+microphone, or a small mixer with the apps playing sound. It is the first
+**widget** action: a tile the phone draws itself, with live data, instead of a
+button the host runs. The look follows the audiocn.dev Fader, Level Meter and
+Channel Toggle (MIT; ideas only, no code copied), drawn in the deck's own
+style with the media cyan `#7cdef0`.
+
+**Config.** `action: { "type": "widget", "widget": "volume", "target": "output" | "mic" | "mixer" }`.
+In `validate.rs` this is `Action::Widget { widget: Widget }` with `Widget` an
+enum tagged by `"widget"`, so a later widget is one more variant and one more
+match arm in validation; no other field is accepted. Stored configs without
+the new type load as before. An older Lumora rejects a config that has a
+volume tile (unknown action type). The tile keeps `label` and `size`; `icon`
+is not offered by the editor and is ignored. A `press` on a widget answers
+`ok:false, code:'failed'`, as `folder` and `photo` do.
+
+**What each size draws** (`web/vol.js`, kind from `logic.volKind` on the
+placed span, so a 2x2 clamped to 2x1 draws as 2x1):
+
+| Size | Output or mic | Mixer |
+|---|---|---|
+| 1x1 | A mute key: icon, value, and a 270-degree level ring. Tap toggles mute. | Same, for the output. |
+| 2x1 | Name, value, mute key and a horizontal fader. | Same, for the output. |
+| 1x2 | Name, value, a vertical fader and the mute key below it. | Same, for the output. |
+| 2x2 | Device name, big value, mute key and a tall fader with a level meter (no meter for the mic). | A master strip plus the busiest app strips: value, fader with meter, mute, name. As many strips as fit (about 64 px each, at most 5). |
+
+**Touch and keys.** Outside edit mode a tile bigger than 1x1 is a `div.tile.vg`
+(`role=group`), not a button: its controls take the input, and the deck's
+press, hold and swipe code skips it (`.tile:not(.vg)`). A fader:
+
+- Uses pointer events with pointer capture. The whole grid cell is the hit
+  area; the drawn track is only a guide.
+- Is relative: the value moves with the finger from where it was, so a touch
+  never makes it jump.
+- Has an axis lock (`logic.dragIntent`): it starts only after 8 px of movement
+  mostly along the fader. A movement mostly across lets go, so a page swipe
+  that starts on a fader still turns the page and changes nothing.
+- Is `role=slider` with `aria-valuenow`, `aria-valuetext` and
+  `aria-orientation`. Arrow keys move it 2, Page Up and Page Down 10, Home and
+  End go to 0 and 100.
+- A mute key is a button with `aria-pressed`. In edit mode every control is
+  inert and `aria-hidden`, the tile is a button again, and tapping it opens
+  the editor.
+
+**Sending and showing.** Changes are optimistic: the phone shows its own value
+at once. While a finger drags, at most one `set` leaves every 100 ms
+(`VOL_SEND_MS`), and the last value is always sent on release. The phone
+keeps showing its own value (`logic.volHold`):
+
+- while the finger is down;
+- while a change is queued or unanswered;
+- for up to 700 ms after the answer, until the PC's next report carries it;
+- never longer than 4 s after the last change.
+
+So the value does not jump back during a drag or just after release. A
+refused or lost change lets the PC's value show again. It says why in a toast
+at most once every 3 s per control, and a `stale` answer shows no toast. A
+deck rebuild asked for during a drag waits until the finger lifts. Focus on a
+fader or mute key survives rebuilds.
+
+**Meters.** `peak` is a linear percent of full scale, drawn on a dB scale from
+-48 to 0 dBFS. Zones: green below -20 dBFS, amber to -9, red above. The
+highest reading is held for 1200 ms, then falls at full scale per second. The
+output's meter is the loudest app's peak. Windows and macOS have meters; Linux
+(pactl) has none, so there `peak` is absent and no meter is drawn. The mic has
+no meter.
+
+**Unavailable states** (the tile is striped and dimmed with the alert badge,
+like other unavailable tiles; bigger tiles say why, a 1x1 says why on tap):
+
+- "No sound data from the PC yet.": no `audio` for 5 s, or offline.
+- "No microphone found on the PC." and "No speakers or headphones found on
+  the PC.": the device is missing.
+- In the mixer, without per-app control, only the master strip shows, with
+  the reason as a note:
+  - "Per-app volume isn't available on this PC." when `caps.audio_per_app`
+    is false, for example Linux without pactl;
+  - on macOS, the System Settings path for Screen & System Audio Recording,
+    until that permission is granted.
+- "No apps are playing sound." when there are none.
+- An app that went away loses its strip. A change for it answers
+  "That app isn't playing sound any more."
+
+**Protocol.**
+
+- Host to phone: `{ t:'audio', output, mic, apps, perApp, note }`.
+  - `output` and `mic` are `{ name, level 0..100, muted, peak? }` or null.
+  - `apps` is at most 8 items `{ id, name, level, muted, active, peak? }`,
+    busiest first.
+  - `id` is 16 lowercase hex characters: a hash of the app's key, salted once
+    per Lumora run, so no exe path reaches a phone.
+  - Each session keeps only the newest `audio`, like `live`. A phone that
+    logs in gets the latest if it is under 5 s old.
+- Phone to host: `{ t:'set', req, id, rev, app?, level?, muted? }`.
+  - The answer is `{ t:'setResult', req, id, ok, error? }`, with error codes
+    `not-found`, `failed` and `unavailable`.
+  - If `rev` is not current, the answer is `{ t:'stale', req, rev }` and then
+    `config`.
+- The host checks a `set` against its own config and the latest fresh sound
+  state (`ws::check_set`):
+  - the button exists and is a volume widget;
+  - `level` is an integer from 0 to 100, `muted` is a boolean, and at least
+    one of them is present;
+  - `app` is allowed only on a mixer tile, must be a valid id, and must be in
+    the current state with `perApp` true;
+  - the target device exists.
+- Coalescing (`VolumeQueue`): at most one waiting change per control. A newer
+  change folds into the waiting one (its level and mute win), and the replaced
+  request is answered ok.
+- One `deck-volume` thread sends the changes one at a time, at least 60 ms
+  apart. Before each one it checks again that the phone is still connected
+  and paired and that the config revision has not changed.
+- Host to app: `FromHost::Volume { req, set: VolumeSet { target: output|mic|app, app?, level?, muted? } }`.
+  The app answers with the existing `ToHost::Ran { req, ok, message }`, and
+  the host waits up to 2 s.
+- Standalone, with no app: "Volume needs Lumora running on this PC." With
+  `LUMORA_DECK_DRY_RUN` the change is logged and answered ok. With
+  `LUMORA_DECK_FAKE_LIVE` the host also invents sound state at about 8 Hz, and
+  changes apply to that invented state. Nothing reaches the real audio.
+
+**Supervisor.**
+
+- The host sets `HostStatus.audio` while a device is online and the config
+  has a volume widget in any deck or folder (`Config::has_volume_widget`).
+- Only then does the supervisor:
+  - turn on `audio::watch_deck(true)`;
+  - read `audio::latest()` every 125 ms (about 8 Hz);
+  - send `ToHost::Audio`. Unchanged state is sent again only once a second.
+- When it is no longer wanted, the watch turns off. The audio watcher is a
+  bitmask (`audio_types::watched`), so the Audio tab and the deck never turn
+  each other's watching off.
+- Only apps with an output stream are listed.
+- `FromHost::Volume` runs only for the current host (`may_run`).
+  `plan_volume` maps it to `audio::Command::DeviceVolume`, `DeviceMute`,
+  `AppVolume` and `AppMute` for the default device or the app found by its
+  hashed id, and sends them through `audio::send`.
+- Per-app control needs `caps.audio_per_app`. On macOS it also needs the
+  capture permission to be granted already, so a fader on a phone can never
+  put the permission prompt on the Mac's screen.
+
+**DOM** (classes are the contract with `styles.css`): `.tile.vol.v-ring|v-h|v-v|v-big|v-mix`
+(`.vg` when it is a group), `.v-dial > .v-track + .v-arc` (the ring,
+`stroke-dasharray` = level), `.v-ctl` or `.v-strips > .v-strip(.master)`, each
+with `data-vk="<buttonId>|<appId>"` and `--v` (level 0..1). Inside:
+`.v-name`, `.v-val`, `.vf(.vert)(.drag) > .vf-track > .vf-fill + .vf-cap`,
+`.vm[data-zone=ok|warn|clip] > .vm-lvl + .vm-hold` (`--m`, `--mh`),
+`.v-mute[aria-pressed] > .v-ic`. Also `.v-why` and `.v-note` for the reasons.
+`.muted` marks a muted control or ring.
+
+**Limits.**
+
+- The mic has no meter.
+- Linux has no meters at all.
+- The mixer shows app strips only at 2x2.
+- App ids change when Lumora restarts, so a strip can move once after a
+  restart.
+- macOS per-app control works only after the permission was granted in
+  Lumora.

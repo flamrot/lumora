@@ -7,6 +7,7 @@ import { createNet, authBlob } from './net.js';
 import { clockEl, calendarEl, weatherEl, stripWeather, statsEl, updateStats, tick } from './widgets.js';
 import { openEditor, openSettings, onConfig as editOnConfig, onLumora as editOnLumora } from './edit.js';
 import { startPhoto, endPhoto, photoActive, photoOnLayout, photoOnNet, initPhoto } from './photo.js';
+import { volTile, updateVol, volTap, volBusy, volLater } from './vol.js';
 
 // ---- per-device settings ----
 const STORE = 'lumora-deck';
@@ -21,7 +22,7 @@ const ICON_LIST = Object.keys(ICONS);
 export const S = {
   view: 'boot',          // boot | pair | conn | deck
   config: null, caps: {}, apps: null, appSet: null, weather: null,
-  pc: null, device: null, photosDir: '', live: null, lumora: null, // lumora: { cmds, scenes } once the host has said
+  pc: null, device: null, photosDir: '', live: null, audio: null, lumora: null, // lumora: { cmds, scenes } once the host has said
   online: false, page: 0, pages: 1, folder: null, folderPage: 0, edit: false,
   L: null, ins: { t: 0, r: 0, b: 0, l: 0 }, pending: 0, sheet: null, down: null,
   lastActivity: Date.now(),
@@ -45,7 +46,7 @@ export const net = createNet({
   onMessage,
   onDown() {
     const was = S.online;
-    S.online = false; if (S.live) S.live.at = -Infinity; // expired, not dropped: the panel stays (dimmed), tiles lose their state
+    S.online = false; if (S.live) S.live.at = -Infinity; if (S.audio) S.audio.at = -Infinity; // expired, not dropped: the panel stays (dimmed), tiles lose their state
     if (pairUI && pairMsg) { pairUI.fail("Can't reach your PC. Check Lumora Deck is running, then enter the code again."); pairMsg = null; net.stop(); }
     if (S.view === 'conn') showConn(true);
     if (S.view === 'deck') { render(); if (was) toast('err', `Lost connection to ${pcName()}. Retrying…`, null, 4000); }
@@ -68,7 +69,7 @@ function onMessage(m) {
     case 'ready': {
       const again = !!S.pc;
       S.pc = m.pc; S.device = m.device; S.photosDir = m.photosDir || '';
-      S.online = true; if (S.live) S.live.at = -Infinity;
+      S.online = true; if (S.live) S.live.at = -Infinity; if (S.audio) S.audio.at = -Infinity;
       shownRev = -1; // a restarted host may have gone back to an older revision (backup restore)
       net.resetBackoff();
       for (const [k, v] of appIcons) if (v === null) appIcons.delete(k); // retry failed icons after a reconnect
@@ -94,6 +95,7 @@ function onMessage(m) {
     case 'lumora': S.lumora = { cmds: Array.isArray(m.cmds) ? m.cmds : [], scenes: Array.isArray(m.scenes) ? m.scenes : [] }; render(); editOnLumora(); break;
     case 'weather': S.weather = m.data || null; render(); break;
     case 'live': S.live = { ...m, at: performance.now() }; liveSync(); break;
+    case 'audio': S.audio = { ...m, at: performance.now() }; if (S.view === 'deck') updateVol(); break;
     case 'error':
       if (m.error === 'unauthorized') forget('This device is no longer paired with the PC. Enter a new code to connect again.');
       else if (m.error === 'bad-pin' && pairUI) {
@@ -127,7 +129,7 @@ export function forget(message) {
   net.stop();
   endPhoto(true); // overlay, timers and blobs must not outlive the config
   closeCover(true);
-  S.online = false; S.live = null; S.config = null; S.pc = null; S.edit = false; S.folder = null;
+  S.online = false; S.live = null; S.audio = null; S.config = null; S.pc = null; S.edit = false; S.folder = null;
   syncHistory();
   for (const v of appIcons.values()) if (typeof v === 'string') URL.revokeObjectURL(v);
   appIcons.clear();
@@ -187,8 +189,8 @@ const isToggle = b => b.action.type === 'hotkey' && b.action.toggle;
 const capOf = b => { const c = S.caps?.[b.action.type]; return c && c.ok === false ? c : null; };
 const lumoraMissing = a => !!S.lumora && (!S.lumora.cmds.includes(a.cmd) || (a.cmd === 'scene' && !S.lumora.scenes.includes(a.scene)));
 const isMissing = b => b.action.type === 'app' ? !!S.appSet && !S.appSet.has(b.action.appId) : b.action.type === 'lumora' && lumoraMissing(b.action);
-const TYPE_NAME = { app: 'App', url: 'Website', hotkey: 'Hotkey', media: 'Media', text: 'Text', folder: 'Folder', photo: 'Photo mode', system: 'Lock PC', lumora: 'Lumora' };
-export const labelOf = b => b.label || (b.action.type === 'app' ? appName(b.action.appId) : '') || TYPE_NAME[b.action.type] || 'Button';
+const TYPE_NAME = { app: 'App', url: 'Website', hotkey: 'Hotkey', media: 'Media', text: 'Text', folder: 'Folder', photo: 'Photo mode', system: 'Lock PC', lumora: 'Lumora', widget: 'Volume' };
+export const labelOf = b => b.label || (b.action.type === 'app' ? appName(b.action.appId) : '') || (b.action.type === 'widget' ? L.volLabel(L.volTarget(b.action)) : '') || TYPE_NAME[b.action.type] || 'Button';
 const showFs = () => isAndroid && document.fullscreenEnabled && !document.fullscreenElement && !matchMedia('(display-mode: standalone)').matches;
 
 function barInner(strip) {
@@ -240,9 +242,11 @@ function widgets(lay) {
   return [place(h('div', { class: 'rim' }), b, 6), ...list.map(([k, r]) => glass(r, make[k]())), place(h('div', { class: 'bar' }, barInner(false)), bar)];
 }
 
-function tileEl(it, s, p) {
+function tileEl(it, s, p, gap) {
   const k = Math.min(p.w, p.h), fs = Math.round(Math.max(11, Math.min(13, s * 0.125)) * (k > 1 ? 1.25 : 1));
-  const el = h('button', { type: 'button', class: 'tile', 'data-id': it.id });
+  // A volume widget bigger than 1x1 holds its own controls, so outside edit mode it is a group, not a button.
+  const vg = it.b?.action.type === 'widget' && !S.edit && p.w * p.h > 1;
+  const el = vg ? h('div', { class: 'tile vg', 'data-id': it.id }) : h('button', { type: 'button', class: 'tile', 'data-id': it.id });
   el.style.setProperty('--d', p.c + p.r); // intro wave: delay by distance from the top-left
   el.style.gridColumn = `${p.c + 1} / span ${p.w}`;
   el.style.gridRow = `${p.r + 1} / span ${p.h}`;
@@ -252,6 +256,7 @@ function tileEl(it, s, p) {
   if (it.kind === 'back') { el.classList.add('back'); el.setAttribute('aria-label', 'Back from ' + it.label); tl.textContent = it.label; el.append(icon('back'), tl); return el; }
 
   const b = it.b, a = b.action;
+  if (a.type === 'widget') return volTile(el, b, p, s, gap, vg);
   let label = labelOf(b), aria = label;
   if (a.type === 'app') {
     el.dataset.app = a.appId;
@@ -295,6 +300,7 @@ let toastEl = null, toastT = 0, undoAlive = false;
 export function render() {
   syncHistory();
   if (S.view !== 'deck' || !S.config) return;
+  if (volBusy()) return volLater(render); // a rebuild would drop the fader under the finger
   const items = L.deckItems(S.config, S.folder, S.edit, P.deck);
   const cells = items.reduce((n, t) => n + dims(t, 99, 99).reduce((x, y) => x * y), 0);
   const lay = computeLayout(innerWidth, innerHeight, S.ins, { big: P.bigTiles, gridOnly: P.gridOnly, items: cells });
@@ -314,7 +320,7 @@ export function render() {
   grid.style.gridTemplateColumns = `repeat(${lay.cols}, ${lay.tile}px)`;
   grid.style.gridAutoRows = lay.tile + 'px';
   grid.style.gap = lay.gap + 'px';
-  grid.append(...pages[S.page].map(p => tileEl(p.t, lay.tile, p)));
+  grid.append(...pages[S.page].map(p => tileEl(p.t, lay.tile, p, lay.gap)));
   const folder = S.folder && btnById(S.folder);
   const deck = place(h('div', { class: 'deck' + (S.edit ? ' editing' : ''), id: 'deck', role: 'region', tabindex: '-1',
     'aria-label': (folder ? labelOf(folder) + ' folder' : 'Deck') + (S.pages > 1 ? `, page ${S.page + 1} of ${S.pages}` : '') }, grid), g);
@@ -326,9 +332,11 @@ export function render() {
   }
   // Grid-only has no status bar, so edit mode gets its controls as a bar inside the deck.
   if (!lay.widgetBox && S.edit) deck.append(h('div', { class: 'toast info' }, barInner(false)));
-  const f = document.activeElement, keep = f?.classList.contains('tile') && root.contains(f) ? f.dataset.id : null; // a rebuild must not drop keyboard focus
+  // A rebuild must not drop keyboard focus, on a tile or on a volume fader or mute button.
+  const f = root.contains(document.activeElement) ? document.activeElement : null, vk = f?.closest('[data-vk]');
+  const keep = vk ? `[data-vk="${CSS.escape(vk.dataset.vk)}"] .${f.classList.contains('v-mute') ? 'v-mute' : 'vf'}` : f?.classList.contains('tile') ? `.tile[data-id="${CSS.escape(f.dataset.id)}"]` : null;
   root.replaceChildren(...widgets(lay), deck);
-  if (keep) root.querySelector(`.tile[data-id="${CSS.escape(keep)}"]`)?.focus({ preventScroll: true });
+  if (keep) root.querySelector(keep)?.focus({ preventScroll: true });
   tick(S.config, true);
   if (toastEl?.isConnected === false && toastEl.dataset.alive) toastHost().append(toastEl);
 }
@@ -383,6 +391,7 @@ function activate(id, viaKey) {
   const t = b.action.type;
   if (t === 'folder') { S.folderPage = S.page; S.folder = id; S.page = 0; render(); say(labelOf(b) + ' opened'); if (viaKey) focusTile('__back'); return; }
   if (t === 'photo') return startPhoto('tile', id);
+  if (t === 'widget') return volTap(b); // only a 1x1 volume tile is a button; bigger ones have their own controls
   if (t === 'system' && S.online && !capOf(b)) {
     if (!viaKey) return toast('info', `Hold ${labelOf(b)} for a moment to lock your PC.`);
     if (Date.now() - lastLockKey < 2000) { lastLockKey = 0; return press(b); }
@@ -444,7 +453,7 @@ function resetToggle(b) {
 let holdT = 0;
 root.addEventListener('pointerdown', e => {
   if (e.button > 0 || photoActive()) return;
-  const tile = e.target.closest('.tile'), deck = e.target.closest('.deck');
+  const tile = e.target.closest('.tile:not(.vg)'), deck = e.target.closest('.deck');
   const clock = e.target.closest('.ck, .strip .digits');
   const d = S.down = { x: e.clientX, y: e.clientY, id: tile?.dataset.id, deck: !!deck, held: false, moved: false };
   const rev = S.config?.revision; // a held press runs the action the user saw, not a newer one
@@ -493,7 +502,7 @@ root.addEventListener('pointerup', e => endPress(e, false));
 root.addEventListener('pointercancel', e => endPress(e, true));
 // Keyboard and assistive tech activate tiles through click with detail 0; touch and mouse go through pointerup.
 root.addEventListener('click', e => {
-  const tile = e.target.closest('.tile');
+  const tile = e.target.closest('.tile:not(.vg)');
   if (tile && e.detail === 0) activate(tile.dataset.id, true);
 });
 root.addEventListener('contextmenu', e => { if (e.target.closest('.tile, .ck, .strip')) e.preventDefault(); });
@@ -621,7 +630,7 @@ let lastDay = new Date().getDate();
 setInterval(() => {
   if (S.view !== 'deck') return;
   if (new Date().getDate() !== lastDay) { lastDay = new Date().getDate(); render(); }
-  else { tick(S.config, false); liveSync(); }
+  else { tick(S.config, false); liveSync(); updateVol(); } // updateVol: a feed that stopped shows as unavailable
 }, 1000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && P.token) { net.check(); relayout(); } });
 const activity = () => { S.lastActivity = Date.now(); };

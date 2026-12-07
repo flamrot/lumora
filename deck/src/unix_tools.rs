@@ -648,6 +648,30 @@ pub fn mac_volume_script(key: MediaKey) -> Option<&'static [&'static str]> {
 
 /// A failed System Events call. "not allowed" (1002) is Accessibility, -1743 is Automation consent.
 /// The codes are looked for in the whole stderr, before it is cut short for the message.
+/// Play/pause, next and previous as the keyboard's media keys: an NX system-defined event (subtype 8)
+/// posted through osascript's JavaScript bridge (ObjC + CoreGraphics), key down then key up.
+/// Without Accessibility permission CGEventPost drops the event silently, so check first and fail
+/// with text that `mac_input_error` maps to the Accessibility hint.
+pub fn mac_media_args(key: MediaKey) -> Option<Vec<String>> {
+    // NX_KEYTYPE_PLAY, NX_KEYTYPE_NEXT, NX_KEYTYPE_PREVIOUS
+    let code = match key {
+        MediaKey::PlayPause => 16,
+        MediaKey::Next => 17,
+        MediaKey::Prev => 18,
+        _ => return None,
+    };
+    let script = format!(
+        "ObjC.import('Cocoa'); ObjC.import('ApplicationServices');\n\
+         if (!$.AXIsProcessTrusted()) throw new Error('Lumora is not allowed to send keystrokes.');\n\
+         [0xa, 0xb].forEach(function (state) {{\n\
+           var e = $.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(\n\
+             14, $.NSMakePoint(0, 0), state << 8, 0, 0, $(), 8, ({code} << 16) | (state << 8), -1);\n\
+           $.CGEventPost(0, e.CGEvent);\n\
+         }});"
+    );
+    Some(vec!["-l".into(), "JavaScript".into(), "-e".into(), script])
+}
+
 pub fn mac_input_error(stderr: &str) -> ActionError {
     let denied = ActionError::new("permission", "macOS did not allow Lumora to control the keyboard.");
     if stderr.contains("-1743") {
@@ -1077,6 +1101,10 @@ mod tests {
         assert_eq!(osascript_args(mac_volume_script(MediaKey::Mute).unwrap()), ["-e", "set volume output muted (not (output muted of (get volume settings)))"]);
         assert_eq!(mac_volume_script(MediaKey::VolUp).unwrap()[1], "if v > 100 then set v to 100");
         assert!(mac_volume_script(MediaKey::PlayPause).is_none());
+        let next = mac_media_args(MediaKey::Next).unwrap();
+        assert_eq!(next[..3], ["-l", "JavaScript", "-e"]);
+        assert!(next[3].contains("(17 << 16)") && next[3].contains("AXIsProcessTrusted"));
+        assert!(mac_media_args(MediaKey::VolUp).is_none());
         let all = mac_capabilities(&|_| true);
         assert!(all.app.ok && all.hotkey.ok && all.system.ok && all.media.ok);
         assert!(all.text.hint.as_deref().unwrap().contains("Accessibility"));

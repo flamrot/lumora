@@ -891,7 +891,8 @@ fn audio_rows(ui: &mut Ui, cfg: &mut ClipsConfig, audio: Option<&Snapshot>, lock
         });
         ui.checkbox(&mut cfg.game_audio, "On").labelled_by(label.id);
     });
-    if cfg.sound == SoundSource::All {
+    // macOS records the whole system mix, whatever the output device.
+    if cfg.sound == SoundSource::All && !cfg!(target_os = "macos") {
         ui.horizontal(|ui| {
             let label = label_column(ui, "Output");
             ui.add_enabled_ui(cfg.game_audio && !locked, |ui| {

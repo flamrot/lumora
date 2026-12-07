@@ -358,3 +358,90 @@ test('normLocal keeps a deck id string and drops junk', () => {
   assert.equal(L.normLocal({ deck: 'd_abc12345' }).deck, 'd_abc12345');
   for (const junk of [5, null, {}, ['d_a'], 'b_abc', '', 'd_', 'x'.repeat(50)]) assert.equal(L.normLocal({ deck: junk }).deck, '');
 });
+
+test('volume widget: target, label, kind by size and the default icon', () => {
+  const a = target => ({ type: 'widget', widget: 'volume', target });
+  assert.equal(L.volTarget(a('mic')), 'mic');
+  assert.equal(L.volTarget({ type: 'widget', widget: 'clock' }), null);
+  assert.equal(L.volTarget({ type: 'media', key: 'mute' }), null);
+  assert.equal(L.volLabel('mixer'), 'Mixer');
+  assert.equal(L.volLabel('nope'), 'Volume');
+  assert.deepEqual([[1, 1], [2, 1], [1, 2], [2, 2]].map(([w, h]) => L.volKind('output', w, h)), ['ring', 'h', 'v', 'big']);
+  assert.equal(L.volKind('mixer', 2, 2), 'mix');
+  assert.equal(L.volKind('mixer', 2, 1), 'h');
+  assert.equal(L.defaultIcon(a('mic')), 'mic');
+  assert.equal(L.defaultIcon(a('output')), 'vup');
+});
+
+test('volume fader: relative drag, axis lock, keys and the send throttle', () => {
+  assert.equal(L.dragLevel(50, 100, 200), 100);
+  assert.equal(L.dragLevel(50, -30, 200), 35);
+  assert.equal(L.dragLevel(90, 400, 200), 100);
+  assert.equal(L.dragLevel(40, 10, 0), 40, 'no length: no jump');
+  assert.equal(L.dragIntent(3, 2), 'wait');
+  assert.equal(L.dragIntent(9, 4), 'drag');
+  assert.equal(L.dragIntent(2, 13), 'pass', 'a page swipe across the fader is not a change');
+  assert.equal(L.dragIntent(-9, 0), 'drag');
+  assert.equal(L.keyLevel('ArrowUp', 99), 100);
+  assert.equal(L.keyLevel('PageDown', 5), 0);
+  assert.equal(L.keyLevel('End', 3), 100);
+  assert.equal(L.keyLevel('Enter', 3), null);
+  assert.equal(L.sendDelay(1000, null), 0);
+  assert.equal(L.sendDelay(1030, 1000), 70);
+  assert.equal(L.sendDelay(1200, 1000), 0);
+  assert.equal(L.clampLevel('x'), 0);
+  assert.equal(L.clampLevel(100.6), 100);
+});
+
+test('volume shows the phone value through a drag and its answer, then the PC value', () => {
+  const rep = { level: 30, muted: false };
+  assert.deepEqual(L.volShown(undefined, rep, 0), rep);
+  const c = { level: 70, dragging: true, changed: 0, inflight: 0 };
+  assert.equal(L.volShown(c, rep, 10_000).level, 70, 'held while the finger is down, however long');
+  Object.assign(c, { dragging: false, changed: 1000, inflight: 1 });
+  assert.equal(L.volShown(c, rep, 1100).level, 70, 'held while the last change is unanswered');
+  Object.assign(c, { inflight: 0, acked: 1200 });
+  assert.equal(L.volShown(c, rep, 1500).level, 70, 'held just after the answer, before the PC reports it');
+  assert.equal(L.volShown(c, rep, 2000).level, 30, 'the PC value wins after the grace time');
+  assert.equal(L.volShown(c, { level: 70 }, 1300).level, 70);
+  Object.assign(c, { queued: true });
+  assert.equal(L.volShown(c, rep, 5100).level, 30, 'never longer than 4 s after the last change');
+  assert.equal(L.volShown({ muted: true, changed: 0, inflight: 1 }, rep, 100).muted, true);
+});
+
+test('volume meter: dB scale, zones and peak hold', () => {
+  assert.equal(L.meterPos(0), 0);
+  assert.equal(L.meterPos(100), 1);
+  assert.equal(L.meterZone(L.meterPos(5)), 'ok');    // -26 dBFS
+  assert.equal(L.meterZone(L.meterPos(20)), 'warn'); // -14 dBFS
+  assert.equal(L.meterZone(L.meterPos(50)), 'clip'); // -6 dBFS
+  const a = L.meterStep(null, 50, 0);
+  assert.equal(a.hold, a.pos);
+  const b = L.meterStep(a, 1, 1000);
+  assert.ok(b.pos < a.pos && b.hold === a.pos, 'the peak is held for 1.2 s');
+  const c = L.meterStep(b, 1, 1700);
+  assert.ok(Math.abs(c.hold - (a.pos - 0.5)) < 1e-9, 'then falls at full scale per second');
+  assert.equal(L.meterStep(c, 100, 1800).hold, 1, 'a new peak takes over at once');
+});
+
+test('mixer strips stay put while their apps play; free places go to the busiest', () => {
+  const app = (id, active = true) => ({ id, name: id, level: 50, muted: false, active });
+  assert.deepEqual(L.pickStrips([], [app('a'), app('b'), app('c')], 2), ['a', 'b']);
+  assert.deepEqual(L.pickStrips(['b', 'a'], [app('a'), app('b'), app('c')], 2), ['b', 'a'], 'no reshuffle when the order of busyness changes');
+  assert.deepEqual(L.pickStrips(['b', 'a'], [app('c'), app('a'), app('b', false)], 2), ['a', 'c'], 'a quiet app gives its place up');
+  assert.deepEqual(L.pickStrips(['b'], [app('c'), app('b', false)], 1, new Set(['b'])), ['b'], 'not while it is being touched');
+  assert.deepEqual(L.pickStrips(['gone'], [app('a')], 3), ['a']);
+  assert.equal(L.stripCount(186), 3);
+  assert.equal(L.stripCount(40), 1);
+  assert.equal(L.stripCount(9999), 5);
+});
+
+test('volume status says why a widget cannot be used', () => {
+  const audio = { output: { name: 'Speakers', level: 40, muted: false }, mic: null, apps: [], perApp: false, note: '' };
+  assert.equal(L.volStatus('output', audio, true).dev.name, 'Speakers');
+  assert.equal(L.volStatus('mixer', audio, true).dev.name, 'Speakers');
+  assert.match(L.volStatus('output', audio, false).reason, /No sound data/);
+  assert.match(L.volStatus('output', null, true).reason, /No sound data/);
+  assert.match(L.volStatus('mic', audio, true).reason, /No microphone/);
+  assert.match(L.volStatus('output', { output: null, note: 'Sound control is off.' }, true).reason, /Sound control is off/);
+});

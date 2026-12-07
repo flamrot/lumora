@@ -1,12 +1,17 @@
 //! System sensors for the performance overlay. The overlay thread owns a
 //! `Sampler` and calls `sample()` about twice a second while it's visible.
 
-#[cfg_attr(not(windows), path = "unix/cpu.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/cpu.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "unix/cpu.rs")]
 mod cpu;
 #[cfg_attr(not(windows), path = "unix/fps_etw.rs")]
 mod fps_etw;
-#[cfg_attr(not(windows), path = "unix/gpu_adlx.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/gpu.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "unix/gpu_adlx.rs")]
 mod gpu_adlx;
+#[cfg(target_os = "macos")]
+#[path = "macos/iokit.rs"]
+pub mod iokit;
 pub mod live;
 pub mod superio;
 
@@ -113,10 +118,25 @@ fn memory() -> Option<(f32, f32)> {
     Some((gb(total - avail), gb(total)))
 }
 
-/// macOS: not yet (Linux/macOS support: planned).
+/// (used, total) RAM in GB. Used is Activity Monitor's "Memory Used":
+/// app memory (anonymous minus purgeable) + wired + compressed.
 #[cfg(target_os = "macos")]
 fn memory() -> Option<(f32, f32)> {
-    None
+    let mut total: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let ok = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut total as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) == 0
+            && libc::host_statistics64(iokit::host(), libc::HOST_VM_INFO64, (&mut vm as *mut libc::vm_statistics64).cast(), &mut count) == 0
+    };
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if !ok || page <= 0 {
+        return None;
+    }
+    let pages = (vm.internal_page_count as u64).saturating_sub(vm.purgeable_count as u64) + vm.wire_count as u64 + vm.compressor_page_count as u64;
+    let gb = |b: u64| b as f32 / (1024.0 * 1024.0 * 1024.0);
+    Some((gb(pages * page as u64), gb(total)))
 }
 
 pub struct Sampler {

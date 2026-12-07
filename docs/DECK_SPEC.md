@@ -117,6 +117,7 @@ Each button: icon + optional label + one action + a size (`1x1` default, `2x1`, 
 | `text` | `text` | Types the text into the focused window. |
 | `folder` | `children: Button[]` | Client-side only: opens a sub-grid with a Back tile (like the "APPS" folder in the reference). |
 | `photo` | none | Client-side only: starts photo mode (§6b). |
+| `widget` | `widget`: `volume`, `target`: `output` `mic` `mixer` | Client-drawn widget tile (§6). The volume widget shows the PC's sound live and changes it with `set` messages (§7), never with `press`. |
 | `system` | `cmd`: `lock` | Locks the PC. Needs a 0.7s hold on the tile (a ring fills); a plain tap only shows "Hold Lock PC for a moment". Keyboard users press twice within 2s. (Sleep and shutdown are out of scope for v1: too easy to hit by accident.) |
 
 ### Icons
@@ -185,6 +186,8 @@ All drawn client-side, styled like the reference (dark frosted panels, rounded 2
 - **Calendar**: current month grid, today highlighted, weekends tinted. Big day number, weekday and month above or beside the grid when the panel has room; grid only when it doesn't. Read by VoiceOver as one label ("Saturday 5 December 2026").
 - **Weather**: current temp, condition icon, high/low, sunrise/sunset, wind; 3-day forecast rows. Data from **Open-Meteo** (free, no API key). City is set in agent config and geocoded once with Open-Meteo's geocoding API; the **agent** fetches weather every 15 minutes and pushes it to clients (so the device needs no location permission, which iOS blocks on plain HTTP anyway). Units: °C/°F setting. Store the chosen place's coordinates and IANA timezone; weather dates use that zone, the clock uses the device's own time. If a fetch fails, keep the last good data with a stale mark, or show 'Weather unavailable'. Show the Open-Meteo attribution; its free endpoint is for non-commercial use.
 
+- **Volume** (a deck tile, not a panel; added 2026-12-07, full contract in `docs/DECK.md` "Volume widget"): `target` output, mic or mixer. 1x1 is a mute key with a level ring (tap toggles mute); 2x1 and 1x2 are a fader with a mute key and the value; 2x2 is a big fader with a level meter, or for mixer a master strip plus the busiest app strips (name, fader, mute, meter). Faders use pointer capture, a relative drag and an axis lock, so a swipe across them still turns the page; they are `role=slider` with arrow keys. Changes are optimistic and throttled to about 10 a second while dragging, with the final value always sent on release; the phone's value holds until the PC reports it. In edit mode the controls are inert and a tap edits the tile. Meters use -20 and -9 dBFS zones and a 1200 ms peak hold (ideas from audiocn.dev, MIT). Unavailable states say why: no sound data, no microphone, app gone, per-app volume not available (Linux without pactl, macOS before the permission).
+
 ## 6b. Photo mode (digital photo frame)
 
 When the deck isn't being used, the device can become a photo frame. Design details live in `design/PHOTO_MODE.md` and the prototype `design/photo-mode.html`; this section is the contract.
@@ -211,7 +214,9 @@ Client → agent:
 { "t": "saveConfig", "req": 42, "rev": 12, "config": { ... } }
 { "t": "listApps" }
 { "t": "listPhotos" }
+{ "t": "set", "req": 43, "id": "b_vol", "rev": 12, "app": "0123456789abcdef", "level": 40, "muted": false }
 ```
+(`set`: volume widgets only; `app` only on a mixer tile; `level` and `muted` are each optional, at least one is present.)
 Agent → client:
 ```json
 { "t": "paired", "token": "..." }
@@ -223,10 +228,13 @@ Agent → client:
 { "t": "weather", "data": { ... } }
 { "t": "capabilities", "caps": { "hotkey": { "ok": false, "reason": "wayland-input-not-approved", "hint": "Approve keyboard access on the PC" } } }
 { "t": "photos", "photos": [ { "id": "p_9f2c41d0b7e3a8c65d1f04b2e9a7c318", "w": 4032, "h": 3024, "taken": "2026-07-14" } ] }
+{ "t": "audio", "output": { "name": "Speakers", "level": 40, "muted": false, "peak": 12 }, "mic": null, "apps": [ { "id": "0123456789abcdef", "name": "Spotify", "level": 70, "muted": false, "active": true, "peak": 30 } ], "perApp": true, "note": "" }
+{ "t": "setResult", "req": 43, "id": "b_vol", "ok": true }
 { "t": "error", "error": "unauthorized" }
 ```
+`audio` is pushed about 8 times a second, only while a paired device is online and the config has a volume widget.
 
-**Rule: a press only sends the button id.** The agent looks the action up in its own `config.json`. The client never sends a command or path to run.
+**Rule: a press only sends the button id.** The agent looks the action up in its own `config.json`. The client never sends a command or path to run. A `set` sends the button id and a level or mute state: the agent checks it against that button's own target and the current sound state, so a phone can only move the volumes its tiles show.
 
 ## 8. Security
 
@@ -357,7 +365,9 @@ The exact shape, limits and validation rules live in `docs/BUILD.md` ("Config").
     { "id": "b_7730fbd1c9a4", "label": "Mic", "size": "2x1", "icon": "mic",
       "action": { "type": "hotkey", "keys": "ctrl+shift+m", "toggle": true, "onAir": true } },
     { "id": "b_0e5d2c8841f6", "label": "Apps", "icon": "folder",
-      "action": { "type": "folder", "children": [] } }
+      "action": { "type": "folder", "children": [] } },
+    { "id": "b_5c2e91d0a7f3", "label": "", "size": "2x2",
+      "action": { "type": "widget", "widget": "volume", "target": "mixer" } }
   ]
 }
 ```

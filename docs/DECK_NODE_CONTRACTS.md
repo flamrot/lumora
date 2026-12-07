@@ -133,6 +133,7 @@ createPhotos({ dir, secret }) -> {
 //   { "type": "folder", "children": [ Button ] }                  one level only: no folder inside a folder
 //   { "type": "photo" }
 //   { "type": "system", "cmd": "lock" }
+//   { "type": "widget", "widget": "volume", "target": "output" | "mic" | "mixer" }   drawn by the client; added 2026-12-07
 ```
 
 Limits: 200 buttons in total, ids unique across the whole tree, unknown fields rejected. `validateConfig` returns a normalized copy (defaults filled in) or throws `Error` with a message fit to show the user. `revision` is owned by the store; the client's value is ignored on save.
@@ -145,13 +146,14 @@ Before auth only `hello` and `pair` are accepted; anything else closes the socke
 |---|---|
 | `{ t:'hello', token }` | `{ t:'ready', device:{ id, name }, pc:{ name, platform }, photosDir }` then `config`, `capabilities`, `weather`. Bad token: `{ t:'error', error:'unauthorized' }` and close. |
 | `{ t:'pair', pin, name }` | `{ t:'paired', token }` then the same as a good `hello`. Else `{ t:'error', error:'pairing-closed' }` or `{ t:'error', error:'bad-pin', triesLeft }`. |
-| `{ t:'press', req, id, rev }` | `{ t:'result', req, id, ok:true }` or `{ t:'result', req, id, ok:false, error:{ code, message, hint } }`. If `rev` is not current: `{ t:'stale', req, rev }` then `config`, and nothing runs. `folder` and `photo` buttons are client-side: pressing one returns `ok:false, code:'failed'`. |
+| `{ t:'press', req, id, rev }` | `{ t:'result', req, id, ok:true }` or `{ t:'result', req, id, ok:false, error:{ code, message, hint } }`. If `rev` is not current: `{ t:'stale', req, rev }` then `config`, and nothing runs. `folder`, `photo` and `widget` buttons are client-side: pressing one returns `ok:false, code:'failed'`. |
 | `{ t:'saveConfig', req, rev, config }` | `{ t:'saved', req, rev }` and `config` broadcast to every device; or `{ t:'stale', req, rev }`; or `{ t:'error', req, error:'invalid', message }`. |
 | `{ t:'listApps', req, refresh? }` | `{ t:'apps', req, apps:[{ appId, name }] }` |
 | `{ t:'listPhotos', req, heic? }` | `{ t:'photos', req, photos:[{ id, mtime }] }` |
+| `{ t:'set', req, id, rev, app?, level?, muted? }` | Volume widgets only (DECK.md "Volume widget"). `{ t:'setResult', req, id, ok:true }` or `ok:false, error:{ code: 'not-found' \| 'failed' \| 'unavailable', message }`. Stale `rev`: `{ t:'stale', req, rev }` then `config`. `level` 0..100, `muted` boolean, at least one; `app` only on a mixer tile and only an id from the latest `audio`. |
 | `{ t:'ping' }` | `{ t:'pong' }` |
 
-Pushed by the agent at any time: `{ t:'config', config }`, `{ t:'capabilities', caps }`, `{ t:'weather', data }` (data may be null).
+Pushed by the agent at any time: `{ t:'config', config }`, `{ t:'capabilities', caps }`, `{ t:'weather', data }` (data may be null), and, while the config has a volume widget, `{ t:'audio', output, mic, apps, perApp, note }` about 8 times a second (each device keeps only the newest).
 
 ## HTTP
 

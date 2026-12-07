@@ -4,12 +4,10 @@
 pub use crate::audio_types::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 static SNAP: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
-static WATCH: AtomicBool = AtomicBool::new(false);
 static TX: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 static MIC_CB: Mutex<Option<fn(bool, bool)>> = Mutex::new(None);
 /// App key -> (sink-input indexes, source-output indexes) from the last poll.
@@ -197,7 +195,7 @@ pub fn spawn() {
     std::thread::spawn(move || {
         *SNAP.lock().unwrap() = Some(Arc::new(poll()));
         loop {
-            let wait = if WATCH.load(Ordering::Relaxed) { Duration::from_millis(700) } else { Duration::from_secs(5) };
+            let wait = if watched() { Duration::from_millis(700) } else { Duration::from_secs(5) };
             match rx.recv_timeout(wait) {
                 Ok(first) => {
                     let mut batch = vec![first];
@@ -211,7 +209,7 @@ pub fn spawn() {
                     *SNAP.lock().unwrap() = Some(Arc::new(poll()));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if WATCH.load(Ordering::Relaxed) {
+                    if watched() {
                         *SNAP.lock().unwrap() = Some(Arc::new(poll()));
                     }
                 }
@@ -229,7 +227,7 @@ pub fn send(cmd: Command) {
 }
 
 pub fn watch(on: bool) {
-    WATCH.store(on, Ordering::Relaxed);
+    watch_tab(on);
 }
 
 pub fn latest() -> Option<Arc<Snapshot>> {

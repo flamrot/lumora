@@ -79,8 +79,22 @@ libc = "0.2"
 zbus = "4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3.1"
+global-hotkey = "0.11.0"
 hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }
 libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-video-toolbox = "0.3"
+objc2-foundation = "0.3"
+tray-icon = "0.19"
 
 [build-dependencies]
 winresource = "0.1"

@@ -14,7 +14,8 @@
 //! The control connection is a privilege boundary (Lumora may be elevated, the
 //! host never is): every line from the host is hostile input. Lines are capped
 //! before they are buffered, anything unparseable drops the connection, and a
-//! host can only ask for a `LumoraCmd`; scene names are looked up in Lumora's own list.
+//! host can only ask for a `LumoraCmd` or a bounded `VolumeSet`; scene names are looked up in
+//! Lumora's own list, app ids in Lumora's own audio snapshot.
 
 use crate::clips_types::ReplayMode;
 use crate::config::Config;
@@ -25,8 +26,8 @@ use crate::sensors::Snapshot;
 use crate::shared::Handle;
 use eframe::egui;
 use lumora_deck::control::{
-    proof, proof_ok, DeckSettings, FromHost, Hello, HostStatus, Live, LumoraCmd, ToHost,
-    MAX_LINE,
+    proof, proof_ok, Audio, AudioApp, AudioDevice, DeckSettings, FromHost, Hello, HostStatus,
+    Live, LumoraCmd, ToHost, VolumeSet, VolumeTarget, MAX_LINE,
 };
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
@@ -81,6 +82,8 @@ pub fn spawn(shared: Handle, ctx: egui::Context) {
             })
         },
         live: live_feed(shared.clone()),
+        audio: Box::new(audio_feed),
+        volume: Box::new(run_volume),
         changed: Box::new(move || ctx.request_repaint()),
     };
     if SUP.get().is_some() {
@@ -138,6 +141,8 @@ const PEER_WAIT: Duration = Duration::from_millis(300);
 /// A host that stops reading can't stall Lumora for longer than this.
 const WRITE_WAIT: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_secs(1);
+/// Sound state for volume widgets: fast enough for a level meter, about 8 a second.
+const AUDIO_TICK: Duration = Duration::from_millis(125);
 /// A host that ran this long counts as healthy again: the restart backoff starts over.
 const STABLE: Duration = Duration::from_secs(60);
 const SCENE_MAX: usize = 40;
@@ -159,6 +164,10 @@ struct Deps {
     firewall: Box<dyn Fn(Option<u16>) -> Result<Firewall, String> + Send>,
     /// true: start the sampler if needed and gather a `Live`; false: stop the sampler.
     live: Box<dyn Fn(bool) -> Option<Live> + Send>,
+    /// true: keep the audio snapshot fresh and gather an `Audio`; false: stop keeping it fresh.
+    audio: Box<dyn Fn(bool) -> Option<Audio> + Send>,
+    /// Apply one volume change: (done, message for the phone).
+    volume: Box<dyn Fn(&VolumeSet) -> (bool, Option<String>) + Send>,
     changed: Box<dyn Fn() + Send>,
 }
 
@@ -186,6 +195,11 @@ impl Core {
                 .host
                 .as_ref()
                 .is_some_and(|h| h.devices.iter().any(|d| d.online))
+    }
+
+    /// Sound state goes out only while the feed runs and the host says a volume widget is in use.
+    fn audio_wanted(&self) -> bool {
+        self.feed_wanted() && self.status.host.as_ref().is_some_and(|h| h.audio)
     }
 }
 
@@ -334,6 +348,11 @@ fn supervise(
     let mut offered: Option<(Vec<String>, Vec<String>)> = None;
     // Some while the live feed runs: when the last `Live` went out.
     let mut live_at: Option<Instant> = None;
+    // Some while the audio feed runs: when it was last gathered, and what last went out and when.
+    let mut audio_at: Option<Instant> = None;
+    let mut audio_sent: Option<(Audio, Instant)> = None;
+    // The command list is compared once a second, not on every fast audio tick.
+    let mut offer_at: Option<Instant> = None;
     if settings.enabled {
         reconcile(&core, &deps, Some(settings.port));
     }
@@ -350,7 +369,9 @@ fn supervise(
         let until = |t: Option<Instant>| {
             t.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK))
         };
-        let wait = until(next_launch).min(until(live_at.map(|t| t + TICK)));
+        let wait = until(next_launch)
+            .min(until(live_at.map(|t| t + TICK)))
+            .min(until(audio_at.map(|t| t + AUDIO_TICK)));
         let got = rx.recv_timeout(wait);
         if let Ok(Msg::Line(.., queued)) = &got {
             queued.fetch_sub(1, Ordering::Relaxed);
@@ -401,6 +422,12 @@ fn supervise(
                         send(&core, &ToHost::Ran { req, ok, message });
                     }
                 }
+                FromHost::Volume { req, set } => {
+                    if lock(&core).may_run(g) {
+                        let (ok, message) = (deps.volume)(&set);
+                        send(&core, &ToHost::Ran { req, ok, message });
+                    }
+                }
             },
             Ok(Msg::Recheck) if settings.enabled => {
                 reconcile(&core, &deps, Some(settings.port));
@@ -443,7 +470,8 @@ fn supervise(
                 }
             }
         }
-        if connected_at.is_some() {
+        if connected_at.is_some() && offer_at.map_or(true, |t| t.elapsed() >= TICK) {
+            offer_at = Some(Instant::now());
             let now = (deps.lumora)();
             if offered.as_ref() != Some(&now) {
                 send(
@@ -464,6 +492,20 @@ fn supervise(
             live_at = Some(Instant::now());
         } else if !want && live_at.take().is_some() {
             (deps.live)(false);
+        }
+        let want = lock(&core).audio_wanted();
+        if want && audio_at.map_or(true, |t| t.elapsed() >= AUDIO_TICK) {
+            audio_at = Some(Instant::now());
+            if let Some(audio) = (deps.audio)(true) {
+                // Unchanged sound state is not sent again, except once a second so the host knows it is current.
+                let repeat = audio_sent.as_ref().is_some_and(|(a, at)| *a == audio && at.elapsed() < TICK);
+                if !repeat && send(&core, &ToHost::Audio { audio: audio.clone() }) {
+                    audio_sent = Some((audio, Instant::now()));
+                }
+            }
+        } else if !want && audio_at.take().is_some() {
+            audio_sent = None;
+            (deps.audio)(false);
         }
     }
 }
@@ -718,7 +760,9 @@ fn available(name: &str, caps: Caps) -> bool {
         "save-replay" | "toggle-record" | "toggle-replay" => caps.clips,
         "toggle-overlay" => caps.overlay,
         "toggle-mic" => caps.audio_per_app,
-        "power-saver" | "power-balanced" | "power-performance" => caps.power,
+        // macOS asks for an administrator password on every power change; a
+        // phone press must not put that prompt on the Mac's screen.
+        "power-saver" | "power-balanced" | "power-performance" => caps.power && !cfg!(target_os = "macos"),
         "scene" | "brightness-up" | "brightness-down" | "next-effect" => true,
         _ => false,
     }
@@ -964,6 +1008,172 @@ fn live_from(
             EffectKind::ALL.iter().position(|k| *k == cfg.effect.kind),
         )
         .unwrap_or_default(),
+    }
+}
+
+// --- volume widgets ---
+
+/// The real `Deps::audio`: keeps the audio snapshot fresh while a phone shows a volume widget.
+/// Cost while on: Windows and macOS refresh the snapshot every 150 ms (macOS also adds a
+/// level-only tap per playing app once the audio permission is granted, as the Audio tab
+/// does); Linux runs pactl every 700 ms.
+fn audio_feed(on: bool) -> Option<Audio> {
+    crate::audio::watch_deck(on);
+    if !on {
+        return None;
+    }
+    let snap = crate::audio::latest()?;
+    let (per_app, why) = per_app_state();
+    Some(audio_from(&snap, per_app, why, METERS))
+}
+
+/// Windows and macOS measure each app's output level; Linux (pactl) does not.
+const METERS: bool = !cfg!(all(unix, not(target_os = "macos")));
+
+/// Per-app volume from a phone, and why not. macOS changes an app's sound through a tap, which
+/// needs a permission: only once it is granted, so a fader on a phone can't put the permission
+/// prompt on the Mac's screen.
+fn per_app_state() -> (bool, Option<&'static str>) {
+    if !crate::platform::caps().audio_per_app {
+        return (false, Some("Per-app volume isn't available on this PC."));
+    }
+    #[cfg(target_os = "macos")]
+    if crate::platform::macos::coreaudio::capture_permission() != Some(true) {
+        return (false, Some("To change app volumes, allow Lumora under System Settings > Privacy & Security > Screen & System Audio Recording."));
+    }
+    (true, None)
+}
+
+/// The id a phone sees for an app: a hash of its key salted once per run, so no exe path
+/// (often with the user's name in it) leaves Lumora.
+fn app_id(key: &str) -> String {
+    use std::hash::BuildHasher;
+    static SALT: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    format!("{:016x}", SALT.get_or_init(Default::default).hash_one(key))
+}
+
+fn pct(v: f32) -> u8 {
+    if v.is_finite() {
+        (v * 100.0).round().clamp(0.0, 100.0) as u8
+    } else {
+        0
+    }
+}
+
+/// What a volume widget shows: the default devices and the busiest apps that have a volume.
+fn audio_from(
+    snap: &crate::audio::Snapshot,
+    per_app: bool,
+    why: Option<&str>,
+    meters: bool,
+) -> Audio {
+    let peak = |p: f32| meters.then(|| pct(p));
+    let loudest = snap.apps.iter().map(|a| a.peak).fold(0.0f32, f32::max);
+    let device = |d: &crate::audio::Device, peak: Option<u8>| AudioDevice {
+        name: d.name.clone(),
+        level: pct(d.volume),
+        muted: d.muted,
+        peak,
+    };
+    let mut apps: Vec<&crate::audio::App> = if per_app {
+        snap.apps.iter().filter(|a| a.has_output).collect()
+    } else {
+        Vec::new()
+    };
+    // Busiest first: playing, then louder. Stable, so equal apps keep the snapshot's order.
+    apps.sort_by(|a, b| b.active.cmp(&a.active).then(b.peak.total_cmp(&a.peak)));
+    Audio {
+        output: snap.default_output().map(|d| device(d, peak(loudest))),
+        mic: snap.default_input().map(|d| device(d, None)),
+        apps: apps
+            .into_iter()
+            .take(Audio::MAX_APPS)
+            .map(|a| AudioApp {
+                id: app_id(&a.key),
+                name: a.name.clone(),
+                level: pct(a.volume),
+                muted: a.muted,
+                active: a.active,
+                peak: peak(a.peak),
+            })
+            .collect(),
+        per_app,
+        note: snap.error.clone().or(why.map(String::from)),
+    }
+    .clamped()
+}
+
+/// The audio commands for one change, decided without running anything. Device ids and app
+/// keys come from Lumora's own snapshot; the host only names a target and the app's opaque id.
+fn plan_volume(
+    set: &VolumeSet,
+    snap: &crate::audio::Snapshot,
+    per_app: bool,
+) -> Result<Vec<crate::audio::Command>, &'static str> {
+    use crate::audio::Command;
+    let level = match set.level {
+        Some(l) if l > 100 => return Err("That volume is out of range."),
+        l => l.map(|l| f32::from(l) / 100.0),
+    };
+    if level.is_none() && set.muted.is_none() {
+        return Err("Nothing to change.");
+    }
+    let mut out = Vec::new();
+    match set.target {
+        VolumeTarget::Output | VolumeTarget::Mic => {
+            let dev = if set.target == VolumeTarget::Output {
+                snap.default_output().ok_or("No speakers or headphones found.")?
+            } else {
+                snap.default_input().ok_or("No microphone found.")?
+            };
+            if set.app.is_some() {
+                return Err("Not available on this PC.");
+            }
+            if let Some(volume) = level {
+                out.push(Command::DeviceVolume { id: dev.id.clone(), volume });
+            }
+            if let Some(muted) = set.muted {
+                out.push(Command::DeviceMute { id: dev.id.clone(), muted });
+            }
+        }
+        VolumeTarget::App => {
+            if !per_app {
+                return Err("Per-app volume isn't available on this PC.");
+            }
+            let id = set.app.as_deref().unwrap_or_default();
+            let app = snap
+                .apps
+                .iter()
+                .find(|a| a.has_output && app_id(&a.key) == id)
+                .ok_or("That app isn't playing sound any more.")?;
+            if let Some(volume) = level {
+                out.push(Command::AppVolume { key: app.key.clone(), volume });
+            }
+            if let Some(muted) = set.muted {
+                out.push(Command::AppMute { key: app.key.clone(), muted });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The real `Deps::volume`. Not logged when it works: a drag sends several a second.
+fn run_volume(set: &VolumeSet) -> (bool, Option<String>) {
+    let planned = match crate::audio::latest() {
+        Some(snap) => plan_volume(set, &snap, per_app_state().0),
+        None => Err("Lumora has no sound data yet."),
+    };
+    match planned {
+        Ok(cmds) => {
+            for c in cmds {
+                crate::audio::send(c);
+            }
+            (true, None)
+        }
+        Err(m) => {
+            log(&format!("deck: volume {:?} -> refused", set.target));
+            (false, Some(m.to_string()))
+        }
     }
 }
 
@@ -1658,6 +1868,11 @@ mod tests {
             ),
         ];
         for (cmd, job) in cases {
+            if cfg!(target_os = "macos") && matches!(job, Job::Power(_)) {
+                // No power tiles on a Mac (password prompt per change).
+                assert!(plan(&cmd, caps, &scenes).is_err());
+                continue;
+            }
             assert_eq!(plan(&cmd, caps, &scenes), Ok(job));
         }
         for name in ["night", "Night ", "", &"x".repeat(41)] {
@@ -1680,7 +1895,12 @@ mod tests {
             cmds_for(none),
             ["scene", "brightness-up", "brightness-down", "next-effect"]
         );
-        assert_eq!(cmds_for(caps), LumoraCmd::NAMES);
+        let expected: Vec<&str> = LumoraCmd::NAMES
+            .iter()
+            .copied()
+            .filter(|n| !(cfg!(target_os = "macos") && n.starts_with("power-")))
+            .collect();
+        assert_eq!(cmds_for(caps), expected);
     }
 
     #[test]
@@ -2012,6 +2232,8 @@ mod tests {
                 })
             },
             live: Box::new(|_| None),
+            audio: Box::new(|_| None),
+            volume: Box::new(|_| (false, None)),
             changed: Box::new(|| {}),
         };
         let on = DeckSettings {
@@ -2088,6 +2310,9 @@ mod tests {
         done: Receiver<Vec<ToHost>>,
         /// Every call of `Deps::live`.
         fed: Arc<Mutex<Vec<bool>>>,
+        /// Every call of `Deps::audio`, and every change `Deps::volume` got.
+        heard: Arc<Mutex<Vec<bool>>>,
+        volumes: Arc<Mutex<Vec<VolumeSet>>>,
     }
 
     /// One fake host that writes `script` in a single write after its Hello, then
@@ -2121,6 +2346,8 @@ mod tests {
         let (entered_tx, entered) = channel();
         let ran = Arc::new(Mutex::new(Vec::new()));
         let fed = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let volumes = Arc::new(Mutex::new(Vec::new()));
         let deps = Deps {
             launch: Box::new(launch),
             run: {
@@ -2141,6 +2368,20 @@ mod tests {
                     on.then(Live::default)
                 })
             },
+            audio: {
+                let heard = heard.clone();
+                Box::new(move |on| {
+                    lock(&heard).push(on);
+                    on.then(Audio::default)
+                })
+            },
+            volume: {
+                let volumes = volumes.clone();
+                Box::new(move |set| {
+                    lock(&volumes).push(set.clone());
+                    (true, None)
+                })
+            },
             changed: Box::new(|| {}),
         };
         let on = DeckSettings {
@@ -2156,6 +2397,8 @@ mod tests {
             entered,
             done,
             fed,
+            heard,
+            volumes,
         }
     }
 
@@ -2272,6 +2515,111 @@ mod tests {
         assert_eq!(lives, 1, "{got:?}");
     }
 
+    /// The audio feed runs only while the host says a volume widget is in use, sends
+    /// unchanged state at most once a second, and volume changes reach `Deps::volume`.
+    #[test]
+    fn audio_feed_follows_the_hosts_flag() {
+        let status = |audio| {
+            line(&FromHost::Status {
+                status: HostStatus {
+                    devices: vec![lumora_deck::control::Device {
+                        id: "d_1".into(),
+                        name: "Phone".into(),
+                        paired_at: String::new(),
+                        last_seen: String::new(),
+                        online: true,
+                    }],
+                    audio,
+                    ..Default::default()
+                },
+            })
+        };
+        let set = VolumeSet { target: VolumeTarget::Mic, app: None, level: Some(20), muted: None };
+        let g = gated(status(true) + &line(&FromHost::Volume { req: 4, set: set.clone() }));
+        wait_for(|| lock(&g.heard).len() >= 4);
+        assert!(lock(&g.heard).iter().all(|on| *on));
+        wait_for(|| !lock(&g.volumes).is_empty());
+        assert_eq!(*lock(&g.volumes), [set]);
+        quit(&g.core);
+        let got = g.done.recv_timeout(Duration::from_secs(10)).unwrap();
+        let audios = got.iter().filter(|m| matches!(m, ToHost::Audio { .. })).count();
+        assert_eq!(audios, 1, "the same state is not resent within a second: {got:?}");
+        assert!(got.contains(&ToHost::Ran { req: 4, ok: true, message: None }));
+        wait_for(|| lock(&g.heard).last() == Some(&false));
+
+        // Without the flag nothing is gathered, while the live feed still runs.
+        let g = gated(status(false));
+        wait_for(|| lock(&g.fed).len() >= 2);
+        assert!(lock(&g.heard).is_empty());
+        quit(&g.core);
+    }
+
+    fn snap_with_apps() -> crate::audio::Snapshot {
+        use crate::audio::{App, Device, Snapshot};
+        let dev = |id: &str, default, volume, muted| Device { id: id.into(), name: id.to_uppercase(), is_default: default, volume, muted };
+        let app = |key: &str, active, peak, has_output| App { key: key.into(), name: key.into(), volume: 0.5, active, peak, has_output, ..Default::default() };
+        let mut apps = vec![app("idle", false, 0.0, true), app("quiet", true, 0.1, true), app("loud", true, 0.8, true), app("mic-only", true, 0.0, false)];
+        apps.extend((0..10).map(|i| app(&format!("extra{i}"), false, 0.0, true)));
+        Snapshot {
+            outputs: vec![dev("spk", true, 0.426, false), dev("hdmi", false, 1.0, false)],
+            inputs: vec![dev("mic", true, 1.5, true)],
+            apps,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn audio_state_for_phones() {
+        let snap = snap_with_apps();
+        let a = audio_from(&snap, true, None, true);
+        let out = a.output.clone().unwrap();
+        assert_eq!((out.name.as_str(), out.level, out.muted, out.peak), ("SPK", 43, false, Some(80)), "the default output; its meter follows the loudest app");
+        let mic = a.mic.clone().unwrap();
+        assert_eq!((mic.level, mic.muted, mic.peak), (100, true, None), "clamped; no mic meter");
+        let names: Vec<&str> = a.apps.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names[..3], ["loud", "quiet", "idle"], "playing and louder first");
+        assert_eq!(a.apps.len(), Audio::MAX_APPS);
+        assert!(!names.contains(&"mic-only"), "an app without output has no volume");
+        assert!(a.apps.iter().all(|x| lumora_deck::control::valid_app_id(&x.id) && x.id != app_id("other")));
+        assert_eq!(a.apps[0].id, app_id("loud"), "stable within a run");
+        let no_meters = audio_from(&snap, true, None, false);
+        assert!(no_meters.output.unwrap().peak.is_none() && no_meters.apps.iter().all(|x| x.peak.is_none()));
+        let off = audio_from(&snap, false, Some("Not here."), true);
+        assert!(off.apps.is_empty() && !off.per_app);
+        assert_eq!(off.note.as_deref(), Some("Not here."));
+        assert_eq!(audio_from(&crate::audio::Snapshot::default(), true, None, true), Audio { per_app: true, ..Audio::default() });
+    }
+
+    #[test]
+    fn volume_mapping() {
+        use crate::audio::Command;
+        let snap = snap_with_apps();
+        let set = |target, app: Option<String>, level, muted| VolumeSet { target, app, level, muted };
+        assert_eq!(
+            plan_volume(&set(VolumeTarget::Output, None, Some(40), Some(true)), &snap, true),
+            Ok(vec![Command::DeviceVolume { id: "spk".into(), volume: 0.4 }, Command::DeviceMute { id: "spk".into(), muted: true }]),
+            "the default output, never another device"
+        );
+        assert_eq!(plan_volume(&set(VolumeTarget::Mic, None, None, Some(false)), &snap, true), Ok(vec![Command::DeviceMute { id: "mic".into(), muted: false }]));
+        let loud = Some(app_id("loud"));
+        assert_eq!(plan_volume(&set(VolumeTarget::App, loud.clone(), Some(100), None), &snap, true), Ok(vec![Command::AppVolume { key: "loud".into(), volume: 1.0 }]));
+        assert_eq!(plan_volume(&set(VolumeTarget::App, loud.clone(), None, Some(true)), &snap, true), Ok(vec![Command::AppMute { key: "loud".into(), muted: true }]));
+        for (bad, per_app) in [
+            (set(VolumeTarget::App, loud.clone(), Some(10), None), false),
+            (set(VolumeTarget::App, Some(app_id("mic-only")), Some(10), None), true),
+            (set(VolumeTarget::App, Some("loud".into()), Some(10), None), true),
+            (set(VolumeTarget::App, None, Some(10), None), true),
+            (set(VolumeTarget::Output, None, Some(101), None), true),
+            (set(VolumeTarget::Output, None, None, None), true),
+            (set(VolumeTarget::Output, loud.clone(), Some(10), None), true),
+        ] {
+            assert!(plan_volume(&bad, &snap, per_app).is_err(), "{bad:?}");
+        }
+        let empty = crate::audio::Snapshot::default();
+        assert_eq!(plan_volume(&set(VolumeTarget::Output, None, Some(1), None), &empty, true), Err("No speakers or headphones found."));
+        assert_eq!(plan_volume(&set(VolumeTarget::Mic, None, Some(1), None), &empty, true), Err("No microphone found."));
+    }
+
     /// A UI message can't get ahead of Settings on a new connection.
     #[test]
     fn settings_go_first() {
@@ -2340,6 +2688,8 @@ mod tests {
                 })
             },
             live: Box::new(|_| None),
+            audio: Box::new(|_| None),
+            volume: Box::new(|_| (false, None)),
             changed: Box::new(|| {}),
         };
         (deps, fw, launches)

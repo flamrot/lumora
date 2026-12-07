@@ -1,6 +1,9 @@
 //! What this system supports, so the UI only shows controls that work.
 //! (Per-OS implementations live next to the Windows modules; the Linux and
-//! macOS ones are in platform/unix/.)
+//! macOS ones are in platform/unix/ and platform/macos/.)
+
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
@@ -27,6 +30,9 @@ pub struct Caps {
 pub fn caps() -> Caps {
     if cfg!(windows) {
         Caps { fans: true, power: true, audio_per_app: true, overlay: true, autostart: true, ram_lighting: true, game_profiles: true, clips: true, deck: true }
+    } else if cfg!(target_os = "macos") {
+        // No motherboard fan control or SMBus RAM on a Mac.
+        Caps { fans: false, power: true, audio_per_app: true, overlay: true, autostart: true, ram_lighting: false, game_profiles: true, clips: true, deck: true }
     } else {
         // Linux: sound, power, fans, games, clips; the overlay is MangoHud; RAM lighting is planned.
         let linux = cfg!(target_os = "linux");

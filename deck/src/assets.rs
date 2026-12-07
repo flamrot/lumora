@@ -17,6 +17,7 @@ static FILES: &[(&str, &[u8])] = files![
     "logic.js",
     "net.js",
     "photo.js",
+    "vol.js",
     "widgets.js",
     "styles.css",
     "manifest.webmanifest",

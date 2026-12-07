@@ -6,13 +6,15 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;
-#[cfg_attr(not(windows), path = "platform/unix/audio.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/audio.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/audio.rs")]
 mod audio;
 mod audio_types;
 #[cfg_attr(not(windows), path = "platform/unix/autostart.rs")]
 mod autostart;
 mod clip_files;
-#[cfg_attr(not(windows), path = "platform/unix/clips.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/clips.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/clips.rs")]
 mod clips;
 mod clips_types;
 mod config;
@@ -23,18 +25,22 @@ mod deck_unelevated;
 mod devices;
 mod effects;
 mod fan_types;
-#[cfg_attr(not(windows), path = "platform/unix/fans.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/fans.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/fans.rs")]
 mod fans;
-#[cfg_attr(not(windows), path = "platform/unix/gaming.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/gaming.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/gaming.rs")]
 mod gaming;
 mod icon_art;
 mod log;
-#[cfg_attr(not(windows), path = "platform/unix/overlay.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/overlay.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/overlay.rs")]
 mod overlay;
 mod overlay_types;
 #[cfg_attr(not(windows), path = "platform/unix/pawnio.rs")]
 mod pawnio;
-#[cfg_attr(not(windows), path = "platform/unix/power.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/power.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/power.rs")]
 mod power;
 mod platform;
 mod power_types;
@@ -42,9 +48,11 @@ mod profiles;
 mod sensors;
 mod shared;
 mod smbus;
-#[cfg_attr(not(windows), path = "platform/unix/toast.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/toast.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/toast.rs")]
 mod toast;
-#[cfg_attr(not(windows), path = "platform/unix/tray.rs")]
+#[cfg_attr(target_os = "macos", path = "platform/macos/tray.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/tray.rs")]
 mod tray;
 mod ui;
 mod worker;
@@ -166,7 +174,7 @@ fn main() -> anyhow::Result<()> {
                     "performance" => power::Mode::Performance,
                     _ => anyhow::bail!("usage: lumora --power [saver|balanced|performance]"),
                 };
-                anyhow::ensure!(power::set(mode), "Windows refused the power plan change");
+                anyhow::ensure!(power::set(mode), "the power mode didn't change");
             }
             let s = power::current();
             println!(
@@ -224,7 +232,7 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Some("--sensors") => {
             // Print a few sensor snapshots (CPU temp/clocks need admin).
             // Own session name, so it never touches the app's overlay session.
@@ -238,21 +246,24 @@ fn main() -> anyhow::Result<()> {
             // we get the mutex, no other --sensors is running, so a session of
             // that name is an orphan from a killed run and can be replaced.
             let session = format!("{}-cli", sensors::overlay_session());
-            let cli_lock = pawnio::wide(r"Local\Lumora.SensorsCli");
-            let m = unsafe {
-                windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, cli_lock.as_ptr())
-            };
-            anyhow::ensure!(
-                !m.is_null() && unsafe { windows_sys::Win32::Foundation::GetLastError() }
-                    != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS,
-                "another `lumora --sensors` is already running"
-            );
-            // Ctrl+C must not exit before the trace is dropped: ETW sessions
-            // outlive the process. The handler only signals; we clean up here.
-            unsafe {
-                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+            #[cfg(windows)]
+            {
+                let cli_lock = pawnio::wide(r"Local\Lumora.SensorsCli");
+                let m = unsafe {
+                    windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, cli_lock.as_ptr())
+                };
+                anyhow::ensure!(
+                    !m.is_null() && unsafe { windows_sys::Win32::Foundation::GetLastError() }
+                        != windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS,
+                    "another `lumora --sensors` is already running"
+                );
+                // Ctrl+C must not exit before the trace is dropped: ETW sessions
+                // outlive the process. The handler only signals; we clean up here.
+                unsafe {
+                    windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_ctrl), 1);
+                }
+                watch_for_session_end();
             }
-            watch_for_session_end();
             let cancelled = || CANCELLED.load(std::sync::atomic::Ordering::SeqCst);
             let mut s = sensors::Sampler::new(sensors::FpsMode::Trace { session: &session, stop_stale: true }, true);
             s.set_target_pid(target);
@@ -301,7 +312,7 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Some("--clip-test") => {
             // Record a few seconds of the screen and save them as a clip.
             let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);

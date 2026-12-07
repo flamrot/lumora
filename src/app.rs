@@ -205,8 +205,14 @@ impl LumoraApp {
                         TEXT,
                     );
                     let width = widgets::column_width(ui, 3);
+                    // macOS can't measure another app's FPS: show RAM there instead.
+                    let first = if cfg!(target_os = "macos") {
+                        ("RAM", snapshot.and_then(|s| s.ram_used_gb), "GB")
+                    } else {
+                        ("FPS", snapshot.and_then(|s| s.fps), "")
+                    };
                     for (label, value, unit) in [
-                        ("FPS", snapshot.and_then(|s| s.fps), ""),
+                        first,
                         ("CPU", snapshot.and_then(|s| s.cpu_temp), "°C"),
                         ("GPU", snapshot.and_then(|s| s.gpu_temp), "°C"),
                     ] {
@@ -365,7 +371,11 @@ impl LumoraApp {
         cfg: &mut Config,
         snapshot: Option<&Snapshot>,
     ) {
-        let outcome = step.show(ctx, |ui| match step {
+        // While the first scan runs, keep the lighting step; once it finds
+        // nothing, setup goes from Gear straight to Extras.
+        let has_lights = self.scanning || !self.devices.is_empty();
+        let step = if !has_lights && step == setup::Step::Look { setup::Step::Gear } else { step };
+        let outcome = step.show(ctx, has_lights, |ui| match step {
             setup::Step::Gear => {
                 let needs_attention = !self.warnings.is_empty()
                     || self
@@ -428,7 +438,7 @@ impl LumoraApp {
                 self.setup_step = None;
                 ui::restart_strips(ctx);
                 if matches!(outcome, setup::Outcome::Finish) {
-                    self.view = View::Lighting;
+                    self.view = if has_lights { View::Lighting } else { View::System };
                 }
                 let mut state = self.shared.lock();
                 if !state.config.setup_done {

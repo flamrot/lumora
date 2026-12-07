@@ -5,7 +5,7 @@ import { h, icon, say } from './dom.js';
 import * as L from './logic.js';
 import { S, P, net, saveLocal, render, toast, openCover, closeCover, focusTile, loadApps, appIcon, cachedIcon, letterEl, labelOf, pcName, forget } from './app.js';
 
-const TYPES = [['app', 'App', 'app'], ['url', 'Website', 'globe'], ['hotkey', 'Hotkey', 'key'], ['media', 'Media', 'play'], ['text', 'Text', 'text'], ['folder', 'Folder', 'folder'], ['system', 'Lock', 'lock'], ['photo', 'Photo mode', 'image'], ['lumora', 'Lumora', 'sun']];
+const TYPES = [['app', 'App', 'app'], ['url', 'Website', 'globe'], ['hotkey', 'Hotkey', 'key'], ['media', 'Media', 'play'], ['text', 'Text', 'text'], ['folder', 'Folder', 'folder'], ['system', 'Lock', 'lock'], ['photo', 'Photo mode', 'image'], ['lumora', 'Lumora', 'sun'], ['widget', 'Volume', 'vup']];
 const MEDIA = [['playpause', 'Play / pause'], ['next', 'Next'], ['prev', 'Previous'], ['mute', 'Mute'], ['volup', 'Volume up'], ['voldown', 'Volume down']];
 const SIZES = [['1x1', 'Small'], ['2x1', 'Wide'], ['1x2', 'Tall'], ['2x2', 'Large']];
 const MODS = ['ctrl', 'alt', 'shift', 'win'];
@@ -42,7 +42,7 @@ export function openEditor(b) {
     type: a?.type || 'app', size: b?.size || '1x1', icon: b?.icon || null,
     appId: a?.appId || '', url: a?.url || '', mods: hk.mods, key: hk.key,
     toggle: !!a?.toggle, onAir: !!a?.onAir, media: a?.key || 'playpause', text: a?.text || '',
-    lcmd: a?.cmd || '', lscene: a?.scene || '', children: a?.children || [], move: 0, rev: S.config.revision, folderId: S.folder, err: '', busy: false, appQuery: '',
+    lcmd: a?.cmd || '', lscene: a?.scene || '', vtarget: L.volTarget(a) || 'output', children: a?.children || [], move: 0, rev: S.config.revision, folderId: S.folder, err: '', busy: false, appQuery: '',
   };
   if (!S.apps) loadApps(false).then(() => { if (D && D.type === 'app') fillApps(); });
   const id = D.id || '__add';
@@ -200,6 +200,11 @@ function fields() {
     return out;
   }
   if (t === 'photo') return [h('p', { class: 'note', text: 'Shows the photos from your photo folder on your PC. Tap anywhere to come back to the deck.' })];
+  if (t === 'widget') {
+    return [h('label', { for: 'f-vol', text: 'Controls' }),
+      h('select', { id: 'f-vol', 'data-f': 'f-vol', onchange: e => { D.vtarget = e.target.value; } }, L.VOL_TARGETS.map(([v, n]) => h('option', { value: v, selected: D.vtarget === v, text: n }))),
+      h('p', { class: 'note', text: 'Small: tap to mute. Wide or Tall: a slider and a mute button. Large: a big slider with a level meter, or for Mixer the apps playing sound, each with its own slider.' })];
+  }
   return [h('p', { class: 'note', text: 'Locks your PC. To prevent accidents, you hold this tile for a moment to use it.' })];
 }
 
@@ -229,6 +234,7 @@ function sheet() {
         D.type = v;
         if (!D.label && v === 'system') D.label = 'Lock PC';
         if (!D.label && v === 'photo') D.label = 'Photo mode';
+        if (v === 'widget' && !D.id && D.size === '1x1') D.size = '2x1';
         if (v === 'lumora' && !D.lcmd) { D.lcmd = L.LUMORA.find(([c]) => S.lumora?.cmds.includes(c))?.[0] || ''; if (!D.label) { D.label = L.lumoraLabel(D.lcmd); D.labelAuto = true; } }
         D.err = '';
         redraw('type:' + v);
@@ -237,7 +243,7 @@ function sheet() {
       return c;
     })),
     fields(),
-    D.type !== 'app' ? iconPicker() : null,
+    D.type !== 'app' && D.type !== 'widget' ? iconPicker() : null,
     h('span', { class: 'lbl', id: 'szl', text: 'Size' }),
     h('div', { class: 'chips', role: 'group', 'aria-labelledby': 'szl' }, SIZES.map(([z, n]) => {
       const c = chip(D.size === z, () => { D.size = z; redraw('size:' + z); }, szIcon(z), n);
@@ -282,9 +288,10 @@ function build() {
   else if (t === 'folder') action = { type: 'folder', children: L.folderChildren(S.config, D.id || D.nid, P.deck) };
   else if (t === 'photo') action = { type: 'photo' };
   else if (t === 'lumora') action = { type: 'lumora', cmd: D.lcmd, ...(D.lcmd === 'scene' && { scene: D.lscene }) };
+  else if (t === 'widget') action = { type: 'widget', widget: 'volume', target: L.VOL_TARGETS.some(([v]) => v === D.vtarget) ? D.vtarget : 'output' };
   else action = { type: 'system', cmd: 'lock' };
   const b = { id: D.id || D.nid, label: L.clip24(D.label.trim()), size: D.size, action };
-  if (t !== 'app' && D.icon && ICONS[D.icon]) b.icon = D.icon;
+  if (t !== 'app' && t !== 'widget' && D.icon && ICONS[D.icon]) b.icon = D.icon;
   return b;
 }
 

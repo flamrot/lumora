@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -43,8 +42,6 @@ impl Flow {
 
 static TX: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
 static LATEST: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
-/// The UI is showing audio: keep snapshots fresh.
-static WATCHING: AtomicBool = AtomicBool::new(false);
 /// Called (on the audio thread) after the mic hotkey toggled the mic.
 static ON_MIC_TOGGLED: OnceLock<fn(bool, bool)> = OnceLock::new();
 
@@ -70,7 +67,7 @@ pub fn spawn() {
                 }
             };
             loop {
-                let watching = WATCHING.load(Ordering::Relaxed);
+                let watching = watched();
                 let wait = if watching { Duration::from_millis(150) } else { Duration::from_secs(1) };
                 let first = match rx.recv_timeout(wait) {
                     Ok(c) => Some(c),
@@ -82,7 +79,7 @@ pub fn spawn() {
                         crate::log::line(&format!("audio: command failed: {e:#}"));
                     }
                 }
-                if WATCHING.load(Ordering::Relaxed) {
+                if watched() {
                     let snap = audio.snapshot();
                     *LATEST.lock().unwrap() = Some(Arc::new(snap));
                 }
@@ -102,7 +99,7 @@ pub fn send(cmd: Command) {
 
 /// Keep snapshots fresh while the UI shows audio (cheap otherwise).
 pub fn watch(on: bool) {
-    WATCHING.store(on, Ordering::Relaxed);
+    watch_tab(on);
 }
 
 pub fn latest() -> Option<Arc<Snapshot>> {

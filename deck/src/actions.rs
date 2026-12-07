@@ -23,7 +23,7 @@ pub fn run_action(action: &Action, adapter: &dyn Adapter, catalog: &dyn Catalog,
         Action::Text { text } => adapter.type_text(text),
         Action::System { cmd } if cmd == "lock" => adapter.lock(),
         Action::System { .. } => Err(unknown()),
-        Action::Folder { .. } | Action::Photo => Err(ActionError::failed("This button opens on the phone, not the PC.")),
+        Action::Folder { .. } | Action::Photo | Action::Widget { .. } => Err(ActionError::failed("This button opens on the phone, not the PC.")),
         Action::Lumora { cmd } => lumora(cmd.clone()),
     }
 }

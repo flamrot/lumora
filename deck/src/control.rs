@@ -117,6 +117,117 @@ impl Live {
     }
 }
 
+/// Sound state for the deck's volume widgets: the default output and mic, and
+/// the apps playing sound. Display data only, like `Live`; the host also uses
+/// it to refuse a volume change for a device or app that is not there. Sent
+/// about 8 times a second, only while an online phone's config has a volume widget.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Audio {
+    pub output: Option<AudioDevice>,
+    pub mic: Option<AudioDevice>,
+    /// Busiest first, at most `MAX_APPS`. Empty when per-app volume can't be used.
+    pub apps: Vec<AudioApp>,
+    /// Per-app volume works on this PC now.
+    pub per_app: bool,
+    /// Why sound or per-app volume can't be used, as one sentence (no sound server, a permission).
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AudioDevice {
+    pub name: String,
+    /// Percent, 0..=100.
+    pub level: u8,
+    pub muted: bool,
+    /// Output level for a meter, percent of full scale (linear); None where the PC can't measure it.
+    pub peak: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AudioApp {
+    /// Opaque: a salted hash of the app's key, so no exe path (with the user's name in it) reaches a phone.
+    pub id: String,
+    pub name: String,
+    pub level: u8,
+    pub muted: bool,
+    /// Playing sound right now.
+    pub active: bool,
+    pub peak: Option<u8>,
+}
+
+impl Audio {
+    pub const MAX_APPS: usize = 8;
+    pub const MAX_NAME: usize = 40;
+    pub const MAX_NOTE: usize = 160;
+
+    /// Forces every field into its documented range, like `Live::clamped`.
+    pub fn clamped(mut self) -> Self {
+        let cut = |s: &mut String, max: usize| {
+            if let Some((i, _)) = s.char_indices().nth(max) {
+                s.truncate(i);
+            }
+            s.retain(|c| !c.is_control());
+        };
+        let dev = |d: Option<AudioDevice>| {
+            d.map(|mut d| {
+                cut(&mut d.name, Self::MAX_NAME);
+                d.level = d.level.min(100);
+                d.peak = d.peak.map(|p| p.min(100));
+                d
+            })
+        };
+        self.output = dev(self.output);
+        self.mic = dev(self.mic);
+        self.apps.retain(|a| valid_app_id(&a.id));
+        self.apps.truncate(Self::MAX_APPS);
+        for a in &mut self.apps {
+            cut(&mut a.name, Self::MAX_NAME);
+            a.level = a.level.min(100);
+            a.peak = a.peak.map(|p| p.min(100));
+        }
+        if let Some(n) = &mut self.note {
+            cut(n, Self::MAX_NOTE);
+        }
+        self.note = self.note.filter(|n| !n.is_empty());
+        self
+    }
+}
+
+/// The shape of `AudioApp::id`: 16 lower-case hex digits.
+pub fn valid_app_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Which sound a volume change is for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeTarget {
+    /// The default output device.
+    Output,
+    /// The default input device.
+    Mic,
+    /// One app, by `AudioApp::id`.
+    App,
+}
+
+/// A volume widget change, checked by the host against the pressed tile and
+/// the latest `Audio` before it is sent. Bounded values only: a level of
+/// 0..=100 and/or a mute state, never a device id or a path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VolumeSet {
+    pub target: VolumeTarget,
+    /// `AudioApp::id`, for `VolumeTarget::App` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+}
+
 /// Proves knowledge of the control key without sending it: lower-case hex of
 /// HMAC-SHA256(key, "lumora-deck " + role), role `"host"` or `"app"`. Each side
 /// proves itself first, so whoever answers on the port learns nothing useful and
@@ -158,6 +269,8 @@ pub enum ToHost {
     Lumora { cmds: Vec<String>, scenes: Vec<String> },
     /// Readings and Lumora state, about once a second while a device is online.
     Live { live: Live },
+    /// Sound state for volume widgets, about 8 times a second while `HostStatus::audio` is true.
+    Audio { audio: Audio },
     OpenPairing,
     ClosePairing,
     Revoke { id: String },
@@ -174,6 +287,8 @@ pub enum FromHost {
     Status { status: HostStatus },
     /// Ask the app to run one Lumora feature. The app answers with `ToHost::Ran`.
     Run { req: u64, cmd: LumoraCmd },
+    /// Change a volume or mute. The app answers with `ToHost::Ran`.
+    Volume { req: u64, set: VolumeSet },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -187,6 +302,9 @@ pub struct HostStatus {
     pub hint: Option<String>,
     pub pairing: Option<Pairing>,
     pub devices: Vec<Device>,
+    /// A device is online and the config has a volume widget: the app should send `Audio`.
+    #[serde(default)]
+    pub audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,6 +352,44 @@ mod tests {
         assert_eq!(json["live"]["micMuted"], true);
         // Missing fields take their defaults: an older app and a newer host still talk.
         assert_eq!(serde_json::from_str::<ToHost>(r#"{"t":"live","live":{}}"#).unwrap(), ToHost::Live { live: Live::default() });
+    }
+
+    #[test]
+    fn audio_wire_form_and_clamping() {
+        let app = |id: &str| AudioApp { id: id.into(), name: "x".repeat(50), level: 200, peak: Some(250), ..AudioApp::default() };
+        let mut apps: Vec<AudioApp> = (0..10).map(|i| app(&format!("{i:016x}"))).collect();
+        apps.insert(0, app("../../etc/passwd"));
+        let a = Audio {
+            output: Some(AudioDevice { name: "Speakers\u{7}".into(), level: 150, muted: true, peak: Some(101) }),
+            apps,
+            note: Some("n".repeat(200)),
+            ..Audio::default()
+        }
+        .clamped();
+        let out = a.output.clone().unwrap();
+        assert_eq!((out.name.as_str(), out.level, out.peak), ("Speakers", 100, Some(100)));
+        assert_eq!(a.apps.len(), Audio::MAX_APPS, "bad ids dropped, list capped");
+        assert!(a.apps.iter().all(|x| x.level == 100 && x.peak == Some(100) && x.name.chars().count() == 40));
+        assert_eq!(a.note.as_ref().unwrap().len(), 160);
+        let json = serde_json::to_value(ToHost::Audio { audio: a }).unwrap();
+        assert_eq!(json["t"], "audio");
+        assert_eq!(json["audio"]["perApp"], false);
+        assert_eq!(json["audio"]["apps"][0]["id"], "0000000000000000");
+        assert_eq!(serde_json::from_str::<ToHost>(r#"{"t":"audio","audio":{}}"#).unwrap(), ToHost::Audio { audio: Audio::default() });
+    }
+
+    #[test]
+    fn volume_set_wire_form_is_bounded() {
+        let s: FromHost = serde_json::from_str(r#"{"t":"volume","req":2,"set":{"target":"app","app":"00000000000000ff","level":40}}"#).unwrap();
+        assert_eq!(s, FromHost::Volume { req: 2, set: VolumeSet { target: VolumeTarget::App, app: Some("00000000000000ff".into()), level: Some(40), muted: None } });
+        let m = FromHost::Volume { req: 1, set: VolumeSet { target: VolumeTarget::Mic, app: None, level: None, muted: Some(true) } };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"t":"volume","req":1,"set":{"target":"mic","muted":true}}"#);
+        for bad in [r#""target":"device""#, r#""target":"output","level":300"#, r#""target":"output","level":-1"#, r#""target":"output","level":4.5"#, r#""target":"output","muted":"yes""#] {
+            assert!(serde_json::from_str::<FromHost>(&format!(r#"{{"t":"volume","req":1,"set":{{{bad}}}}}"#)).is_err(), "{bad}");
+        }
+        assert!(valid_app_id("0123456789abcdef") && !valid_app_id("0123456789ABCDEF") && !valid_app_id("abc"));
+        // An older host's status still parses: audio defaults to off.
+        assert!(!serde_json::from_str::<HostStatus>(r#"{"state":"running","url":null,"reason":null,"hint":null,"pairing":null,"devices":[]}"#).unwrap().audio);
     }
 
     #[test]

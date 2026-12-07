@@ -30,7 +30,9 @@ Experimental backends follow the published protocols but haven't been confirmed 
 
 ## Platforms
 
-Windows 10/11 is the main target. Lumora also builds for Linux (including SteamOS) and macOS, where USB lighting, sensors and start at login work; tabs whose backends aren't ported yet (power, fans, overlay, clips, per-app audio, games) are hidden. Those builds are compile-checked in CI but not yet tested on real machines.
+Windows 10/11 is the main target. Lumora also builds for Linux (including SteamOS) and macOS.
+
+macOS (13 or later; per-app audio needs 14.2): a menu bar app with USB lighting, CPU/GPU/RAM sensors and temperatures, the overlay and notices, clips through ScreenCaptureKit and VideoToolbox, per-app volume, mute and output through Core Audio process taps, game profiles, Low Power / High Power Mode, the Deck, and start at login. Not on a Mac: game FPS, per-app microphones, fan control and RAM lighting. Changing the power mode asks for an administrator password, so it never switches by itself while gaming. macOS asks once each for Screen Recording (clips), System Audio Recording (per-app audio), Microphone (mic in clips) and Accessibility (Deck hotkeys).
 
 ## Build
 
@@ -39,6 +41,10 @@ Windows needs the MSVC toolchain (pinned in `rust-toolchain.toml`) and Visual St
 ```powershell
 cargo build --release
 ```
+
+macOS: `scripts/macos-app.sh` builds `target/release/Lumora.app` (Rust from rustup or Homebrew; no Xcode project needed).
+
+Linux: `scripts/linux-portable.sh` builds `target/linux-portable/lumora-linux-x86_64.tar.gz` inside Debian 11 (needs Docker). That binary runs on any distro with glibc 2.31 or newer, Bazzite and SteamOS included. A plain `cargo build` on a new distro gives a binary that only runs on distros at least as new.
 
 GitHub Actions builds Windows, Linux and macOS on every push (`.github/workflows/build.yml`).
 
