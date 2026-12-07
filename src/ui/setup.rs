@@ -19,11 +19,21 @@ pub enum Step {
 }
 
 impl Step {
-    const ALL: [Self; 3] = [Self::Gear, Self::Look, Self::Extras];
+    /// The steps to walk through: no lighting gear means nothing to pick a
+    /// look for, so that step is left out.
+    fn steps(has_lights: bool) -> &'static [Self] {
+        if has_lights {
+            &[Self::Gear, Self::Look, Self::Extras]
+        } else {
+            &[Self::Gear, Self::Extras]
+        }
+    }
 
-    pub fn show(self, ctx: &egui::Context, content: impl FnOnce(&mut Ui)) -> Outcome {
+    pub fn show(self, ctx: &egui::Context, has_lights: bool, content: impl FnOnce(&mut Ui)) -> Outcome {
         let mut outcome = Outcome::Stay;
-        let index = self as usize;
+        let all = Self::steps(has_lights);
+        // A Look step left over from before the lights went away shows as Gear.
+        let index = all.iter().position(|s| *s == self).unwrap_or(0);
         egui::TopBottomPanel::bottom("setup_navigation")
             .frame(panel(SURFACE, Margin::symmetric(24, 12)))
             .show(ctx, |ui| {
@@ -48,7 +58,7 @@ impl Step {
                             .add(selectable_button(label, true).min_size(vec2(112.0, 36.0)))
                             .clicked()
                         {
-                            outcome = Self::ALL
+                            outcome = all
                                 .get(index + 1)
                                 .copied()
                                 .map_or(Outcome::Finish, Outcome::Go);
@@ -58,7 +68,7 @@ impl Step {
                                 .add(Button::new("Back").min_size(vec2(68.0, 36.0)))
                                 .clicked()
                         {
-                            outcome = Outcome::Go(Self::ALL[index - 1]);
+                            outcome = Outcome::Go(all[index - 1]);
                         }
                     });
                 });
@@ -82,8 +92,13 @@ impl Step {
                         ui.set_width((ui.available_width() - gutter).max(0.0));
                         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                         ui.horizontal(|ui| {
-                            let width = widgets::column_width(ui, Self::ALL.len());
-                            for (i, name) in ["GEAR", "LOOK", "EXTRAS"].into_iter().enumerate() {
+                            let width = widgets::column_width(ui, all.len());
+                            for (i, step) in all.iter().enumerate() {
+                                let name = match step {
+                                    Self::Gear => "GEAR",
+                                    Self::Look => "LOOK",
+                                    Self::Extras => "EXTRAS",
+                                };
                                 let rect = ui.allocate_space(vec2(width, 36.0)).1;
                                 let fill = if i == index { desk::SELECTED } else { SURFACE };
                                 desk::plate(ui.painter(), rect, fill, Stroke::NONE);
@@ -99,7 +114,7 @@ impl Step {
                         ui.add_space(10.0);
                         desk::section_strip(ui, title, |ui| {
                             ui.label(
-                                desk::numeric(format!("{} / {}", index + 1, Self::ALL.len()), 13.0)
+                                desk::numeric(format!("{} / {}", index + 1, all.len()), 13.0)
                                     .color(MUTED),
                             );
                         });

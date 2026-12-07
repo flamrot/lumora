@@ -20,7 +20,7 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Absolute path of a tool in System32.
-fn system_tool(name: &str) -> PathBuf {
+pub(crate) fn system_tool(name: &str) -> PathBuf {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 260];
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -28,7 +28,7 @@ fn system_tool(name: &str) -> PathBuf {
     PathBuf::from(dir).join(name)
 }
 
-fn hidden(tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+pub fn hidden(tool: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new(system_tool(tool)).args(args).creation_flags(CREATE_NO_WINDOW).output()
 }
 
@@ -194,28 +194,36 @@ fn install_copy() -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Copy `src` over `dst`. If `dst` is in use (Lumora still running from
-/// it), ask that copy to quit cleanly and retry for a few seconds.
+/// Install `src` as `dst` without ever leaving a truncated `dst` (the
+/// elevated logon task runs it): copy to .new, move the old exe aside (allowed
+/// even while it runs), move .new into place. A running installed copy is
+/// then asked to quit so the new one can start.
 fn replace_file(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
-    match std::fs::copy(src, dst) {
-        Ok(_) => return Ok(()),
-        // 32 = ERROR_SHARING_VIOLATION: the installed exe is running. Any
-        // other failure (disk full, blocked by security software) is
-        // reported as is, without touching the running Lumora.
-        Err(e) if e.raw_os_error() != Some(32) => return Err(e.into()),
-        Err(_) => {}
+    let new = dst.with_extension("exe.new");
+    let old = dst.with_extension("exe.old");
+    std::fs::copy(src, &new)?;
+    // 32 = ERROR_SHARING_VIOLATION: the installed exe is running.
+    let running = std::fs::OpenOptions::new().write(true).open(dst).err().and_then(|e| e.raw_os_error()) == Some(32);
+    // Not running: one atomic replace (MoveFileEx REPLACE_EXISTING), no moment without an exe.
+    if !running && std::fs::rename(&new, dst).is_ok() {
+        return Ok(());
     }
-    crate::tray::ask_running_to_quit(10);
-    let mut last = None;
-    for _ in 0..30 {
-        match std::fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
-            Err(e) => last = Some(e),
+    // Fails if an earlier .old is still running; the rename below then reports it.
+    let _ = std::fs::remove_file(&old);
+    if dst.exists() {
+        if let Err(e) = std::fs::rename(dst, &old) {
+            let _ = std::fs::remove_file(&new);
+            return Err(anyhow::Error::from(e).context("the installed copy is in use (quit Lumora from the tray and try again)"));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Err(last.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("copy failed")))
-        .context("the installed copy is still in use (quit Lumora from the tray and try again)")
+    if let Err(e) = std::fs::rename(&new, dst) {
+        let _ = std::fs::rename(&old, dst);
+        return Err(e.into());
+    }
+    if running {
+        crate::tray::ask_running_to_quit(10);
+    }
+    Ok(())
 }
 
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -288,29 +296,42 @@ pub fn run_task_now() -> Result<()> {
 
 /// Run this exe with `args` via the "runas" verb and wait for it.
 fn run_self_elevated(args: &[&str]) -> Result<u32> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    let exe = std::env::current_exe()?;
+    // Every argument quoted (none of ours contain quotes).
+    let params = args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
+    run_elevated(&exe, &params, windows_sys::Win32::System::Threading::INFINITE).map_err(|_| anyhow::anyhow!("administrator permission was not granted"))
+}
+
+/// Run `file params` via the "runas" verb (one UAC prompt), hidden, and wait up to `wait_ms`.
+/// Ok(exit code), or Err(Win32 error) when it did not start (1223 = the user cancelled) or
+/// did not finish in time (258 = WAIT_TIMEOUT; the process is left running).
+pub(crate) fn run_elevated(file: &std::path::Path, params: &str, wait_ms: u32) -> std::result::Result<u32, u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let exe = w(&std::env::current_exe()?.display().to_string());
-    // Every argument quoted (none of ours contain quotes).
-    let params = w(&args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" "));
+    let file = w(&file.display().to_string());
+    let params = w(params);
     let verb = w("runas");
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
         info.lpVerb = verb.as_ptr();
-        info.lpFile = exe.as_ptr();
+        info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();
         info.nShow = 0; // SW_HIDE
         if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
-            bail!("administrator permission was not granted");
+            return Err(GetLastError());
         }
-        WaitForSingleObject(info.hProcess, INFINITE);
+        if WaitForSingleObject(info.hProcess, wait_ms) == WAIT_TIMEOUT {
+            CloseHandle(info.hProcess);
+            return Err(WAIT_TIMEOUT);
+        }
         let mut code = 1u32;
-        GetExitCodeProcess(info.hProcess, &mut code);
+        let got = GetExitCodeProcess(info.hProcess, &mut code) != 0;
+        let err = GetLastError();
         CloseHandle(info.hProcess);
-        Ok(code)
+        if got { Ok(code) } else { Err(err) }
     }
 }

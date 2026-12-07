@@ -1,14 +1,25 @@
 //! System sensors for the performance overlay. The overlay thread owns a
 //! `Sampler` and calls `sample()` about twice a second while it's visible.
 
-#[cfg_attr(not(windows), path = "unix/cpu.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/cpu.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "unix/cpu.rs")]
 mod cpu;
 #[cfg_attr(not(windows), path = "unix/fps_etw.rs")]
 mod fps_etw;
-#[cfg_attr(not(windows), path = "unix/gpu_adlx.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/gpu.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "unix/gpu_adlx.rs")]
 mod gpu_adlx;
+#[cfg(target_os = "macos")]
+#[path = "macos/iokit.rs"]
+pub mod iokit;
 pub mod live;
 pub mod superio;
+
+/// Current GPU temperature (Linux; for fan curves).
+#[cfg(not(windows))]
+pub fn gpu_temperature() -> Option<f32> {
+    gpu_adlx::temperature()
+}
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -42,6 +53,7 @@ pub fn stop_overlay_trace() {
     fps_etw::forbid_new_sessions();
     fps_etw::stop_session(&overlay_session());
     fps_etw::stop_session(&fps_session("Scorebug"));
+    fps_etw::stop_session(&fps_session("Deck"));
 }
 
 /// FPS low/high are computed over this window.
@@ -106,10 +118,25 @@ fn memory() -> Option<(f32, f32)> {
     Some((gb(total - avail), gb(total)))
 }
 
-/// macOS: not yet (Linux/macOS support: planned).
+/// (used, total) RAM in GB. Used is Activity Monitor's "Memory Used":
+/// app memory (anonymous minus purgeable) + wired + compressed.
 #[cfg(target_os = "macos")]
 fn memory() -> Option<(f32, f32)> {
-    None
+    let mut total: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let ok = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut total as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) == 0
+            && libc::host_statistics64(iokit::host(), libc::HOST_VM_INFO64, (&mut vm as *mut libc::vm_statistics64).cast(), &mut count) == 0
+    };
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if !ok || page <= 0 {
+        return None;
+    }
+    let pages = (vm.internal_page_count as u64).saturating_sub(vm.purgeable_count as u64) + vm.wire_count as u64 + vm.compressor_page_count as u64;
+    let gb = |b: u64| b as f32 / (1024.0 * 1024.0 * 1024.0);
+    Some((gb(pages * page as u64), gb(total)))
 }
 
 pub struct Sampler {
@@ -149,7 +176,7 @@ impl Sampler {
                 None
             }
         };
-        let superio = if !with_fans {
+        let superio = if !with_fans || cfg!(not(windows)) {
             None
         } else {
             match superio::SuperIo::open() {
@@ -171,6 +198,16 @@ impl Sampler {
             },
         };
         Self { cpu, gpu, etw, superio, warnings, fps_history: VecDeque::new(), fps_key: None, target_pid: None }
+    }
+
+    #[cfg(windows)]
+    fn read_fans(&self) -> Vec<superio::Fan> {
+        self.superio.as_ref().map(|s| s.fans()).unwrap_or_default()
+    }
+
+    #[cfg(not(windows))]
+    fn read_fans(&self) -> Vec<superio::Fan> {
+        crate::fans::read_fans()
     }
 
     /// Measure FPS for a specific process (e.g. from the CLI, where the
@@ -244,7 +281,7 @@ impl Sampler {
             ram_used_gb: mem.map(|m| m.0),
             ram_total_gb: mem.map(|m| m.1),
             fans: if with_fans {
-                self.superio.as_ref().map(|s| s.fans()).unwrap_or_default()
+                self.read_fans()
             } else {
                 Vec::new()
             },

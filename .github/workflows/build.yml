@@ -22,24 +22,16 @@ jobs:
 
   linux:
     runs-on: ubuntu-latest
-    env:
-      # rust-toolchain.toml pins the Windows MSVC toolchain for the dev PC.
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
-      - name: System libraries for the window (X11/Wayland, OpenGL)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libgl1-mesa-dev libx11-dev libwayland-dev
-      - name: Build (release)
-        run: cargo build --release --locked
+      # Built in Debian 11 (glibc 2.31) so the binary runs on older and
+      # immutable distros too (SteamOS, Bazzite), not only on the newest.
+      - name: Build (release, portable)
+        run: scripts/linux-portable.sh
       - uses: actions/upload-artifact@v4
         with:
           name: lumora-linux
-          path: |
-            target/release/lumora
-            target/release/lumora-cli
+          path: target/linux-portable/lumora-linux-x86_64.tar.gz
 
   macos:
     runs-on: macos-latest
@@ -47,11 +39,12 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
-      - name: Build (release)
-        run: cargo build --release --locked
+      - name: Build Lumora.app (release)
+        run: scripts/macos-app.sh
+      # Zipped with ditto so the bundle keeps its permissions and signature.
+      - name: Zip the app
+        run: ditto -c -k --keepParent target/release/Lumora.app target/release/Lumora-macos.zip
       - uses: actions/upload-artifact@v4
         with:
           name: lumora-macos
-          path: |
-            target/release/lumora
-            target/release/lumora-cli
+          path: target/release/Lumora-macos.zip

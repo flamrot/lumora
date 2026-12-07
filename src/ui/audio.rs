@@ -47,9 +47,13 @@ impl AudioPanel {
             audio_status(ui, "Loading audio…", MUTED);
             return;
         };
-        if snapshot.error.is_some() {
-            audio_status(ui, "Windows audio is unavailable.", ERROR);
-            return;
+        if let Some(error) = &snapshot.error {
+            if snapshot.outputs.is_empty() && snapshot.inputs.is_empty() {
+                audio_status(ui, "Audio is unavailable.", ERROR);
+                return;
+            }
+            // Devices still work (e.g. macOS hasn't allowed per-app audio yet).
+            ui.label(RichText::new(error).small().color(ERROR));
         }
 
         let (now, pointer_down, pointer_released) = ui.input(|i| {
@@ -312,7 +316,8 @@ fn routes(ui: &mut Ui, app: &App, snapshot: &Snapshot) {
         app.output.as_deref(),
         &snapshot.outputs,
     );
-    if app.uses_mic {
+    // macOS can't choose a mic per app.
+    if app.uses_mic && !cfg!(target_os = "macos") {
         route_picker(
             ui,
             app,
@@ -333,7 +338,7 @@ fn route_picker(
     devices: &[Device],
 ) {
     let (name, full_name) = match selected {
-        None => ("Default", "Windows default"),
+        None => ("Default", "System default"),
         Some(id) => devices
             .iter()
             .find(|device| device.id == id)
@@ -380,7 +385,7 @@ fn route_picker(
     if can_route {
         response.on_hover_text(full_name);
     } else {
-        response.on_disabled_hover_text("Windows manages this app’s output.");
+        response.on_disabled_hover_text("The system manages this app’s output.");
     }
     if picked != selected {
         audio::send(Command::AppDevice {

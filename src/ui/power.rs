@@ -38,7 +38,7 @@ impl PowerPanel {
             ui.set_min_width(ui.available_width());
             if self.change_failed {
                 ui.label(
-                    RichText::new("Windows couldn't switch plans.")
+                    RichText::new("Couldn't switch the power mode.")
                         .small()
                         .color(ERROR),
                 );
@@ -59,7 +59,7 @@ impl PowerPanel {
                 let (status, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                 let plan = if self.state.plan_name.is_empty() {
-                    "Windows plan unavailable".to_owned()
+                    "Power mode unavailable".to_owned()
                 } else {
                     format!("Using plan: {}", self.state.plan_name)
                 };
@@ -69,7 +69,8 @@ impl PowerPanel {
                 response.on_hover_text(plan);
             }
 
-            if gaming_toggle(ui, gaming) {
+            // macOS asks for a password on every change, so it never switches by itself.
+            if !cfg!(target_os = "macos") && gaming_toggle(ui, gaming) {
                 let mut shared = shared.lock();
                 shared.update(|cfg| cfg.performance_while_gaming = !gaming);
                 shared.save_now();

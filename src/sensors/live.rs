@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-#[derive(Default)]
 pub struct LiveSensors {
     latest: Arc<Mutex<Snapshot>>,
     worker: Option<(Arc<Sampling>, JoinHandle<()>)>,
+    /// FPS trace session name: each instance needs its own.
+    session: &'static str,
 }
 
 struct Sampling {
@@ -19,7 +20,11 @@ struct Sampling {
 
 impl LiveSensors {
     pub fn new() -> Self {
-        Self::default()
+        Self::named("Scorebug")
+    }
+
+    pub fn named(session: &'static str) -> Self {
+        Self { latest: Default::default(), worker: None, session }
     }
 
     pub fn start(&mut self, with_fps: bool, with_fans: bool) {
@@ -39,7 +44,7 @@ impl LiveSensors {
             with_fps: AtomicBool::new(with_fps),
             with_fans: AtomicBool::new(with_fans),
         });
-        let (options, latest) = (sampling.clone(), self.latest.clone());
+        let (options, latest, session) = (sampling.clone(), self.latest.clone(), self.session);
         let spawned = thread::Builder::new()
             .name("live-sensors".into())
             .spawn(move || {
@@ -54,7 +59,7 @@ impl LiveSensors {
                         None
                     };
                     if pid.is_some() && trace.is_none() {
-                        trace = Some(fps_etw::EtwFps::start(&fps_session("Scorebug"), true).ok());
+                        trace = Some(fps_etw::EtwFps::start(&fps_session(session), true).ok());
                     } else if pid.is_none() {
                         trace = None;
                     }

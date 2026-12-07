@@ -747,7 +747,11 @@ fn replay_card(ui: &mut Ui, cfg: &mut ClipsConfig, status: &Status) {
         });
         if !status.hotkeys_ok {
             ui.label(
-                RichText::new("Another app may be using the clip hotkeys.")
+                RichText::new(if cfg!(windows) {
+                    "Another app may be using the clip hotkeys."
+                } else {
+                    "Global hotkeys aren't available here yet; use the buttons."
+                })
                     .small()
                     .color(MUTED),
             );
@@ -880,14 +884,24 @@ fn quality_card(ui: &mut Ui, cfg: &mut ClipsConfig, folder: &Path, audio: Option
 }
 
 fn audio_rows(ui: &mut Ui, cfg: &mut ClipsConfig, audio: Option<&Snapshot>, locked: bool) {
+    // Linux records the output device's whole mix; it can't pick one app.
+    let per_app = cfg!(any(windows, target_os = "macos"));
+    if !per_app {
+        cfg.sound = SoundSource::All;
+    }
     ui.horizontal(|ui| {
         let label = label_column(ui, "Sound");
         ui.add_enabled_ui(cfg.game_audio && !locked, |ui| {
-            sound_picker(ui, &mut cfg.sound, audio).labelled_by(label.id);
+            if per_app {
+                sound_picker(ui, &mut cfg.sound, audio).labelled_by(label.id);
+            } else {
+                ui.label("All PC sound").labelled_by(label.id);
+            }
         });
         ui.checkbox(&mut cfg.game_audio, "On").labelled_by(label.id);
     });
-    if cfg.sound == SoundSource::All {
+    // macOS records the whole system mix, whatever the output device.
+    if cfg.sound == SoundSource::All && !cfg!(target_os = "macos") {
         ui.horizontal(|ui| {
             let label = label_column(ui, "Output");
             ui.add_enabled_ui(cfg.game_audio && !locked, |ui| {

@@ -381,11 +381,21 @@ pub fn run(opts: AudioOptions, start: Instant, stop: Arc<AtomicBool>, type_out: 
     };
     *type_out.lock().unwrap_or_else(|p| p.into_inner()) = Some(blob);
 
-    let open = |t: Option<Target>, what: &str| -> Option<Source> {
+    // Last error per source (sound, mic): retries every 2 s log only changes.
+    let mut last_err: [Option<String>; 2] = [None, None];
+    let mut open = |t: Option<Target>, what: &str| -> Option<Source> {
+        let last = &mut last_err[usize::from(what == "microphone")];
         match Source::open(&t?) {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                *last = None;
+                Some(s)
+            }
             Err(e) => {
-                crate::log::line(&format!("clips: {what} capture failed: {e:#}"));
+                let msg = format!("clips: {what} capture failed: {e:#}");
+                if last.as_ref() != Some(&msg) {
+                    crate::log::line(&msg);
+                    *last = Some(msg);
+                }
                 None
             }
         }

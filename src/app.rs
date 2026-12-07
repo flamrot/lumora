@@ -20,6 +20,31 @@ use std::time::{Duration, Instant};
 /// the UI design.
 pub static SHOT_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// Set once the window exists, so every quit path (tray, takeover, sign-out)
+/// can save settings.
+static SHARED: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
+
+/// The one quit sequence, for every exit path: fans first (a fan stuck at a
+/// fixed speed is the real risk), then everything else, settings last.
+/// Returns false if a fan couldn't be handed back to the BIOS.
+pub fn shutdown_all(clips_timeout: Duration) -> bool {
+    let fans_ok = crate::fans::shutdown();
+    crate::power::shutdown();
+    crate::clips::shutdown(clips_timeout);
+    worker::shutdown(Duration::from_secs(3));
+    crate::deck_sup::shutdown();
+    crate::devices::lamparray::release_all();
+    crate::devices::smbus_boards::release_all();
+    // ETW sessions outlive their process: the overlay thread drops its trace,
+    // then the session is stopped by name as a backstop.
+    crate::overlay::shutdown();
+    crate::sensors::stop_overlay_trace();
+    if let Some(s) = SHARED.get() {
+        s.lock().save_now();
+    }
+    fans_ok
+}
+
 #[derive(Default)]
 struct Shots {
     index: usize,
@@ -40,6 +65,7 @@ enum View {
     Audio,
     Games,
     Clips,
+    Deck,
     Overlay,
     Settings,
 }
@@ -71,6 +97,7 @@ pub struct LumoraApp {
     audio: audio::AudioPanel,
     games: games::GamesPanel,
     clips: crate::ui::clips::ClipsPanel,
+    deck: crate::ui::deck::DeckPanel,
 }
 
 impl LumoraApp {
@@ -89,12 +116,14 @@ impl LumoraApp {
         let epoch = Instant::now();
         let (tx, rx) = worker::spawn(config.clone(), epoch);
         let shared = Handle::new(config, tx);
+        let _ = SHARED.set(shared.clone());
         let window = Window::from_cc(cc);
 
         tray::listen_for_other_instances(window, cc.egui_ctx.clone());
         if let Err(e) = tray::create(shared.clone(), window, cc.egui_ctx.clone()) {
             eprintln!("tray icon unavailable: {e:#}");
         }
+        crate::deck_sup::spawn(shared.clone(), cc.egui_ctx.clone());
 
         Self {
             shared,
@@ -121,6 +150,7 @@ impl LumoraApp {
             audio: audio::AudioPanel::default(),
             games: games::GamesPanel::default(),
             clips: crate::ui::clips::ClipsPanel::default(),
+            deck: crate::ui::deck::DeckPanel::default(),
         }
     }
 
@@ -175,8 +205,14 @@ impl LumoraApp {
                         TEXT,
                     );
                     let width = widgets::column_width(ui, 3);
+                    // macOS can't measure another app's FPS: show RAM there instead.
+                    let first = if cfg!(target_os = "macos") {
+                        ("RAM", snapshot.and_then(|s| s.ram_used_gb), "GB")
+                    } else {
+                        ("FPS", snapshot.and_then(|s| s.fps), "")
+                    };
                     for (label, value, unit) in [
-                        ("FPS", snapshot.and_then(|s| s.fps), ""),
+                        first,
                         ("CPU", snapshot.and_then(|s| s.cpu_temp), "°C"),
                         ("GPU", snapshot.and_then(|s| s.gpu_temp), "°C"),
                     ] {
@@ -185,37 +221,41 @@ impl LumoraApp {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let width = widgets::column_width(ui, 7).min(81.0);
                     let caps = crate::platform::caps();
-                    for (view, label) in [
+                    // Tabs whose backend this system doesn't have yet are hidden.
+                    let tabs: Vec<(View, &str)> = [
                         (View::Lighting, "LIGHTING"),
                         (View::System, "SYSTEM"),
                         (View::Audio, "AUDIO"),
                         (View::Games, "GAMES"),
                         (View::Clips, "CLIPS"),
+                        (View::Deck, "DECK"),
                         (View::Overlay, "OVERLAY"),
-                    ] {
-                        // Tabs whose backend this system doesn't have yet are hidden.
-                        let available = match view {
-                            View::Audio => caps.audio_per_app,
-                            View::Overlay => caps.overlay,
-                            View::Games => caps.game_profiles,
-                            View::Clips => caps.clips,
-                            _ => true,
-                        };
-                        if available {
-                            self.nav_button(ui, view, label, width);
-                        }
+                        (View::Settings, "SETTINGS"),
+                    ]
+                    .into_iter()
+                    .filter(|(view, _)| match view {
+                        View::Audio => caps.audio_per_app,
+                        View::Overlay => caps.overlay,
+                        View::Games => caps.game_profiles,
+                        View::Clips => caps.clips,
+                        View::Deck => caps.deck,
+                        _ => true,
+                    })
+                    .collect();
+                    // Each tab is as wide as its own label, and the text shrinks before a label is cut.
+                    let text = |font: f32| tabs.iter().map(|(_, l)| widgets::segment_text_width(ui, l, font)).sum::<f32>();
+                    let (font, extra) = widgets::fit_tabs(text, tabs.len(), ui.spacing().item_spacing.x, ui.available_width());
+                    for (view, label) in tabs {
+                        let width = widgets::segment_text_width(ui, label, font) + extra;
+                        self.nav_button(ui, view, label, width, font);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.nav_button(ui, View::Settings, "SETTINGS", width);
-                    });
                 });
             });
     }
 
-    fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str, width: f32) {
-        if widgets::segment(ui, vec2(width, 36.0), label, self.view == view).clicked()
+    fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str, width: f32, font: f32) {
+        if widgets::segment_sized(ui, vec2(width, 36.0), label, self.view == view, font).clicked()
             && self.view != view
         {
             self.system.finish_fan_name(ui.ctx(), &self.shared);
@@ -331,7 +371,11 @@ impl LumoraApp {
         cfg: &mut Config,
         snapshot: Option<&Snapshot>,
     ) {
-        let outcome = step.show(ctx, |ui| match step {
+        // While the first scan runs, keep the lighting step; once it finds
+        // nothing, setup goes from Gear straight to Extras.
+        let has_lights = self.scanning || !self.devices.is_empty();
+        let step = if !has_lights && step == setup::Step::Look { setup::Step::Gear } else { step };
+        let outcome = step.show(ctx, has_lights, |ui| match step {
             setup::Step::Gear => {
                 let needs_attention = !self.warnings.is_empty()
                     || self
@@ -394,7 +438,7 @@ impl LumoraApp {
                 self.setup_step = None;
                 ui::restart_strips(ctx);
                 if matches!(outcome, setup::Outcome::Finish) {
-                    self.view = View::Lighting;
+                    self.view = if has_lights { View::Lighting } else { View::System };
                 }
                 let mut state = self.shared.lock();
                 if !state.config.setup_done {
@@ -934,6 +978,7 @@ impl eframe::App for LumoraApp {
                             View::Audio => "audio",
                             View::Games => "games",
                             View::Clips => "clips",
+                            View::Deck => "deck",
                             View::Overlay => "overlay",
                             View::Settings => "settings",
                         })
@@ -967,6 +1012,10 @@ impl eframe::App for LumoraApp {
                                 }
                                 View::Clips => {
                                     self.clips.show(ui, &cfg, &self.shared);
+                                    return;
+                                }
+                                View::Deck => {
+                                    self.deck.show(ui, &cfg, &self.shared);
                                     return;
                                 }
                                 View::Lighting => {}
@@ -1056,12 +1105,13 @@ impl eframe::App for LumoraApp {
 impl LumoraApp {
     /// Screenshot mode: show each view, wait for live data, save a PNG.
     fn take_shots(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
-        const VIEWS: [(View, &str); 7] = [
+        const VIEWS: [(View, &str); 8] = [
             (View::Lighting, "lighting"),
             (View::System, "system"),
             (View::Audio, "audio"),
             (View::Games, "games"),
             (View::Clips, "clips"),
+            (View::Deck, "deck"),
             (View::Overlay, "overlay"),
             (View::Settings, "settings"),
         ];

@@ -63,7 +63,7 @@ enum Cmd {
 struct Manager {
     cfg: Mutex<ClipsConfig>,
     status: Mutex<Status>,
-    session: Mutex<Option<(Sender<Cmd>, std::thread::JoinHandle<()>, ClipsConfig)>>,
+    session: Mutex<Option<(Sender<Cmd>, std::thread::JoinHandle<bool>, ClipsConfig)>>,
     /// Keep a session running for a manual recording even when replay is off.
     force: AtomicBool,
     wake: Mutex<Option<Sender<()>>>,
@@ -115,6 +115,7 @@ fn replay_root() -> PathBuf {
 /// Apply settings (called whenever the config changes). Starts the watcher
 /// and hotkeys the first time.
 pub fn apply(cfg: &ClipsConfig) {
+    let cfg = &cfg.clamped();
     let m = mgr();
     *lock(&m.cfg) = cfg.clone();
     audio::GAME_ON.store(cfg.game_audio, Ordering::SeqCst);
@@ -204,6 +205,8 @@ fn watch(rx: Receiver<()>) {
     let mut game: Option<String> = None;
     let mut session_game: Option<String> = None;
     let mut last_game_seen = Instant::now();
+    // Last failed start: no retry until the settings change or 30 s pass.
+    let mut failed: Option<(Instant, ClipsConfig)> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(1500)) {
             Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -239,9 +242,17 @@ fn watch(rx: Receiver<()>) {
         }
         let finished = session.as_ref().is_some_and(|(_, h, _)| h.is_finished());
         if finished {
-            *session = None;
+            if let Some((_, h, c)) = session.take() {
+                failed = (!h.join().unwrap_or(false)).then(|| (Instant::now(), c));
+            }
             m.force.store(false, Ordering::SeqCst);
         }
+        // New settings: forget the failure (and its message) and try again.
+        if failed.as_ref().is_some_and(|(_, c)| *c != cfg) {
+            failed = None;
+            set_status(|s| s.error = None);
+        }
+        let backoff = failed.as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(30));
         let recording = status().recording_since.is_some();
         // A recording started with replay off has ended: let the session go.
         if session.is_some() && !recording {
@@ -258,7 +269,7 @@ fn watch(rx: Receiver<()>) {
                 drop(session);
                 stop_session(Duration::from_secs(10));
             }
-            None if want && !finished => {
+            None if want && !finished && (!backoff || m.force.load(Ordering::SeqCst)) => {
                 let (tx, crx) = channel();
                 let force_record = m.force.load(Ordering::SeqCst);
                 let c = cfg.clone();
@@ -336,19 +347,19 @@ fn clip_path(cfg: &ClipsConfig, game: &str) -> PathBuf {
     }
 }
 
-fn session_thread(cfg: ClipsConfig, rx: Receiver<Cmd>, record_now: bool) {
+/// Returns false if the session failed.
+fn session_thread(cfg: ClipsConfig, rx: Receiver<Cmd>, record_now: bool) -> bool {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     }
-    set_status(|s| {
-        s.starting = true;
-        s.error = None;
-    });
+    // The old error stays visible until a session actually runs.
+    set_status(|s| s.starting = true);
     let r = run_session(&cfg, &rx, record_now);
     if let Err(e) = &r {
         crate::log::line(&format!("clips: {e:#}"));
     }
+    let ok = r.is_ok();
     set_status(|s| {
         s.running = false;
         s.starting = false;
@@ -362,6 +373,7 @@ fn session_thread(cfg: ClipsConfig, rx: Receiver<Cmd>, record_now: bool) {
     unsafe {
         let _ = MFShutdown();
     }
+    ok
 }
 
 fn short_error(e: &anyhow::Error) -> String {
@@ -642,9 +654,8 @@ fn run_session(cfg: &ClipsConfig, rx: &Receiver<Cmd>, record_now: bool) -> Resul
         }
     }
     set_status(|s| s.saving = 0);
-    if let Ok(r) = Arc::try_unwrap(ring).map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())) {
-        r.close();
-    }
+    // Ring's Drop removes the folder once the last save releases it.
+    drop(ring);
     result
 }
 

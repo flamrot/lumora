@@ -105,22 +105,21 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
     section_heading(ui, "Stats");
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        stat_row(
-            ui,
-            "FPS",
-            &mut overlay.show_fps,
-            &mut [("Low/high", &mut overlay.fps_range)],
-        );
-        stat_row(
-            ui,
-            "CPU",
-            &mut overlay.show_cpu,
-            &mut [
-                ("Usage", &mut overlay.cpu_usage),
-                ("Temp", &mut overlay.cpu_temp),
-                ("Clock", &mut overlay.cpu_clock),
-            ],
-        );
+        // macOS has no game FPS and no CPU clock reading on Apple silicon.
+        let mac = cfg!(target_os = "macos");
+        if !mac {
+            stat_row(
+                ui,
+                "FPS",
+                &mut overlay.show_fps,
+                &mut [("Low/high", &mut overlay.fps_range)],
+            );
+        }
+        let mut cpu_details = vec![("Usage", &mut overlay.cpu_usage), ("Temp", &mut overlay.cpu_temp)];
+        if !mac {
+            cpu_details.push(("Clock", &mut overlay.cpu_clock));
+        }
+        stat_row(ui, "CPU", &mut overlay.show_cpu, &mut cpu_details);
         stat_row(
             ui,
             "GPU",

@@ -1,8 +1,6 @@
 //! The saved clips: listing, length (read from the MP4 header), Windows'
 //! own thumbnails, play, show in folder and delete (to the Recycle Bin).
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +8,8 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ};
 use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY};
+
+use crate::clip_files::{mp4_seconds, parse_name, strip_staging_tag, STAGING_TAG};
 
 #[derive(Clone, Debug)]
 pub struct Clip {
@@ -37,33 +37,7 @@ pub fn list(dir: &Path) -> Vec<Clip> {
         if !meta.is_file() {
             continue;
         }
-        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-        // "Game 2026-11-30 21-04-55" -> "Game"
-        // A " (2)" suffix marks a second clip saved in the same second.
-        // A clip restored from the Recycle Bin keeps the " (deleting 1a2b3c4d)"
-        // tag it was recycled under: show and group it without the tag.
-        let mut name = name;
-        while strip_staging_tag(&name) != name {
-            name = strip_staging_tag(&name).to_string();
-        }
-        let base = match name.rsplit_once(" (") {
-            Some((b, n)) if n.ends_with(')') && n[..n.len() - 1].chars().all(|c| c.is_ascii_digit()) => b,
-            _ => name.as_str(),
-        };
-        // Only names Lumora gave ("Game 2026-11-30 21-04-55") tell the game.
-        let mut parts = base.rsplitn(3, ' ');
-        let (time, date, rest) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next());
-        // Exactly what the recorder writes: YYYY-MM-DD and HH-MM-SS.
-        let stamp = |s: &str, widths: [usize; 3]| {
-            let f: Vec<&str> = s.split('-').collect();
-            f.len() == 3 && f.iter().zip(widths).all(|(x, w)| x.len() == w && x.chars().all(|c| c.is_ascii_digit()))
-        };
-        // Files Lumora didn't name get no game (an empty key, shown as
-        // "Other files"), so they never mix with a real game's clips.
-        let game = match rest {
-            Some(g) if stamp(date, [4, 2, 2]) && stamp(time, [2, 2, 2]) => g.to_string(),
-            _ => String::new(),
-        };
+        let (name, game) = parse_name(path.file_stem().and_then(|s| s.to_str()).unwrap_or_default());
         let info = file_info(&path);
         out.push(Clip {
             seconds: mp4_seconds(&path),
@@ -110,58 +84,6 @@ pub fn local_date(time: SystemTime) -> Option<(u16, u16, u16)> {
         }
         Some((local.wYear, local.wMonth, local.wDay))
     }
-}
-
-/// Length from the MP4's movie header (moov/mvhd).
-fn mp4_seconds(path: &Path) -> Option<f64> {
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let mut pos = 0u64;
-    while pos + 8 <= len {
-        f.seek(SeekFrom::Start(pos)).ok()?;
-        let mut h = [0u8; 16];
-        f.read_exact(&mut h[..8]).ok()?;
-        let mut size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
-        let kind = [h[4], h[5], h[6], h[7]];
-        let mut header = 8;
-        if size == 1 {
-            f.read_exact(&mut h[8..16]).ok()?;
-            size = u64::from_be_bytes(h[8..16].try_into().ok()?);
-            header = 16;
-        } else if size == 0 {
-            size = len - pos;
-        }
-        if size < header || size > len - pos {
-            return None;
-        }
-        if &kind == b"moov" {
-            // Find mvhd inside.
-            let mut p = pos + header;
-            while p + 8 <= pos + size {
-                f.seek(SeekFrom::Start(p)).ok()?;
-                let mut b = [0u8; 8];
-                f.read_exact(&mut b).ok()?;
-                let s = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
-                if &b[4..8] == b"mvhd" {
-                    let mut v = [0u8; 32];
-                    f.read_exact(&mut v).ok()?;
-                    let (scale, dur) = if v[0] == 1 {
-                        (u32::from_be_bytes(v[20..24].try_into().ok()?) as f64, u64::from_be_bytes(v[24..32].try_into().ok()?) as f64)
-                    } else {
-                        (u32::from_be_bytes(v[12..16].try_into().ok()?) as f64, u32::from_be_bytes(v[16..20].try_into().ok()?) as f64)
-                    };
-                    return (scale > 0.0).then(|| dur / scale);
-                }
-                if s < 8 || s > pos + size - p {
-                    return None;
-                }
-                p += s;
-            }
-            return None;
-        }
-        pos += size;
-    }
-    None
 }
 
 /// Windows' thumbnail for a video, as RGBA pixels (width, height, data).
@@ -444,20 +366,6 @@ unsafe fn rename_handle(h: windows_sys::Win32::Foundation::HANDLE, to: &Path) ->
     (*ri).FileNameLength = (name.len() * 2) as u32;
     std::ptr::copy_nonoverlapping(name.as_ptr(), std::ptr::addr_of_mut!((*ri).FileName) as *mut u16, name.len());
     SetFileInformationByHandle(h, FileRenameInfo, buf.as_ptr().cast(), bytes as u32) != 0
-}
-
-const STAGING_TAG: &str = " (deleting ";
-
-/// "Game 2026-12-01 06-10-00 (deleting 1a2b3c4d)" -> "Game 2026-12-01 06-10-00"
-pub fn strip_staging_tag(name: &str) -> &str {
-    match name.rsplit_once(STAGING_TAG) {
-        Some((base, tag))
-            if (tag.len() == 9 || tag.len() == 33) && tag.ends_with(')') && tag[..tag.len() - 1].chars().all(|c| c.is_ascii_hexdigit()) =>
-        {
-            base
-        }
-        _ => name,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

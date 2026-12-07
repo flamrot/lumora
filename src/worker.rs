@@ -340,6 +340,7 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                     // remove a device on purpose).
                     w.failed.clear();
                     w.reconnect_delay = RECONNECT_MIN;
+                    crate::devices::patriot_viper::forget_identity();
                     w.scan(false);
                 }
             }

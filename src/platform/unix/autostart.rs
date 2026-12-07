@@ -42,6 +42,31 @@ pub fn any_enabled() -> bool {
 
 pub fn migrate_legacy() {}
 
+/// Linux: Wayland taskbars ignore the window's own icon and look up a
+/// `<app_id>.desktop` file instead, so install one (and its icon) for "lumora".
+/// Rewritten only when it changed, e.g. after the exe moved.
+#[cfg(target_os = "linux")]
+pub fn register_app() {
+    let (Some(data), Ok(exe)) = (dirs::data_dir(), std::env::current_exe()) else { return };
+    let icon = data.join("icons/hicolor/256x256/apps/lumora.png");
+    if !icon.exists() {
+        let _ = std::fs::create_dir_all(icon.parent().unwrap_or(&data));
+        if let Some(img) = image::RgbaImage::from_raw(256, 256, crate::icon_art::icon_rgba(256)) {
+            let _ = img.save(&icon);
+        }
+    }
+    let quoted = format!("\"{}\"", exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Lumora\nComment=Lighting, overlay, fans, audio and power\n\
+         Exec={quoted}\nIcon=lumora\nStartupWMClass=lumora\nTerminal=false\nCategories=Utility;Settings;\n"
+    );
+    let entry = data.join("applications/lumora.desktop");
+    if std::fs::read_to_string(&entry).ok().as_deref() != Some(text.as_str()) {
+        let _ = std::fs::create_dir_all(entry.parent().unwrap_or(&data));
+        let _ = std::fs::write(&entry, text);
+    }
+}
+
 pub fn apply_elevated(_enable: bool, _sid: &str) -> Result<()> {
     bail!("not used on this system")
 }

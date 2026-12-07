@@ -62,6 +62,37 @@ impl Snapshot {
     }
 }
 
+/// Who wants fresh snapshots, one bit each, so the Audio tab closing never
+/// stops the deck's updates (or the other way round).
+static WATCHERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const TAB: u8 = 1;
+const DECK: u8 = 2;
+
+fn set_watcher(bit: u8, on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if on {
+        WATCHERS.fetch_or(bit, Relaxed);
+    } else {
+        WATCHERS.fetch_and(!bit, Relaxed);
+    }
+}
+
+/// The audio thread keeps snapshots fresh while this is true.
+pub(crate) fn watched() -> bool {
+    WATCHERS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// The Audio tab (and `lumora --audio`) is showing audio.
+pub(crate) fn watch_tab(on: bool) {
+    set_watcher(TAB, on);
+}
+
+/// A deck phone shows a volume widget.
+pub fn watch_deck(on: bool) {
+    set_watcher(DECK, on);
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Command {
     DeviceVolume { id: String, volume: f32 },
     DeviceMute { id: String, muted: bool },
