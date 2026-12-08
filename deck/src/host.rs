@@ -56,6 +56,10 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Listen {
     pub host_header: String,
     pub origin: String,
+    /// The PC's mDNS name with the port ("mypc.local:7777"), if it has a
+    /// usable one. Its address follows the PC to a new IP, and the phone's
+    /// pairing (kept per address) with it.
+    pub name_host: Option<String>,
     ip: Ipv4Addr,
     port: u16,
     prefix: u8,
@@ -66,6 +70,11 @@ pub(crate) struct Listen {
 }
 
 impl Listen {
+    /// The Host header names this listener: its IP or its .local name.
+    pub fn host_ok(&self, host: &str) -> bool {
+        host == self.host_header || self.name_host.as_deref() == Some(host)
+    }
+
     /// Loopback, or inside the bound interface's IPv4 subnet.
     pub fn peer_allowed(&self, peer: IpAddr) -> bool {
         let peer = match peer {
@@ -247,6 +256,9 @@ struct Wake {
 
 /// Everything the threads share.
 pub(crate) struct Shared {
+    /// Random per host run: /probe answers it, so a phone can tell that the
+    /// .local name leads to the same PC as the address it came from.
+    pub instance: String,
     pub log: fn(&str),
     pub deps: HostDeps,
     pub store: Store,
@@ -427,7 +439,8 @@ impl Shared {
         let port = listener.local_addr()?.port();
         let host_header = format!("{ip}:{port}");
         let generation = self.generation.load(Ordering::SeqCst);
-        let l = Arc::new(Listen { origin: format!("http://{host_header}"), host_header, ip, port, prefix, iface, generation, stop: AtomicBool::new(false) });
+        let name_host = local_name().map(|n| format!("{n}:{port}"));
+        let l = Arc::new(Listen { origin: format!("http://{host_header}"), host_header, name_host, ip, port, prefix, iface, generation, stop: AtomicBool::new(false) });
         let (shared, l2) = (self.clone(), l.clone());
         let accept = thread::Builder::new().name("deck-accept".into()).spawn(move || accept_loop(shared, listener, l2))?;
         (self.log)(&format!("serving {}", l.origin));
@@ -662,6 +675,35 @@ fn fake_live_feed(shared: Arc<Shared>) {
 }
 
 /// Only AddrInUse means another app has the port; right after wake the address may simply not be there yet.
+/// The PC's mDNS name ("mypc.local"), as macOS, Windows and avahi announce
+/// it. Only a plain DNS label is used. Whether a phone can reach it is for
+/// the phone to find out (/probe); this only names it.
+fn local_name() -> Option<String> {
+    if cfg!(test) {
+        return Some("lumora-test.local".into());
+    }
+    let raw = if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        String::from_utf8(out.stdout).ok()?
+    } else if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()?
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?
+    };
+    mdns_label(&raw).map(|l| format!("{l}.local"))
+}
+
+/// The first label of a host name, lower case, if it is a valid DNS label.
+fn mdns_label(raw: &str) -> Option<String> {
+    let label = raw.trim().split('.').next()?.to_ascii_lowercase();
+    let ok = (1..=63).contains(&label.len())
+        && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label != "localhost";
+    ok.then_some(label)
+}
+
 fn bind_failure(e: &std::io::Error, ip: Ipv4Addr, port: u16) -> (String, Option<String>) {
     if e.kind() == ErrorKind::AddrInUse {
         (format!("Port {port} is in use by another app."), Some("Pick another port in the Deck tab, or close the other app.".into()))
@@ -742,6 +784,7 @@ impl Host {
         };
         let (jobs, jobs_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
+            instance: crate::store::random_hex(8).map_err(|e| format!("Deck could not start: {e}"))?,
             log: opts.log,
             deps,
             store,
@@ -1503,8 +1546,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mdns_names_are_plain_labels() {
+        assert_eq!(mdns_label("Gaming-PC\n").as_deref(), Some("gaming-pc"));
+        assert_eq!(mdns_label("bazzite.lan").as_deref(), Some("bazzite"));
+        for bad in ["", "-pc", "pc-", "my pc", "pc_1", "localhost", "zoë"] {
+            assert_eq!(mdns_label(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn peer_check_never_treats_prefix_0_as_everyone() {
-        let l = |ip: [u8; 4], prefix| Listen { host_header: String::new(), origin: String::new(), ip: ip.into(), port: 1, prefix, iface: String::new(), generation: 0, stop: AtomicBool::new(false) };
+        let l = |ip: [u8; 4], prefix| Listen { host_header: String::new(), origin: String::new(), name_host: None, ip: ip.into(), port: 1, prefix, iface: String::new(), generation: 0, stop: AtomicBool::new(false) };
         let lan = l([192, 168, 1, 20], 24);
         assert!(lan.peer_allowed("192.168.1.99".parse().unwrap()));
         assert!(lan.peer_allowed("127.0.0.1".parse().unwrap()) && lan.peer_allowed("::1".parse().unwrap()));

@@ -368,6 +368,19 @@ export function fitMode(w, h, slotW, slotH) {
 export const isPortrait = p => !!p && p.h > p.w;
 export const shouldPair = (screenLandscape, a, b) => screenLandscape && isPortrait(a) && isPortrait(b);
 
+// ---- the PC's .local name ----
+// The phone keeps its pairing per address, and the PC's IP can change; its
+// .local name follows it. A page opened by IP moves to the name when both
+// /probe answers carry the same id (the name leads to this same PC).
+// Returns the URL to move to, or null to stay.
+export function nameTarget(hostname, here, there) {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return null; // already on a name
+  const name = here?.name;
+  if (typeof name !== 'string' || !/^[a-z0-9-]{1,63}\.local:\d{1,5}$/.test(name)) return null;
+  if (typeof here.id !== 'string' || !here.id || there?.id !== here.id) return null;
+  return `http://${name}/`;
+}
+
 // ---- per-device settings in localStorage ----
 
 export function normLocal(v) {

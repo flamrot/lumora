@@ -436,6 +436,17 @@ test('mixer strips stay put while their apps play; free places go to the busiest
   assert.equal(L.stripCount(9999), 5);
 });
 
+test('a page opened by IP moves to the .local name only when it leads to the same PC', () => {
+  const here = { id: 'a1b2c3d4e5f60718', name: 'gaming-pc.local:7777' };
+  assert.equal(L.nameTarget('192.168.1.20', here, { id: here.id }), 'http://gaming-pc.local:7777/');
+  assert.equal(L.nameTarget('192.168.1.20', here, { id: 'other' }), null, 'another PC with that name');
+  assert.equal(L.nameTarget('192.168.1.20', here, null), null, 'name not reachable');
+  assert.equal(L.nameTarget('gaming-pc.local', here, { id: here.id }), null, 'already on the name');
+  assert.equal(L.nameTarget('192.168.1.20', { id: here.id, name: null }, { id: here.id }), null, 'PC has no name');
+  assert.equal(L.nameTarget('192.168.1.20', { id: here.id, name: 'evil.example:80' }, { id: here.id }), null, 'only .local names');
+  assert.equal(L.nameTarget('192.168.1.20', { id: '', name: here.name }, { id: '' }), null);
+});
+
 test('volume status says why a widget cannot be used', () => {
   const audio = { output: { name: 'Speakers', level: 40, muted: false }, mic: null, apps: [], perApp: false, note: '' };
   assert.equal(L.volStatus('output', audio, true).dev.name, 'Speakers');

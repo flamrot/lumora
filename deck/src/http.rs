@@ -12,7 +12,9 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const CSP: &str = "default-src 'self'; img-src 'self' blob:; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'";
+// connect-src also allows .local: the page opened by IP checks the PC's
+// .local name (/probe) before moving there.
+pub const CSP: &str = "default-src 'self'; img-src 'self' blob:; connect-src 'self' http://*.local:*; style-src 'self'; script-src 'self'; frame-ancestors 'none'";
 const MAX_HEAD: usize = 8 * 1024;
 /// From accept, however slowly the bytes arrive.
 const HEAD_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(10) };
@@ -146,9 +148,9 @@ pub(crate) fn serve(shared: &Arc<Shared>, listen: &Arc<Listen>, mut s: TcpStream
     if ["Host", "Origin", "Authorization", "Upgrade", "Sec-WebSocket-Key"].iter().any(|h| req.all(h).count() > 1) {
         return plain(&mut s, 400, head_only);
     }
-    if req.get("Host") != Some(listen.host_header.as_str()) {
+    let Some(host) = req.get("Host").filter(|h| listen.host_ok(h)) else {
         return plain(&mut s, 421, head_only);
-    }
+    };
     if req.method != "GET" && !head_only {
         return respond(&mut s, 405, "text/plain; charset=utf-8", b"Method Not Allowed", &[("Allow", "GET, HEAD")], false);
     }
@@ -160,7 +162,8 @@ pub(crate) fn serve(shared: &Arc<Shared>, listen: &Arc<Listen>, mut s: TcpStream
         if req.target != "/ws" {
             return plain(&mut s, 404, head_only);
         }
-        if req.get("Origin") != Some(listen.origin.as_str()) {
+        // Same origin as the address the page was loaded from (IP or .local name).
+        if req.get("Origin").and_then(|o| o.strip_prefix("http://")) != Some(host) {
             return plain(&mut s, 403, head_only);
         }
         let upgrade_token = req.get("Connection").is_some_and(|c| c.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
@@ -184,6 +187,14 @@ pub(crate) fn serve(shared: &Arc<Shared>, listen: &Arc<Listen>, mut s: TcpStream
 
     // The query string is dropped here, so ?token= can never authenticate anything.
     let path = req.target.split('?').next().unwrap_or("");
+    if path == "/probe" {
+        // Which PC this is (a random id per run) and its .local name. The page
+        // opened by IP reads it from both addresses; the same id means the name
+        // leads here. Readable from the IP page only.
+        let body = serde_json::json!({ "id": shared.instance, "name": listen.name_host }).to_string();
+        let extra = [("Cache-Control", "no-store"), ("Access-Control-Allow-Origin", listen.origin.as_str())];
+        return respond(&mut s, 200, "application/json", body.as_bytes(), &extra, head_only);
+    }
     if path.starts_with("/icons/") || path.starts_with("/photos/") {
         let token = req.get("Authorization").and_then(|a| a.strip_prefix("Bearer "));
         let token_ok = token.is_some_and(|t| (20..=200).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
@@ -232,6 +243,28 @@ mod tests {
         assert_eq!(connect_with(&ctx, &format!("http://localhost:{}", ctx.port)).err(), Some(403));
         let r = raw(ctx.port, "GET /ws HTTP/1.1\r\nHost: evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
         assert!(r.starts_with("HTTP/1.1 421"), "{r}");
+    }
+
+    #[test]
+    fn the_local_name_works_like_the_address() {
+        let ctx = setup();
+        let (name, ip) = (format!("lumora-test.local:{}", ctx.port), format!("127.0.0.1:{}", ctx.port));
+        assert_eq!(get(&ctx, "/", &[("Host", &name)]).status, 200);
+        assert_eq!(get(&ctx, "/", &[("Host", &format!("other.local:{}", ctx.port))]).status, 421);
+        // /probe gives the same id on both addresses, readable from the IP page.
+        let (a, b) = (get(&ctx, "/probe", &[]), get(&ctx, "/probe", &[("Host", &name)]));
+        let (ja, jb): (serde_json::Value, serde_json::Value) = (serde_json::from_str(&a.body).unwrap(), serde_json::from_str(&b.body).unwrap());
+        assert!(ja["id"].as_str().is_some_and(|id| id.len() == 16) && ja["id"] == jb["id"], "{ja} {jb}");
+        assert_eq!(ja["name"].as_str(), Some(name.as_str()));
+        assert_eq!(b.header("access-control-allow-origin"), Some(format!("http://{ip}")));
+        // The WebSocket origin must be the address the request came to.
+        let ws = |host: &str, origin: &str| raw(ctx.port, &format!("GET /ws HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"));
+        let r = ws(&name, &name);
+        assert!(r.starts_with("HTTP/1.1 101"), "{r}");
+        let r = ws(&name, &ip);
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        let r = ws(&ip, &name);
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
     }
 
     #[test]
