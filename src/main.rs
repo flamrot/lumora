@@ -1,6 +1,7 @@
 // Always a windowed app (debug builds too), so launching Lumora never opens
 // a console window. Command-line options attach to the terminal instead.
-#![windows_subsystem = "windows"]
+// (Not for the test build, so test output shows.)
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 // Linux/macOS build stubs for features still to come; their unused items
 // are expected there.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -145,6 +146,17 @@ fn watch_for_session_end() {
             DispatchMessageW(&msg);
         }
     });
+}
+
+/// Wait up to 10 s for a Lumora instance to be running.
+fn wait_for_instance() -> bool {
+    for _ in 0..100 {
+        if tray::instance_running() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 
 fn main() -> anyhow::Result<()> {
@@ -445,11 +457,19 @@ fn main() -> anyhow::Result<()> {
             // running copy first) and refreshes the task: one UAC prompt.
             anyhow::ensure!(autostart::is_enabled(), "Start with Windows is off, so there is no installed copy to update. Turn it on in Settings first.");
             autostart::set(true)?;
-            if autostart::run_task_now().is_ok() {
-                println!("updated and restarted Lumora {}", env!("CARGO_PKG_VERSION"));
+            // The copy that started this update quits (setting up already asked
+            // the installed one to), so the new one starts in its place and
+            // shows its window, as before the update.
+            tray::ask_running_to_quit(10);
+            let msg = if autostart::run_task_now().is_ok() && wait_for_instance() {
+                tray::ask_running_to_show(100);
+                format!("updated and restarted Lumora {}", env!("CARGO_PKG_VERSION"))
             } else {
-                println!("updated to {}; it starts at next sign-in", env!("CARGO_PKG_VERSION"));
-            }
+                format!("updated to {}; it starts at next sign-in", env!("CARGO_PKG_VERSION"))
+            };
+            // The copy that started this has quit, so nothing may be reading.
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "{msg}");
             return Ok(());
         }
         Some("--ram-kit") => {
@@ -760,19 +780,11 @@ fn main() -> anyhow::Result<()> {
         }
     };
     if !takeover && !tray::instance_running() && !autostart::is_elevated() && autostart::is_enabled() && same_build() {
-        if autostart::run_task_now().is_ok() {
-            for _ in 0..100 {
-                if tray::instance_running() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        if autostart::run_task_now().is_ok() && wait_for_instance() {
+            if !start_hidden {
+                tray::ask_running_to_show(100);
             }
-            if tray::instance_running() {
-                if !start_hidden {
-                    tray::ask_running_to_show(100);
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
         // The task didn't start: run this copy (with fewer features).
     }
@@ -784,8 +796,11 @@ fn main() -> anyhow::Result<()> {
     log::install_crash_handler();
     log::start_cpu_profiler();
     autostart::migrate_legacy();
+    // Not for a screenshot run, so it doesn't point the menu and login entries at a dev build.
     #[cfg(target_os = "linux")]
-    autostart::register_app();
+    if app::SHOT_DIR.get().is_none() {
+        autostart::register_app();
+    }
     // Fans first: if an earlier run was killed while controlling fans, hand
     // them back to the BIOS before anything else; then start the controller.
     // A panic anywhere also hands them back before the process dies.
@@ -831,7 +846,7 @@ fn main() -> anyhow::Result<()> {
         .with_app_id("lumora")
         .with_icon(icon)
         .with_visible(!start_hidden)
-        .with_inner_size([760.0, 840.0])
+        .with_inner_size(app::WINDOW_SIZE)
         .with_min_inner_size([420.0, 420.0]);
     if start_hidden {
         // eframe always shows the window after its first frame. Open it far
@@ -839,25 +854,22 @@ fn main() -> anyhow::Result<()> {
         // moves it back on-screen straight away.
         viewport = viewport.with_position([-32000.0, -32000.0]);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     // Wayland ignores "hide window", so hiding to the tray needs X11: open the
-    // window through XWayland, then give child processes the real variable back.
+    // window through XWayland when there is one. Told to winit directly, not by
+    // editing WAYLAND_DISPLAY: other threads already run, and child processes
+    // need the real variable.
     #[cfg(target_os = "linux")]
-    let wayland = std::env::var_os("DISPLAY").and(std::env::var_os("WAYLAND_DISPLAY"));
-    #[cfg(target_os = "linux")]
-    if wayland.is_some() {
-        std::env::remove_var("WAYLAND_DISPLAY");
+    if std::env::var_os("DISPLAY").is_some() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            winit::platform::x11::EventLoopBuilderExtX11::with_x11(builder);
+        }));
     }
     let result = eframe::run_native(
         "Lumora",
         options,
-        Box::new(move |cc| {
-            #[cfg(target_os = "linux")]
-            if let Some(w) = wayland {
-                std::env::set_var("WAYLAND_DISPLAY", w);
-            }
-            Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))
-        }),
+        Box::new(move |cc| Ok(Box::new(app::LumoraApp::new(cc, start_hidden)))),
     );
     log::line(&format!("window closed; exiting ({:?})", result.as_ref().err()));
     // Every exit path (also closing the window when there's no tray icon)

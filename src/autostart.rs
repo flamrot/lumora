@@ -184,10 +184,12 @@ fn install_copy() -> Result<PathBuf> {
     if !same_file(&me, &target) {
         replace_file(&me, &target)
             .with_context(|| format!("could not install to {}", target.display()))?;
-        let cli = me.with_file_name("lumora-cli.exe");
-        if cli.exists() {
+        let (cli, cli_target) = (me.with_file_name("lumora-cli.exe"), dir.join("lumora-cli.exe"));
+        // An update staged in the install folder sits next to the installed
+        // lumora-cli.exe: copying that onto itself would only risk it.
+        if cli.exists() && !same_file(&cli, &cli_target) {
             // Best effort, never quits Lumora (only the main exe does that).
-            let _ = std::fs::copy(&cli, dir.join("lumora-cli.exe"));
+            let _ = std::fs::copy(&cli, cli_target);
         }
         crate::log::line(&format!("installed {} -> {}", me.display(), target.display()));
     }
@@ -226,7 +228,7 @@ fn replace_file(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,

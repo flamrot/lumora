@@ -249,3 +249,18 @@ fn open_steel(devices: &mut Vec<Box<dyn RgbDevice>>, warnings: &mut Vec<String>)
         Err(e) => warnings.push(format!("RAM: {e:#}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// SPD chips (and their page and write-protect commands) hold the RAM's
+    /// timings: a write there can stop a PC from booting.
+    #[test]
+    fn spd_addresses_are_never_touched() {
+        for addr in (0x30..=0x37).chain(0x50..=0x57) {
+            assert!(crate::smbus::is_forbidden(addr), "{addr:#x}");
+        }
+        for addr in [0x2f, 0x38, 0x4f, 0x58, 0x77] {
+            assert!(!crate::smbus::is_forbidden(addr), "{addr:#x}");
+        }
+    }
+}

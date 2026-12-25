@@ -100,6 +100,14 @@ pub fn overlay(ui: &mut Ui, before: OverlayConfig, shared: &Handle) {
             )
             .labelled_by(label.id);
         });
+        // MangoHud reads the setting when a game starts, from the login session.
+        if cfg!(target_os = "linux") {
+            ui.label(
+                RichText::new("It appears in games you start after logging out and back in. For OpenGL games, also add mangohud %command% to their Steam launch options.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        }
     });
     ui.add_space(10.0);
     section_heading(ui, "Stats");
@@ -282,14 +290,22 @@ pub fn about(ui: &mut Ui) {
         line(ui, "Games", "Lumora notices games you play; give one a profile to switch lighting, power and the overlay while it runs.");
         line(ui, "Clips", "keeps the last moments of your game so you can save them as a clip.");
         line(ui, "Deck", "turns a phone or tablet into a button panel for your PC.");
-        ui.add_space(4.0);
-        ui.label(RichText::new("Hotkeys").font(super::semibold(13.0)).color(TEXT));
-        for (keys, what) in [
-            (overlay::HOTKEY_LABEL, "show or hide the performance overlay"),
-            (super::clips::SAVE_KEY, "save a clip"),
-            (super::clips::RECORD_KEY, "start or stop recording"),
-            (crate::toast::MIC_HOTKEY_LABEL, "mute or unmute your mic"),
-        ] {
+        // Only the hotkeys that work on this PC right now.
+        let clips = crate::clips::status().hotkeys_ok;
+        let hotkeys: Vec<_> = [
+            (overlay::hotkey_registered(), overlay::HOTKEY_LABEL, "show or hide the performance overlay"),
+            (clips, super::clips::SAVE_KEY, "save a clip"),
+            (clips, super::clips::RECORD_KEY, "start or stop recording"),
+            (crate::toast::mic_hotkey_registered(), crate::toast::MIC_HOTKEY_LABEL, "mute or unmute your mic"),
+        ]
+        .into_iter()
+        .filter(|(live, ..)| *live)
+        .collect();
+        if !hotkeys.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Hotkeys").font(super::semibold(13.0)).color(TEXT));
+        }
+        for (_, keys, what) in hotkeys {
             ui.horizontal(|ui| {
                 ui.add_sized([110.0, 18.0], egui::Label::new(super::numeric(keys, 13.0).color(ACCENT)));
                 ui.label(RichText::new(what).size(13.0).color(MUTED));

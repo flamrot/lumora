@@ -5,7 +5,8 @@
 //! - Install: download this platform's binary from that release, check it
 //!   against the release's SHA256SUMS, then:
 //!   - Windows with Start with Windows on: run the new exe with `--update`,
-//!     which copies it over the installed copy (one UAC prompt) and restarts.
+//!     which copies it over the installed copy and restarts it. An elevated
+//!     Lumora stages that exe in the admin-only install folder, never %TEMP%.
 //!   - otherwise: swap the running exe for the new one and start it with
 //!     `--takeover`, which asks this copy to quit.
 //!   - macOS: open the release page (the .app bundle is replaced by hand).
@@ -14,7 +15,9 @@
 //! distros), so Lumora carries no HTTP or TLS code of its own.
 
 use anyhow::{bail, Context, Result};
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 const REPO: &str = "flamrot/lumora";
 
@@ -36,6 +39,8 @@ pub enum Status {
     Installing,
     /// Installed; the new version is starting (or starts on next sign-in).
     Installed(String),
+    /// The install failed; the release stays on offer for another try.
+    InstallFailed(Release, String),
     Failed(String),
 }
 
@@ -103,21 +108,54 @@ fn parse_release(body: &[u8]) -> Result<Release> {
     })
 }
 
-/// Ask GitHub for the latest release (in the background) and record it.
+/// The "Check for updates" button: check in the background; a failure shows in Settings.
 pub fn check_in_background() {
-    if matches!(status(), Status::Checking | Status::Installing | Status::Installed(_)) {
-        return;
-    }
-    set(Status::Checking);
+    std::thread::spawn(|| check(true));
+}
+
+/// Check now and keep checking while Lumora runs, since it can sit in the tray for days:
+/// every minute while the network isn't up yet (just after login), then twice a day.
+/// These checks fail quietly.
+pub fn keep_checking() {
     std::thread::spawn(|| {
-        let result = curl(&["-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{REPO}/releases/latest")])
-            .and_then(|body| parse_release(&body));
-        set(match result {
-            Ok(r) if newer(&r.version, env!("CARGO_PKG_VERSION")) => Status::Available(r),
-            Ok(_) => Status::UpToDate,
-            Err(e) => Status::Failed(format!("Couldn't check for updates: {e:#}")),
-        });
+        let mut failures = 0;
+        loop {
+            failures = if check(false) { 0 } else { failures + 1 };
+            std::thread::sleep(Duration::from_secs(retry_after(failures)));
+        }
     });
+}
+
+/// Seconds until the next automatic check after `failures` failed checks in a row.
+fn retry_after(failures: u32) -> u64 {
+    match failures {
+        0 => 12 * 60 * 60,
+        1..=5 => 60,
+        _ => 60 * 60,
+    }
+}
+
+/// One check of the latest release. Returns whether GitHub answered (a check
+/// that's skipped because another is busy counts as answered). A failure
+/// shows only when `loud`; otherwise the status stays as it was.
+fn check(loud: bool) -> bool {
+    let before = {
+        let mut s = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*s, Status::Checking | Status::Installing | Status::Installed(_)) {
+            return true;
+        }
+        std::mem::replace(&mut *s, Status::Checking)
+    };
+    let result = curl(&["-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{REPO}/releases/latest")])
+        .and_then(|body| parse_release(&body));
+    let answered = result.is_ok();
+    set(match result {
+        Ok(r) if newer(&r.version, env!("CARGO_PKG_VERSION")) => Status::Available(r),
+        Ok(_) => Status::UpToDate,
+        Err(e) if loud => Status::Failed(format!("Couldn't check for updates: {e:#}")),
+        Err(_) => before,
+    });
+    answered
 }
 
 pub fn install_in_background(r: Release) {
@@ -125,9 +163,21 @@ pub fn install_in_background(r: Release) {
     std::thread::spawn(move || {
         set(match install(&r) {
             Ok(msg) => Status::Installed(msg),
-            Err(e) => Status::Failed(format!("Update failed: {e:#}")),
+            Err(e) => {
+                let msg = format!("Update failed: {e:#}");
+                Status::InstallFailed(r, msg)
+            }
         });
     });
+}
+
+/// Write `bin` to `path` and flush it to disk, so a power cut right after an
+/// update can't leave a half-written Lumora behind.
+fn write_synced(path: &Path, bin: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bin)?;
+    f.sync_all()
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -165,40 +215,65 @@ fn install(r: &Release) -> Result<String> {
 #[cfg(windows)]
 fn replace_and_restart(bin: &[u8], version: &str) -> Result<String> {
     use std::process::Command;
+    let exe = std::env::current_exe()?;
     if crate::autostart::is_enabled() {
-        // The installed Start-with-Windows copy is updated by the new exe itself.
-        let tmp = std::env::temp_dir().join("lumora-update.exe");
-        std::fs::write(&tmp, bin)?;
-        let out = Command::new(&tmp).arg("--update").output().context("couldn't start the update")?;
+        let dir = crate::autostart::install_dir()?;
+        // A copy started by hand gets the new version too, or it stays old and
+        // keeps offering this update. Best effort: the installed copy matters most.
+        if !crate::autostart::same_file(&exe, &dir.join("lumora.exe")) {
+            let _ = swap_running_exe(&exe, bin);
+        }
+        // The new exe installs itself over the Start-with-Windows copy. An
+        // elevated Lumora stages it in the admin-only install folder: in %TEMP%,
+        // any program running as this user could swap it before it runs as admin.
+        let staged = if crate::autostart::is_elevated() { dir } else { std::env::temp_dir() }.join("lumora-update.exe");
+        write_synced(&staged, bin).with_context(|| format!("couldn't write {}", staged.display()))?;
+        let out = Command::new(&staged).arg("--update").output().context("couldn't start the update")?;
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
         return Ok(format!("Updated to {version}"));
     }
-    let exe = std::env::current_exe()?;
-    let old = exe.with_extension("exe.old");
-    let _ = std::fs::remove_file(&old);
-    // A running exe can be renamed, not overwritten.
-    std::fs::rename(&exe, &old).context("couldn't move the running Lumora aside")?;
-    if let Err(e) = std::fs::write(&exe, bin) {
-        let _ = std::fs::rename(&old, &exe);
-        return Err(e).context("couldn't write the new Lumora");
-    }
+    swap_running_exe(&exe, bin)?;
     Command::new(&exe).arg("--takeover").spawn().context("couldn't start the new Lumora")?;
     Ok(format!("Updated to {version}; restarting"))
 }
 
+/// Put `bin` where the running exe is: a running exe can be renamed, not overwritten.
+#[cfg(windows)]
+fn swap_running_exe(exe: &Path, bin: &[u8]) -> Result<()> {
+    let old = exe.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe, &old).context("couldn't move the running Lumora aside")?;
+    if let Err(e) = write_synced(exe, bin) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(e).context("couldn't write the new Lumora");
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn replace_and_restart(bin: &[u8], version: &str) -> Result<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let exe = std::env::current_exe()?;
-    let tmp = exe.with_file_name(".lumora-update");
-    std::fs::write(&tmp, bin).with_context(|| format!("can't write next to {} (no permission?)", exe.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-    // Same directory, so the swap is atomic; the running copy keeps its old file.
-    std::fs::rename(&tmp, &exe)?;
+    let exe = crate::platform::current_exe()?;
+    swap_in(&exe, bin)?;
     std::process::Command::new(&exe).arg("--takeover").spawn().context("couldn't start the new Lumora")?;
     Ok(format!("Updated to {version}; restarting"))
+}
+
+/// Replace `exe` with `bin` in one step: a synced temp file next to it, renamed
+/// over it (same folder, so the swap is atomic). The running copy keeps its
+/// old file, and a failed step leaves nothing behind.
+#[cfg(not(windows))]
+fn swap_in(exe: &Path, bin: &[u8]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = exe.with_file_name(".lumora-update");
+    let result = write_synced(&tmp, bin)
+        .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| std::fs::rename(&tmp, exe));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("can't replace {} (no permission?)", exe.display()))
 }
 
 pub fn open_page(url: &str) {
@@ -210,11 +285,18 @@ pub fn open_page(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-/// Remove the copy a Windows self-update moved aside (it was still running then).
+/// Remove what a Windows self-update leaves: the copy it moved aside and the
+/// staged exe (both were still running then; one still running now is removed next time).
 pub fn cleanup() {
     #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+        }
+        let _ = std::fs::remove_file(std::env::temp_dir().join("lumora-update.exe"));
+        if let Ok(dir) = crate::autostart::install_dir() {
+            let _ = std::fs::remove_file(dir.join("lumora-update.exe"));
+        }
     }
 }
 
@@ -237,5 +319,51 @@ mod tests {
         let sums = format!("{}  lumora-linux-x86_64\n", sha256_hex(b"abc"));
         assert_eq!(listed_sum(&sums, "lumora-linux-x86_64").as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         assert_eq!(listed_sum(&sums, "other"), None);
+    }
+
+    #[test]
+    fn checks_back_off() {
+        assert_eq!(retry_after(0), 12 * 60 * 60);
+        assert_eq!(retry_after(1), 60);
+        assert_eq!(retry_after(5), 60);
+        assert_eq!(retry_after(6), 60 * 60);
+    }
+
+    /// Renaming a release file would strand every installed copy on its version.
+    #[test]
+    fn releases_publish_what_the_updater_downloads() {
+        let workflow = include_str!("../.github/workflows/build.yml");
+        let publishes = |what: &str| workflow.lines().any(|l| l.trim_end().ends_with(what));
+        for asset in ["lumora-windows-x86_64.exe", "lumora-linux-x86_64"] {
+            assert!(publishes(&format!("out/{asset}")), "{asset}");
+        }
+        assert!(workflow.contains("sha256sum * > SHA256SUMS"));
+        assert!(ASSET.is_none_or(|a| ["lumora-windows-x86_64.exe", "lumora-linux-x86_64"].contains(&a)));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn swap_in_is_atomic_and_tidy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lumora-swap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("lumora");
+        std::fs::write(&exe, b"old").unwrap();
+        let mut running = std::fs::File::open(&exe).unwrap();
+        swap_in(&exe, b"new").unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        // The running copy still reads its own (old) file.
+        let mut old = Vec::new();
+        std::io::Read::read_to_end(&mut running, &mut old).unwrap();
+        assert_eq!(old, b"old");
+        // A failed swap (here: a folder where the exe should be) leaves no temp file.
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        assert!(swap_in(&dir.join("folder"), b"new").is_err());
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["folder", "lumora"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,7 +48,7 @@ pub fn migrate_legacy() {}
 /// entry is pointed at this copy as well.
 #[cfg(target_os = "linux")]
 pub fn register_app() {
-    let (Some(data), Ok(exe)) = (dirs::data_dir(), std::env::current_exe()) else { return };
+    let (Some(data), Ok(exe)) = (dirs::data_dir(), crate::platform::current_exe()) else { return };
     let icon = data.join("icons/hicolor/256x256/apps/lumora.png");
     if !icon.exists() {
         let _ = std::fs::create_dir_all(icon.parent().unwrap_or(&data));
@@ -91,7 +91,7 @@ pub fn set(enable: bool) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    let exe = std::env::current_exe()?;
+    let exe = crate::platform::current_exe()?;
     let exe = exe.display().to_string();
     let text = if cfg!(target_os = "macos") {
         format!(

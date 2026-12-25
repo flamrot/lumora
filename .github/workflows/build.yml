@@ -9,6 +9,25 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Every test suite on each system; a release waits for them.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lumora tests
+        run: cargo test --locked
+      - name: Deck tests
+        run: cargo test --locked --manifest-path deck/Cargo.toml
+      - name: Deck web tests
+        if: runner.os == 'Linux'
+        run: node --test deck/web-test/*.test.js
+
   windows:
     runs-on: windows-latest
     steps:
@@ -55,7 +74,7 @@ jobs:
   # lumora-windows-x86_64.exe / lumora-linux-x86_64 and checks SHA256SUMS.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, macos]
+    needs: [test, windows, linux, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

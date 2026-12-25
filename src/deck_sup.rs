@@ -1458,11 +1458,19 @@ fn linux_status(
     let open = match fw {
         // Exit 0 for every rule: open; any other exit: closed; no answer at all: don't know.
         LinuxFw::Firewalld(f) => {
+            let ours = format!("{port}/tcp");
+            // The zone opens the port already (Fedora's default zone opens
+            // 1025-65535), other than by the open-to-everyone rule older
+            // versions added: that one still gets narrowed to the home ranges.
+            let zone = probe(f, &[&format!("--query-port={ours}")]).is_some_and(|(code, _)| code == 0)
+                && probe(f, &["--list-ports"]).is_some_and(|(code, ports)| code == 0 && !ports.split_whitespace().any(|p| p == ours));
             let mut open = true;
-            for r in firewalld_rules(port) {
-                match probe(f, &[&format!("--query-rich-rule={r}")]) {
-                    Some((code, _)) => open &= code == 0,
-                    None => return Firewall::Unknown,
+            if !zone {
+                for r in firewalld_rules(port) {
+                    match probe(f, &[&format!("--query-rich-rule={r}")]) {
+                        Some((code, _)) => open &= code == 0,
+                        None => return Firewall::Unknown,
+                    }
                 }
             }
             open
@@ -1695,11 +1703,14 @@ mod tests {
         const UFW: &str = "/usr/sbin/ufw";
         // firewalld: `--state` prints (exit 0) or fails (exit 252); `--query-rich-rule` exits 0 (Some(true)),
         // 1 (Some(false)), or could not run / timed out (None).
-        let fake = |state: Option<&'static str>, open: Option<bool>| {
+        // `zone`: the zone's --list-ports when it opens 7777 (--query-port says yes), else None.
+        let fake = |state: Option<&'static str>, open: Option<bool>, zone: Option<&'static str>| {
             move |tool: &str, args: &[&str]| -> Option<(i32, String)> {
                 assert_eq!(tool, FC);
                 match args {
                     ["--state"] => Some(state.map_or((252, String::new()), |s| (0, s.into()))),
+                    ["--query-port=7777/tcp"] => Some(if zone.is_some() { (0, "yes\n".into()) } else { (1, "no\n".into()) }),
+                    ["--list-ports"] => Some((0, format!("{}\n", zone.unwrap_or("")))),
                     [q] if q.starts_with("--query-rich-rule=rule family=ipv4 source address=") && q.ends_with(" port port=7777 protocol=tcp accept") => {
                         open.map(|o| if o { (0, "yes\n".into()) } else { (1, "no\n".into()) })
                     }
@@ -1707,8 +1718,8 @@ mod tests {
                 }
             }
         };
-        let detect = |state, open, conf: Option<&str>, remembered| {
-            let probe = fake(state, open);
+        let detect = |state, open, conf: Option<&str>, remembered, zone| {
+            let probe = fake(state, open, zone);
             linux_firewall(Some(FC.into()), Some(UFW.into()), conf, &probe)
                 .map(|fw| linux_status(&fw, 7777, remembered, &probe))
                 .unwrap_or(Firewall::Unknown)
@@ -1718,19 +1729,24 @@ mod tests {
         let needs = |c: &str| Firewall::NeedsRule { command: c.into() };
         let on = Some("# /etc/ufw/ufw.conf\n#\n\n# Set to yes to start on boot.\nENABLED=yes\n\nLOGLEVEL=low\n");
         // firewalld wins over an enabled ufw.
-        assert_eq!(detect(Some("running\n"), Some(true), on, None), Firewall::Allowed);
-        assert_eq!(detect(Some("running\n"), Some(false), on, Some(7777)), needs(&fwd_cmd));
+        assert_eq!(detect(Some("running\n"), Some(true), on, None, None), Firewall::Allowed);
+        assert_eq!(detect(Some("running\n"), Some(false), on, Some(7777), None), needs(&fwd_cmd));
         // The port query could not run or timed out: no button.
-        assert_eq!(detect(Some("running\n"), None, on, None), Firewall::Unknown);
+        assert_eq!(detect(Some("running\n"), None, on, None, None), Firewall::Unknown);
+        // Fedora's default zone opens 1025-65535 already: nothing to set up.
+        assert_eq!(detect(Some("running\n"), None, on, None, Some("1025-65535/tcp 1025-65535/udp")), Firewall::Allowed);
+        // The open-to-everyone rule older versions added still gets narrowed.
+        assert_eq!(detect(Some("running\n"), Some(false), on, None, Some("1025-65535/tcp 7777/tcp")), needs(&fwd_cmd));
+        assert_eq!(detect(Some("running\n"), Some(true), on, None, Some("7777/tcp")), Firewall::Allowed);
         // firewalld installed but not running: ufw decides.
-        assert_eq!(detect(None, None, on, Some(7777)), Firewall::Allowed);
-        assert_eq!(detect(Some("not running\n"), None, on, None), needs(ufw_cmd));
-        assert_eq!(detect(None, None, on, Some(8888)), needs(ufw_cmd));
+        assert_eq!(detect(None, None, on, Some(7777), None), Firewall::Allowed);
+        assert_eq!(detect(Some("not running\n"), None, on, None, None), needs(ufw_cmd));
+        assert_eq!(detect(None, None, on, Some(8888), None), needs(ufw_cmd));
         // Neither: nothing is shown.
-        assert_eq!(detect(None, None, None, Some(7777)), Firewall::Unknown);
-        assert_eq!(detect(None, None, Some("ENABLED=no\n"), None), Firewall::Unknown);
+        assert_eq!(detect(None, None, None, Some(7777), None), Firewall::Unknown);
+        assert_eq!(detect(None, None, Some("ENABLED=no\n"), None, None), Firewall::Unknown);
         // No firewall-cmd at all, or ufw.conf on but no ufw binary.
-        let probe = fake(None, None);
+        let probe = fake(None, None, None);
         assert_eq!(linux_firewall(None, Some(UFW.into()), on, &probe), Some(LinuxFw::Ufw(UFW.into())));
         assert_eq!(linux_firewall(None, None, on, &probe), None);
     }

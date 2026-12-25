@@ -76,11 +76,13 @@ fn small_label(ui: &mut Ui, text: impl Into<String>) {
 }
 
 /// One DPI stage: an angled plate with the value; click to edit it.
-fn stage_chip(ui: &mut Ui, index: usize, dpi: &mut u16, (lo, hi): (u16, u16), width: f32) {
+fn stage_chip(ui: &mut Ui, index: usize, dpi: &mut u16, (lo, hi): (u16, u16), width: f32, start: &mut u8) {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 58.0), Sense::click());
     let on = *dpi != 0;
+    let starts_here = *start as usize == index;
     let value = if on { dpi.to_string() } else { "OFF".into() };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Stage {}: {value}", index + 1)));
+    let first = if starts_here { ", the mouse starts here" } else { "" };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Stage {}: {value}{first}", index + 1)));
     let painter = ui.painter_at(rect);
     let edge = if response.hovered() || response.has_focus() { Stroke::new(1.0_f32, MUTED) } else { Stroke::NONE };
     plate(&painter, rect, RAISED, edge);
@@ -88,6 +90,9 @@ fn stage_chip(ui: &mut Ui, index: usize, dpi: &mut u16, (lo, hi): (u16, u16), wi
         painter.hline(rect.left()..=(rect.right() - 8.0), rect.top() + 1.0, Stroke::new(2.0_f32, ACCENT));
     }
     painter.text(rect.min + vec2(9.0, 6.0), Align2::LEFT_TOP, format!("STAGE {:02}", index + 1), label_font(11.0), MUTED);
+    if starts_here {
+        painter.text(rect.right_top() + vec2(-9.0, 6.0), Align2::RIGHT_TOP, "START", label_font(11.0), ACCENT);
+    }
     painter.text(rect.left_bottom() + vec2(9.0, -6.0), Align2::LEFT_BOTTOM, &value, display(22.0), if on { TEXT } else { MUTED });
     if on {
         painter.text(rect.right_bottom() + vec2(-9.0, -9.0), Align2::RIGHT_BOTTOM, "DPI", label_font(11.0), MUTED);
@@ -106,11 +111,20 @@ fn stage_chip(ui: &mut Ui, index: usize, dpi: &mut u16, (lo, hi): (u16, u16), wi
             *dpi = ((v / 50 * 50).max(lo as u32)) as u16;
         }
         small_label(ui, format!("{lo}–{hi} DPI"));
-        if ui.add_enabled(on, egui::Button::new("Turn off")).clicked() {
+        if ui.add_enabled(on && !starts_here, egui::Button::new("Start in this stage")).clicked() {
+            *start = index as u8;
+            ui.memory_mut(|m| m.close_popup());
+        }
+        let off = ui.add_enabled(on && !starts_here, egui::Button::new("Turn off"));
+        if off.on_disabled_hover_text("The mouse starts in this stage").clicked() {
             *dpi = 0;
             ui.memory_mut(|m| m.close_popup());
         }
     });
+}
+
+fn rate_label(interval_ms: u8) -> String {
+    format!("{} Hz", 1000 / interval_ms.max(1) as u32)
 }
 
 fn binding_row(ui: &mut Ui, index: usize, name: &str, binding: &mut [u8; 4], actions: &[(String, [u8; 4])]) {
@@ -160,11 +174,23 @@ pub fn panel(ui: &mut Ui, device_id: &str, device_name: &str) {
                 for first in (0..edit.dpi.len()).step_by(columns) {
                     ui.horizontal(|ui| {
                         for i in first..(first + columns).min(edit.dpi.len()) {
-                            stage_chip(ui, i, &mut edit.dpi[i], (lo, hi), width);
+                            stage_chip(ui, i, &mut edit.dpi[i], (lo, hi), width, &mut edit.start_stage);
                         }
                     });
                 }
-                small_label(ui, "Click a stage to change it or turn it off");
+                ui.horizontal(|ui| {
+                    small_label(ui, "Click a stage to change it");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("report_rate")
+                            .selected_text(rate_label(edit.interval_ms))
+                            .show_ui(ui, |ui| {
+                                for &ms in &edit.intervals {
+                                    ui.selectable_value(&mut edit.interval_ms, ms, rate_label(ms));
+                                }
+                            });
+                        small_label(ui, "POLLING RATE");
+                    });
+                });
             });
 
             ui.add_space(8.0);
@@ -225,6 +251,8 @@ pub fn panel(ui: &mut Ui, device_id: &str, device_name: &str) {
         let id = device_id.to_owned();
         run(ui, &state, move || match settings::save(&id, &p) {
             Ok(()) => {
+                // Reloading the profile brought back its own lighting: put Lumora's back.
+                crate::worker::resend(&id);
                 let msg = format!("Saved to profile {}", p.number);
                 (Some(p), msg, false)
             }
@@ -246,5 +274,7 @@ mod tests {
         assert_eq!(button_name(10, true), "Wheel tilt left");
         assert_eq!(button_name(5, false), "Button 6");
         assert_eq!(button_name(0, true), "Left button");
+        assert_eq!(rate_label(1), "1000 Hz");
+        assert_eq!(rate_label(8), "125 Hz");
     }
 }

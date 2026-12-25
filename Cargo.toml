@@ -79,6 +79,8 @@ hidapi = { version = "2.6", default-features = false, features = ["linux-native-
 libc = "0.2"
 # Tray icon (StatusNotifierItem); already in the tree through egui's accessibility.
 zbus = "4"
+# Opens the window through XWayland (see main.rs); already in the tree through eframe.
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -24,6 +24,23 @@ pub static SHOT_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLo
 /// can save settings.
 static SHARED: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
 
+/// The window's size (main.rs opens it at this size).
+pub const WINDOW_SIZE: egui::Vec2 = egui::vec2(760.0, 840.0);
+
+/// The window's size on a monitor this big: the default, shrunk on small
+/// screens to leave room for the title bar and a taskbar.
+fn fitted_size(monitor: egui::Vec2) -> egui::Vec2 {
+    WINDOW_SIZE.min(monitor - egui::vec2(40.0, 120.0)).max(egui::vec2(420.0, 420.0))
+}
+
+/// Size the window for its monitor and centre it there.
+fn place_window(ctx: &egui::Context, monitor: egui::Vec2) {
+    let size = fitted_size(monitor);
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    let pos = ((monitor - size) / 2.0).max(egui::Vec2::ZERO);
+    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
+}
+
 /// The one quit sequence, for every exit path: fans first (a fan stuck at a
 /// fixed speed is the real risk), then everything else, settings last.
 /// Returns false if a fan couldn't be handed back to the BIOS.
@@ -79,6 +96,8 @@ pub struct LumoraApp {
     epoch: Instant,
     /// Started with --tray: hide once eframe has shown the first frame.
     hide_pending: bool,
+    /// Not yet checked that the window fits its monitor (done once it's on screen).
+    fit_pending: bool,
     devices: Vec<DeviceMeta>,
     #[cfg(debug_assertions)]
     fake_keyboard: keys::FakeKeyboard,
@@ -103,7 +122,7 @@ pub struct LumoraApp {
 
 impl LumoraApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
-        crate::updater::check_in_background();
+        crate::updater::keep_checking();
         ui::install(&cc.egui_ctx);
         const ICON_SIZE: usize = 64;
         let icon = cc.egui_ctx.load_texture(
@@ -134,6 +153,7 @@ impl LumoraApp {
             icon,
             epoch,
             hide_pending: start_hidden && tray::is_active(),
+            fit_pending: true,
             devices: Vec::new(),
             #[cfg(debug_assertions)]
             fake_keyboard: keys::FakeKeyboard::new(),
@@ -260,12 +280,16 @@ impl LumoraApp {
     }
 
     fn nav_button(&mut self, ui: &mut Ui, view: View, label: &str, width: f32, font: f32) {
-        if widgets::segment_sized(ui, vec2(width, 36.0), label, self.view == view, font).clicked()
-            && self.view != view
-        {
-            self.system.finish_fan_name(ui.ctx(), &self.shared);
+        if widgets::segment_sized(ui, vec2(width, 36.0), label, self.view == view, font).clicked() {
+            self.go_to(ui.ctx(), view);
+        }
+    }
+
+    fn go_to(&mut self, ctx: &egui::Context, view: View) {
+        if self.view != view {
+            self.system.finish_fan_name(ctx, &self.shared);
             self.view = view;
-            ui::restart_strips(ui.ctx());
+            ui::restart_strips(ctx);
         }
     }
 
@@ -277,9 +301,9 @@ impl LumoraApp {
                     let count = self.devices.len();
                     let device = if count == 1 { "device" } else { "devices" };
                     ui.label(ui::numeric(format!("{count} {device}"), 13.0).color(MUTED));
-                    if let crate::updater::Status::Available(r) = crate::updater::status() {
+                    if let crate::updater::Status::Available(r) | crate::updater::Status::InstallFailed(r, _) = crate::updater::status() {
                         if ui.link(RichText::new(format!("Update to {}", r.version)).color(ACCENT)).clicked() {
-                            self.view = View::Settings;
+                            self.go_to(ctx, View::Settings);
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -829,14 +853,18 @@ fn updates(ui: &mut Ui) {
             Status::Available(r) => (format!("Version {} is available.", r.version), false),
             Status::Installing => ("Downloading and installing…".into(), false),
             Status::Installed(msg) => (msg.clone(), false),
-            Status::Failed(msg) => (msg.clone(), true),
+            Status::InstallFailed(_, msg) | Status::Failed(msg) => (msg.clone(), true),
         };
         if !text.is_empty() {
             ui.label(RichText::new(text).size(12.0).color(if error { ui::ERROR } else { MUTED }));
         }
-        if let Status::Available(r) = status {
+        if let Status::Available(r) | Status::InstallFailed(r, _) = &status {
             ui.horizontal(|ui| {
-                let label = if updater::can_install() { "Update now" } else { "Download" };
+                let label = match (updater::can_install(), matches!(status, Status::InstallFailed(..))) {
+                    (false, _) => "Download",
+                    (true, false) => "Update now",
+                    (true, true) => "Try again",
+                };
                 if ui.button(label).clicked() {
                     updater::install_in_background(r.clone());
                 }
@@ -941,14 +969,11 @@ impl eframe::App for LumoraApp {
         // (egui may run several passes before that), so a --tray start
         // hides it as soon as Windows reports it visible.
         let hiding_on_start = self.hide_pending;
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
         if self.hide_pending && tray::take_early_show_request() {
             // Another launch handed over to us during startup and asked for
             // the window: skip the startup hide, just bring it on-screen.
-            let monitor = ctx
-                .input(|i| i.viewport().monitor_size)
-                .unwrap_or(egui::vec2(1920.0, 1080.0));
-            let pos = ((monitor - egui::vec2(520.0, 680.0)) / 2.0).max(egui::Vec2::ZERO);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
+            place_window(ctx, monitor.unwrap_or(egui::vec2(1920.0, 1080.0)));
             self.hide_pending = false;
             self.window.show(ctx);
         }
@@ -957,15 +982,21 @@ impl eframe::App for LumoraApp {
                 // Through winit, so its own visibility state stays in sync.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 // Bring it back from off-screen (see main.rs) for later shows.
-                let monitor = ctx
-                    .input(|i| i.viewport().monitor_size)
-                    .unwrap_or(egui::vec2(1920.0, 1080.0));
-                let pos = ((monitor - egui::vec2(520.0, 680.0)) / 2.0).max(egui::Vec2::ZERO);
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
+                place_window(ctx, monitor.unwrap_or(egui::vec2(1920.0, 1080.0)));
                 self.hide_pending = false;
                 tray::trim_memory_soon();
             } else {
                 ctx.request_repaint();
+            }
+        }
+        // The first time the window is on screen: too big for a small monitor
+        // (the default size is for 900 px and taller), shrink it to fit.
+        if self.fit_pending && !self.hide_pending && self.window.is_visible() {
+            if let Some(monitor) = monitor {
+                self.fit_pending = false;
+                if fitted_size(monitor) != WINDOW_SIZE {
+                    place_window(ctx, monitor);
+                }
             }
         }
 

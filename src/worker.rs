@@ -27,6 +27,8 @@ pub struct DeviceMeta {
 pub enum Command {
     Apply(Config),
     Rescan,
+    /// Send this device's colours again even if unchanged.
+    Resend(String),
     /// Release every device (each hands its lights back) and stop; the
     /// sender is signalled once done.
     Shutdown(mpsc::Sender<()>),
@@ -43,6 +45,15 @@ pub fn shutdown(timeout: Duration) {
     let (ack_tx, ack_rx) = mpsc::channel();
     if tx.send(Command::Shutdown(ack_tx)).is_ok() {
         let _ = ack_rx.recv_timeout(timeout);
+    }
+}
+
+/// Send `device_id`'s colours again, e.g. after reloading its onboard profile
+/// brought back the profile's own lighting.
+pub fn resend(device_id: &str) {
+    let tx = WORKER.lock().ok().and_then(|g| g.clone());
+    if let Some(tx) = tx {
+        let _ = tx.send(Command::Resend(device_id.to_string()));
     }
 }
 
@@ -325,6 +336,11 @@ pub fn spawn(initial: Config, epoch: Instant) -> (Sender<Command>, Receiver<Even
                     match cmd {
                         Command::Apply(cfg) => w.state = cfg,
                         Command::Rescan => rescan = true,
+                        Command::Resend(id) => {
+                            if let Some(i) = w.ids.iter().position(|x| *x == id) {
+                                w.last[i] = None;
+                            }
+                        }
                         Command::Shutdown(ack) => stop = Some(ack),
                     }
                 }

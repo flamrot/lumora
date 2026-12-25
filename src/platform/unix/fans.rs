@@ -32,6 +32,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// What a crash or kill leaves behind: the fans we took and how to give them back.
 fn journal_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(std::env::temp_dir().join(format!("lumora-fans-test-{}", std::process::id())).join("fans-journal"));
+    #[cfg(not(test))]
     Some(dirs::data_local_dir()?.join("Lumora").join("fans-journal"))
 }
 
@@ -87,8 +90,12 @@ struct Chan {
 
 /// Every hwmon fan channel, ordered by stable key.
 fn channels() -> Vec<Chan> {
+    channels_in(Path::new("/sys/class/hwmon"))
+}
+
+fn channels_in(root: &Path) -> Vec<Chan> {
     let mut out = Vec::new();
-    for e in fs::read_dir("/sys/class/hwmon").into_iter().flatten().flatten() {
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
         let h = e.path();
         let name = fs::read_to_string(h.join("name")).map(|s| s.trim().to_string()).unwrap_or_default();
         let dev = fs::canonicalize(h.join("device")).map(|p| p.display().to_string()).unwrap_or_default();
@@ -165,16 +172,19 @@ fn give_back_path(enable: &Path) -> bool {
 }
 
 fn tick() {
+    tick_with(channels(), cpu_temp(), crate::sensors::gpu_temperature());
+}
+
+fn tick_with(chans: Vec<Chan>, cpu: Option<f32>, gpu: Option<f32>) {
     let _guard = lock(&CTL);
     if STOP.load(Ordering::SeqCst) {
         return;
     }
-    let chans = channels();
     let settings = lock(&SETTINGS).clone();
-    let (cpu, gpu) = (cpu_temp(), crate::sensors::gpu_temperature());
     let mut st = FanStatus::default();
-    if chans.is_empty() {
-        st.error = Some("No controllable fans found (no hwmon pwm channels; a motherboard driver like nct6775 or it87 may be needed)".into());
+    // Fans that only report (like many GPUs' pwm1) don't count.
+    if !chans.iter().any(|c| c.enable.exists()) {
+        st.error = Some("No controllable fans found (a motherboard driver like nct6775 or it87 may be needed)".into());
     }
     let mut wanted: Vec<PathBuf> = Vec::new();
     for (i, c) in chans.iter().enumerate() {
@@ -203,6 +213,11 @@ fn tick() {
                 st.safeguards.insert(i, "Couldn't read the fan's mode, left on automatic".into());
                 continue;
             };
+            // No write access: say so, without writing the recovery file every tick.
+            if fs::OpenOptions::new().write(true).open(&c.enable).is_err() {
+                st.error = Some("Not allowed to change fan speed. Run Lumora as root or add a udev rule that makes /sys/class/hwmon/*/pwm* writable".into());
+                continue;
+            }
             // Record before writing so a crash in between still gets restored;
             // if the record can't be saved, don't take the fan at all.
             let saved = {
@@ -219,8 +234,13 @@ fn tick() {
                 continue;
             }
             if fs::write(&c.enable, "1").is_err() {
-                give_back_path(&c.enable);
-                st.error = Some("Not allowed to change fan speed. Run Lumora as root or add a udev rule that makes /sys/class/hwmon/*/pwm* writable".into());
+                // Nothing changed on the fan, so just forget it: giving it back
+                // would repeat a write the driver refuses and keep it listed.
+                let mut taken = lock(&TAKEN);
+                taken.remove(&c.enable);
+                save_journal(&taken);
+                drop(taken);
+                st.safeguards.insert(i, "The fan driver refused manual control, left on automatic".into());
                 continue;
             }
         }
@@ -331,4 +351,74 @@ pub fn spawn(initial: FanSettings) {
         tick();
         std::thread::sleep(Duration::from_secs(2));
     });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// One fake hwmon chip under its own root, with pwm1 and, if given, pwm1_enable (mode, permissions).
+    fn chip(test: &str, enable: Option<(&str, u32)>) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lumora-hwmon-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let h = root.join("hwmon0");
+        fs::create_dir_all(&h).unwrap();
+        fs::write(h.join("name"), "nct6775\n").unwrap();
+        fs::write(h.join("pwm1"), "128\n").unwrap();
+        fs::write(h.join("fan1_input"), "900\n").unwrap();
+        if let Some((mode, perms)) = enable {
+            fs::write(h.join("pwm1_enable"), mode).unwrap();
+            fs::set_permissions(h.join("pwm1_enable"), fs::Permissions::from_mode(perms)).unwrap();
+        }
+        root
+    }
+
+    fn read(p: PathBuf) -> String {
+        fs::read_to_string(p).unwrap().trim().to_string()
+    }
+
+    // One test: the controller's state (TAKEN, STOP) is process-wide.
+    #[test]
+    fn fan_loop_on_fake_hwmon() {
+        let journal = journal_path().unwrap();
+        lock(&SETTINGS).insert(0, FanSetting { profile: FanProfile::Balanced, source: TempSource::Cpu });
+
+        // A fan that only reports (no pwm1_enable, like this AMD GPU): never taken, and the driver hint shows.
+        let root = chip("readonly-gpu", None);
+        tick_with(channels_in(&root), Some(50.0), None);
+        let st = status();
+        assert!(lock(&TAKEN).is_empty());
+        assert!(st.safeguards.contains_key(&0), "{st:?}");
+        assert!(st.error.as_deref().is_some_and(|e| e.contains("nct6775")), "{st:?}");
+
+        // No permission (root can write anyway): said so on every tick, nothing recorded.
+        if unsafe { libc::geteuid() } != 0 {
+            let root = chip("no-permission", Some(("2", 0o444)));
+            for _ in 0..2 {
+                tick_with(channels_in(&root), Some(50.0), None);
+                assert!(status().error.as_deref().is_some_and(|e| e.starts_with("Not allowed")), "{:?}", status());
+                assert!(lock(&TAKEN).is_empty());
+                assert!(!journal.exists());
+            }
+            assert_eq!(read(root.join("hwmon0/pwm1_enable")), "2");
+        }
+
+        // Allowed: taken to manual with the curve's duty and recorded; quitting gives it back.
+        let root = chip("allowed", Some(("2", 0o644)));
+        tick_with(channels_in(&root), Some(50.0), None);
+        let duty = FanProfile::Balanced.duty_for(50.0);
+        assert_eq!(status().controlled.get(&0), Some(&duty), "{:?}", status());
+        assert_eq!(read(root.join("hwmon0/pwm1_enable")), "1");
+        assert_eq!(read(root.join("hwmon0/pwm1")), ((duty as u32 * 255 + 50) / 100).to_string());
+        assert!(journal.exists());
+        assert!(shutdown());
+        assert_eq!(read(root.join("hwmon0/pwm1_enable")), "2");
+        assert!(lock(&TAKEN).is_empty());
+        assert!(!journal.exists());
+        for test in ["readonly-gpu", "no-permission", "allowed"] {
+            let _ = fs::remove_dir_all(std::env::temp_dir().join(format!("lumora-hwmon-{test}-{}", std::process::id())));
+        }
+        let _ = fs::remove_dir_all(journal.parent().unwrap());
+    }
 }

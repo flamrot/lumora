@@ -164,9 +164,11 @@ impl GamesPanel {
                 });
             });
             ui.horizontal_top(|ui| {
-                // macOS needs a password for each power change, so profiles don't switch it there.
-                let power = !cfg!(target_os = "macos");
-                let width = widgets::column_width(ui, if power { 3 } else { 2 });
+                // Only choices this PC can act on. macOS needs a password for
+                // each power change, so profiles don't switch it there.
+                let caps = crate::platform::caps();
+                let power = caps.power && !cfg!(target_os = "macos");
+                let width = widgets::column_width(ui, 1 + power as usize + caps.overlay as usize);
                 let selected_scene = profile.scene.as_deref().unwrap_or("Normal");
                 picker(ui, width, "Lighting", selected_scene, |ui| {
                     ui.selectable_value(&mut choices.scene, None, "Normal");
@@ -192,11 +194,13 @@ impl GamesPanel {
                         },
                     );
                 }
-                picker(ui, width, "Overlay", overlay_label(profile.overlay), |ui| {
-                    for value in [None, Some(true), Some(false)] {
-                        ui.selectable_value(&mut choices.overlay, value, overlay_label(value));
-                    }
-                });
+                if caps.overlay {
+                    picker(ui, width, "Overlay", overlay_label(profile.overlay), |ui| {
+                        for value in [None, Some(true), Some(false)] {
+                            ui.selectable_value(&mut choices.overlay, value, overlay_label(value));
+                        }
+                    });
+                }
             });
         });
 

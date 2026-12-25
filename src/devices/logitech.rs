@@ -527,6 +527,10 @@ pub mod settings {
 
     const FEATURE_ONBOARD_PROFILES: u16 = 0x8100;
     const FEATURE_ADJUSTABLE_DPI: u16 = 0x2201;
+    const FEATURE_REPORT_RATE: u16 = 0x8060;
+    /// Profile bytes: report interval (ms), starting DPI stage, DPI-shift stage, then the DPI list.
+    const INTERVAL_OFFSET: usize = 0;
+    const START_STAGE_OFFSET: usize = 1;
     const DPI_OFFSET: usize = 3;
     const BUTTONS_OFFSET: usize = 32;
     /// Profile directory sector; user profiles sit at 0x0001.., ROM at 0x0100..
@@ -536,10 +540,16 @@ pub mod settings {
     pub struct Profile {
         /// Active onboard profile, 1-based.
         pub number: u8,
+        /// Report interval in ms (1 = 1000 Hz), as stored.
+        pub interval_ms: u8,
+        /// The DPI stage the mouse starts in, 0-based, as stored (odd values are kept as they are).
+        pub start_stage: u8,
         /// 0 = level turned off.
         pub dpi: [u16; 5],
         pub buttons: Vec<[u8; 4]>,
         pub dpi_range: (u16, u16),
+        /// Report intervals this mouse supports, in ms.
+        pub intervals: Vec<u8>,
     }
 
     /// Wired Logitech mice only ("logitech:046d:pid[:serial]").
@@ -654,6 +664,23 @@ pub mod settings {
                 _ => fallback,
             }
         }
+
+        /// 0x8060 getReportRateList: bit n set = an interval of n+1 ms.
+        fn intervals(&self) -> Vec<u8> {
+            let fallback = vec![1, 2, 4, 8];
+            let Ok(Some(f)) = self.hid.feature_index(FEATURE_REPORT_RATE) else { return fallback };
+            let Ok(r) = self.hid.request(f, 0, &[]) else { return fallback };
+            let list = intervals_of(r[0]);
+            if list.is_empty() {
+                fallback
+            } else {
+                list
+            }
+        }
+    }
+
+    fn intervals_of(bits: u8) -> Vec<u8> {
+        (0..8).filter(|n| bits & (1 << n) != 0).map(|n| n + 1).collect()
     }
 
     /// CRC-CCITT (seed 0xFFFF) over all but the last two bytes, stored big-endian there.
@@ -678,6 +705,8 @@ pub mod settings {
     }
 
     fn apply(sector: &mut [u8], p: &Profile) {
+        sector[INTERVAL_OFFSET] = p.interval_ms;
+        sector[START_STAGE_OFFSET] = p.start_stage;
         for (i, dpi) in p.dpi.iter().enumerate() {
             sector[DPI_OFFSET + 2 * i..DPI_OFFSET + 2 * i + 2].copy_from_slice(&dpi.to_le_bytes());
         }
@@ -689,7 +718,7 @@ pub mod settings {
         sector[n..].copy_from_slice(&c.to_be_bytes());
     }
 
-    fn parse(number: u8, sector: &[u8], button_count: usize, dpi_range: (u16, u16)) -> Profile {
+    fn parse(number: u8, sector: &[u8], button_count: usize, dpi_range: (u16, u16), intervals: Vec<u8>) -> Profile {
         let mut dpi = [0u16; 5];
         for (i, d) in dpi.iter_mut().enumerate() {
             *d = u16::from_le_bytes([sector[DPI_OFFSET + 2 * i], sector[DPI_OFFSET + 2 * i + 1]]);
@@ -697,7 +726,35 @@ pub mod settings {
         let buttons = (0..button_count)
             .map(|i| sector[BUTTONS_OFFSET + 4 * i..BUTTONS_OFFSET + 4 * i + 4].try_into().unwrap())
             .collect();
-        Profile { number, dpi, buttons, dpi_range }
+        Profile {
+            number,
+            interval_ms: sector[INTERVAL_OFFSET],
+            start_stage: sector[START_STAGE_OFFSET],
+            dpi,
+            buttons,
+            dpi_range,
+            intervals,
+        }
+    }
+
+    /// What `save` refuses before it touches the mouse. `stored` is the profile as the mouse has it.
+    fn check(p: &Profile, stored: &[u8]) -> Result<()> {
+        let (lo, hi) = p.dpi_range;
+        if p.dpi.iter().any(|&d| d != 0 && !(lo..=hi).contains(&d)) || p.dpi.iter().all(|&d| d == 0) {
+            bail!("DPI must be between {lo} and {hi}, with at least one level on");
+        }
+        // The mouse would start on a level that's off (Piper refuses this too).
+        if p.dpi.get(p.start_stage as usize) == Some(&0) {
+            bail!("stage {} is the one the mouse starts in, so it can't be off", p.start_stage + 1);
+        }
+        // Values the mouse had already are kept; new ones must be ones it supports.
+        if p.interval_ms != stored[INTERVAL_OFFSET] && !p.intervals.contains(&p.interval_ms) {
+            bail!("the mouse doesn't support a {} ms report interval", p.interval_ms);
+        }
+        if p.start_stage != stored[START_STAGE_OFFSET] && p.start_stage as usize >= p.dpi.len() {
+            bail!("there is no stage {}", p.start_stage + 1);
+        }
+        Ok(())
     }
 
     pub fn load(id: &str) -> Result<Profile> {
@@ -707,16 +764,13 @@ pub mod settings {
         if !crc_ok(&data) {
             bail!("profile {number} failed its checksum; not touching it");
         }
-        Ok(parse(number, &data, m.button_count, m.dpi_range()))
+        Ok(parse(number, &data, m.button_count, m.dpi_range(), m.intervals()))
     }
 
     /// Write `p` into the mouse's flash. Fails without writing if the active
     /// profile changed since `load` or the stored profile looks damaged.
+    /// The mouse then shows the profile's own lighting until Lumora's is sent again.
     pub fn save(id: &str, p: &Profile) -> Result<()> {
-        let (lo, hi) = p.dpi_range;
-        if p.dpi.iter().any(|&d| d != 0 && !(lo..=hi).contains(&d)) || p.dpi.iter().all(|&d| d == 0) {
-            bail!("DPI must be between {lo} and {hi}, with at least one level on");
-        }
         let m = open(id)?;
         let (number, sector) = m.active()?;
         if number != p.number {
@@ -729,6 +783,7 @@ pub mod settings {
         if p.buttons.len() != m.button_count {
             bail!("button count changed; reload first");
         }
+        check(p, &data)?;
         apply(&mut data, p);
         m.write_sector(sector, &data)?;
         if m.read_sector(sector)? != data {
@@ -815,7 +870,8 @@ pub mod settings {
             let n = sector.len() - 2;
             let c = crc(&sector[..n]);
             sector[n..].copy_from_slice(&c.to_be_bytes());
-            let mut p = parse(1, &sector, 11, (100, 25600));
+            let mut p = parse(1, &sector, 11, (100, 25600), vec![1, 2, 4, 8]);
+            assert_eq!((p.interval_ms, p.start_stage), (0, 1));
             p.dpi[0] = 800;
             p.buttons[5] = [0x90, 0x05, 0, 0];
             assert_eq!(label([0x90, 0x07, 0xFF, 0xFF]), "DPI shift (sniper)");
@@ -823,9 +879,57 @@ pub mod settings {
             let mut edited = sector.clone();
             apply(&mut edited, &p);
             assert!(crc_ok(&edited));
-            assert_eq!(parse(1, &edited, 11, (100, 25600)), p);
+            assert_eq!(parse(1, &edited, 11, (100, 25600), vec![1, 2, 4, 8]), p);
             let changed: Vec<usize> = (0..n).filter(|&i| edited[i] != sector[i]).collect();
             assert!(changed.iter().all(|&i| (3..5).contains(&i) || (52..56).contains(&i)), "{changed:?}");
+            // Polling rate and starting stage are the first two bytes.
+            p.interval_ms = 2;
+            p.start_stage = 0;
+            apply(&mut edited, &p);
+            assert_eq!((edited[0], edited[1]), (2, 0));
+            assert_eq!(parse(1, &edited, 11, (100, 25600), vec![1, 2, 4, 8]), p);
+        }
+
+        #[test]
+        fn report_rates_and_save_checks() {
+            // A G502 SE HERO answers 0x8b: 1, 2, 4 and 8 ms.
+            assert_eq!(intervals_of(0x8b), vec![1, 2, 4, 8]);
+            assert_eq!(intervals_of(0), Vec::<u8>::new());
+            let mut stored = vec![0u8; 255];
+            stored[0] = 1;
+            stored[1] = 1;
+            let mut p = parse(1, &stored, 11, (100, 25600), vec![1, 2, 4, 8]);
+            p.dpi = [400, 800, 1600, 0, 0];
+            assert!(check(&p, &stored).is_ok());
+            // The starting stage can't be turned off.
+            p.dpi[1] = 0;
+            assert!(check(&p, &stored).is_err());
+            p.dpi[1] = 800;
+            // New intervals must be supported; a value the mouse already had is kept.
+            p.interval_ms = 3;
+            assert!(check(&p, &stored).is_err());
+            stored[0] = 3;
+            assert!(check(&p, &stored).is_ok());
+            // An odd starting stage the mouse already had is kept, a new one must exist.
+            stored[1] = 9;
+            p.start_stage = 9;
+            assert!(check(&p, &stored).is_ok());
+            stored[1] = 1;
+            assert!(check(&p, &stored).is_err());
+        }
+
+        #[test]
+        #[ignore = "needs a wired G502; changes its polling rate, then puts it back"]
+        fn change_and_restore_real_mouse() {
+            let id = "logitech:046d:c08b";
+            let before = load(id).unwrap();
+            println!("{before:?}");
+            let mut p = before.clone();
+            p.interval_ms = if before.interval_ms == 1 { 2 } else { 1 };
+            save(id, &p).unwrap();
+            assert_eq!(load(id).unwrap(), p);
+            save(id, &before).unwrap();
+            assert_eq!(load(id).unwrap(), before);
         }
 
         #[test]

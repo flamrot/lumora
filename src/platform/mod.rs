@@ -36,8 +36,21 @@ pub fn caps() -> Caps {
     } else {
         // Linux: sound, power, fans, games, clips; the overlay is MangoHud; RAM lighting via i2c-dev.
         let linux = cfg!(target_os = "linux");
-        Caps { fans: linux, power: linux && have("powerprofilesctl"), audio_per_app: linux, overlay: mangohud(), autostart: true, ram_lighting: linux, game_profiles: linux, clips: linux, deck: true }
+        Caps { fans: linux, power: linux && power_daemon(), audio_per_app: linux, overlay: mangohud(), autostart: true, ram_lighting: linux, game_profiles: linux, clips: linux, deck: true }
     }
+}
+
+/// This program's path. Linux reports it with " (deleted)" appended once the
+/// file was replaced while running (say, by the install line run again); the
+/// new Lumora is at the path itself.
+#[cfg(not(windows))]
+pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    if let Some(s) = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        return Ok(s.into());
+    }
+    Ok(exe)
 }
 
 /// What "start with the computer" is called on this system.
@@ -49,17 +62,20 @@ pub fn autostart_label() -> &'static str {
     }
 }
 
+/// Linux power modes need power-profiles-daemon or tuned-ppd (see platform/unix/power.rs).
+fn power_daemon() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return crate::power::available();
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    false
+}
+
 /// The Linux overlay is MangoHud's (see platform/unix/overlay.rs).
 fn mangohud() -> bool {
     #[cfg(not(windows))]
     return crate::overlay::available();
     #[cfg(windows)]
     false
-}
-
-/// Is this program on PATH?
-fn have(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
 /// Run a helper program and return its stdout, killing it if it takes longer
