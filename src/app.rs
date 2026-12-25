@@ -61,6 +61,7 @@ enum ErrorSource {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Lighting,
+    Peripherals,
     System,
     Audio,
     Games,
@@ -222,9 +223,11 @@ impl LumoraApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let caps = crate::platform::caps();
+                    let has_peripherals = self.devices.iter().any(|d| ui::mouse::supported(&d.id));
                     // Tabs whose backend this system doesn't have yet are hidden.
                     let tabs: Vec<(View, &str)> = [
                         (View::Lighting, "LIGHTING"),
+                        (View::Peripherals, "PERIPHERALS"),
                         (View::System, "SYSTEM"),
                         (View::Audio, "AUDIO"),
                         (View::Games, "GAMES"),
@@ -240,6 +243,7 @@ impl LumoraApp {
                         View::Games => caps.game_profiles,
                         View::Clips => caps.clips,
                         View::Deck => caps.deck,
+                        View::Peripherals => has_peripherals,
                         _ => true,
                     })
                     .collect();
@@ -586,6 +590,18 @@ impl LumoraApp {
         }
     }
 
+    fn peripherals(&self, ui: &mut Ui) {
+        let mice: Vec<_> = self.devices.iter().filter(|d| ui::mouse::supported(&d.id)).collect();
+        if mice.is_empty() {
+            ui.label(RichText::new("No mouse with adjustable settings is connected.").color(MUTED));
+        }
+        for device in mice {
+            ui::section_heading(ui, &device.name);
+            ui.push_id(&device.id, |ui| ui::mouse::panel(ui, &device.id, &device.name));
+            ui.add_space(12.0);
+        }
+    }
+
     fn device_cards(&self, ui: &mut Ui, cfg: &Config, total: usize, time: f32, animate: bool) {
         let mut offset = 0;
         for device in &self.devices {
@@ -723,7 +739,6 @@ impl LumoraApp {
                                     });
                                 }
                             }
-                            ui::mouse::expander(ui, &device.id);
                             preview_visible
                         })
                         .inner
@@ -975,6 +990,7 @@ impl eframe::App for LumoraApp {
                     egui::ScrollArea::vertical()
                         .id_salt(match self.view {
                             View::Lighting => "lighting",
+                            View::Peripherals => "peripherals",
                             View::System => "system",
                             View::Audio => "audio",
                             View::Games => "games",
@@ -1019,6 +1035,7 @@ impl eframe::App for LumoraApp {
                                     self.deck.show(ui, &cfg, &self.shared);
                                     return;
                                 }
+                                View::Peripherals => return self.peripherals(ui),
                                 View::Lighting => {}
                             }
                             self.scenes.show(ui, &mut cfg, &self.shared, &self.devices);

@@ -829,7 +829,7 @@ fn main() -> anyhow::Result<()> {
         .with_app_id("lumora")
         .with_icon(icon)
         .with_visible(!start_hidden)
-        .with_inner_size([520.0, 680.0])
+        .with_inner_size([760.0, 840.0])
         .with_min_inner_size([420.0, 420.0]);
     if start_hidden {
         // eframe always shows the window after its first frame. Open it far

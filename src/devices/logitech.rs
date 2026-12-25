@@ -759,14 +759,14 @@ pub mod settings {
             ("Middle click", [0x80, 0x01, 0x00, 0x04]),
             ("Back", [0x80, 0x01, 0x00, 0x08]),
             ("Forward", [0x80, 0x01, 0x00, 0x10]),
-            ("Scroll left", [0x90, 0x01, 0x00, 0x00]),
-            ("Scroll right", [0x90, 0x02, 0x00, 0x00]),
-            ("DPI up", [0x90, 0x03, 0x00, 0x00]),
-            ("DPI down", [0x90, 0x04, 0x00, 0x00]),
-            ("DPI cycle", [0x90, 0x05, 0x00, 0x00]),
-            ("DPI shift (sniper)", [0x90, 0x07, 0x00, 0x00]),
-            ("Next profile", [0x90, 0x08, 0x00, 0x00]),
-            ("Cycle profile", [0x90, 0x0A, 0x00, 0x00]),
+            ("Scroll left", [0x90, 0x01, 0xFF, 0xFF]),
+            ("Scroll right", [0x90, 0x02, 0xFF, 0xFF]),
+            ("DPI up", [0x90, 0x03, 0xFF, 0xFF]),
+            ("DPI down", [0x90, 0x04, 0xFF, 0xFF]),
+            ("DPI cycle", [0x90, 0x05, 0xFF, 0xFF]),
+            ("DPI shift (sniper)", [0x90, 0x07, 0xFF, 0xFF]),
+            ("Next profile", [0x90, 0x08, 0xFF, 0xFF]),
+            ("Cycle profile", [0x90, 0x0A, 0xFF, 0xFF]),
             ("Play / pause", [0x80, 0x03, 0x00, 0xCD]),
             ("Volume up", [0x80, 0x03, 0x00, 0xE9]),
             ("Volume down", [0x80, 0x03, 0x00, 0xEA]),
@@ -787,9 +787,10 @@ pub mod settings {
         if b[0] == 0xFF {
             return "Disabled".into();
         }
+        // Special actions: the firmware fills the unused bytes with FF or 00.
         actions()
             .into_iter()
-            .find(|(_, a)| *a == b)
+            .find(|(_, a)| *a == b || (b[0] == 0x90 && a[..2] == b[..2]))
             .map(|(n, _)| n)
             .unwrap_or_else(|| match b {
                 [0x00, ..] => "Macro".into(),
@@ -817,6 +818,8 @@ pub mod settings {
             let mut p = parse(1, &sector, 11, (100, 25600));
             p.dpi[0] = 800;
             p.buttons[5] = [0x90, 0x05, 0, 0];
+            assert_eq!(label([0x90, 0x07, 0xFF, 0xFF]), "DPI shift (sniper)");
+            assert_eq!(label([0x90, 0x07, 0x00, 0x00]), "DPI shift (sniper)");
             let mut edited = sector.clone();
             apply(&mut edited, &p);
             assert!(crc_ok(&edited));
