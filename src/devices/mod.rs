@@ -12,6 +12,7 @@ pub mod key_layout;
 pub mod lamparray;
 pub mod logitech;
 pub mod msi;
+pub mod msi_peripherals;
 pub mod patriot_viper;
 pub mod patriot_viper_steel;
 pub mod razer;
@@ -185,6 +186,7 @@ pub fn discover_all(ram_kit: crate::config::RamKit) -> (Vec<Box<dyn RgbDevice>>,
                 ("Corsair", corsair_peripheral::discover(&api)),
                 ("SteelSeries", steelseries::discover(&api)),
                 ("HyperX", hyperx::discover(&api)),
+                ("MSI peripherals", msi_peripherals::discover(&api)),
             ] {
                 match found {
                     Ok(found) => devices.extend(found),

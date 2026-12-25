@@ -8,6 +8,7 @@ pub mod clips;
 pub mod deck;
 pub mod games;
 pub mod keys;
+pub mod mouse;
 mod power;
 pub mod scenes;
 pub mod settings;

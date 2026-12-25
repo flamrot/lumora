@@ -723,6 +723,7 @@ impl LumoraApp {
                                     });
                                 }
                             }
+                            ui::mouse::expander(ui, &device.id);
                             preview_visible
                         })
                         .inner
