@@ -2,9 +2,37 @@
 
 One light, native Rust app for a gaming PC instead of a pile of vendor apps: RGB lighting, a performance overlay, instant replay clips, fans, per-app audio, power modes and per-game profiles. In the tray it uses about 15–20 MB of RAM and next to no CPU.
 
-## Download
+## Install
 
-Get the latest build from [Releases](https://github.com/flamrot/lumora/releases/latest): `lumora-windows-x86_64.zip` (Windows 10/11), `lumora-linux-x86_64.tar.gz` (any x86-64 distro with glibc 2.31+, Bazzite and SteamOS included) or `Lumora-macos.zip`. Lumora checks for new versions when it starts; **Settings → Updates** installs them on Windows and Linux (on macOS it opens the release page).
+### Linux (Bazzite, SteamOS, Fedora, Ubuntu, Arch, ...)
+
+Open a terminal, paste this line and press Enter:
+
+```bash
+curl -fsSL https://github.com/flamrot/lumora/releases/latest/download/lumora-linux-x86_64.tar.gz | tar -xz -C ~/.local/share && setsid -f ~/.local/share/lumora/lumora
+```
+
+That's it: Lumora opens, and from then on it's in your app menu like any other app. It lives in `~/.local/share/lumora` and updates itself (**Settings → Updates**). Any x86-64 distro with glibc 2.31 or newer works.
+
+To remove it later:
+
+```bash
+rm -rf ~/.local/share/lumora ~/.local/share/applications/lumora.desktop
+```
+
+### Windows 10/11
+
+Open PowerShell, paste this line and press Enter:
+
+```powershell
+irm https://github.com/flamrot/lumora/releases/latest/download/lumora-windows-x86_64.zip -OutFile "$env:TEMP\lumora.zip"; Expand-Archive "$env:TEMP\lumora.zip" "$env:LOCALAPPDATA\Lumora" -Force; & "$env:LOCALAPPDATA\Lumora\lumora.exe"
+```
+
+Or download `lumora-windows-x86_64.zip` from [Releases](https://github.com/flamrot/lumora/releases/latest), right-click it, choose **Extract All**, and run `lumora.exe`. Turn on **Start with Windows** in Settings to install it properly (see [Running](#running)).
+
+### macOS
+
+Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/releases/latest), open it, and drag **Lumora** into Applications. When a new version is out, **Settings → Updates** opens its download page.
 
 ## Features
 
