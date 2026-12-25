@@ -103,6 +103,7 @@ pub struct LumoraApp {
 
 impl LumoraApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+        crate::updater::check_in_background();
         ui::install(&cc.egui_ctx);
         const ICON_SIZE: usize = 64;
         let icon = cc.egui_ctx.load_texture(
@@ -276,6 +277,11 @@ impl LumoraApp {
                     let count = self.devices.len();
                     let device = if count == 1 { "device" } else { "devices" };
                     ui.label(ui::numeric(format!("{count} {device}"), 13.0).color(MUTED));
+                    if let crate::updater::Status::Available(r) = crate::updater::status() {
+                        if ui.link(RichText::new(format!("Update to {}", r.version)).color(ACCENT)).clicked() {
+                            self.view = View::Settings;
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Hides to the tray (Lumora keeps running); Quit is in
                         // the tray menu. Without a tray icon it really quits.
@@ -326,6 +332,8 @@ impl LumoraApp {
             }
         });
 
+        ui.add_space(10.0);
+        updates(ui);
         ui.add_space(10.0);
         if crate::platform::caps().ram_lighting {
             self.ram_lighting(ui, cfg);
@@ -793,6 +801,48 @@ fn score_plate(ui: &mut Ui, width: f32, label: &str, value: Option<f32>, unit: &
             true,
             format!("{label} {number} {unit}"),
         )
+    });
+}
+
+fn updates(ui: &mut Ui) {
+    use crate::updater::{self, Status};
+    ui::section_heading(ui, "Updates");
+    ui::card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let status = updater::status();
+        if matches!(status, Status::Checking | Status::Installing) {
+            ui.ctx().request_repaint_after(Duration::from_millis(300));
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Lumora {}", env!("CARGO_PKG_VERSION"))).color(TEXT));
+            let busy = matches!(status, Status::Checking | Status::Installing | Status::Installed(_));
+            if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+                updater::check_in_background();
+            }
+        });
+        let (text, error) = match &status {
+            Status::Idle => (String::new(), false),
+            Status::Checking => ("Checking…".into(), false),
+            Status::UpToDate => ("You have the latest version.".into(), false),
+            Status::Available(r) => (format!("Version {} is available.", r.version), false),
+            Status::Installing => ("Downloading and installing…".into(), false),
+            Status::Installed(msg) => (msg.clone(), false),
+            Status::Failed(msg) => (msg.clone(), true),
+        };
+        if !text.is_empty() {
+            ui.label(RichText::new(text).size(12.0).color(if error { ui::ERROR } else { MUTED }));
+        }
+        if let Status::Available(r) = status {
+            ui.horizontal(|ui| {
+                let label = if updater::can_install() { "Update now" } else { "Download" };
+                if ui.button(label).clicked() {
+                    updater::install_in_background(r.clone());
+                }
+                if ui.link("What's new").clicked() {
+                    updater::open_page(&r.page);
+                }
+            });
+        }
     });
 }
 

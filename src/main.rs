@@ -55,6 +55,7 @@ mod toast;
 #[cfg_attr(target_os = "macos", path = "platform/macos/tray.rs")]
 #[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/tray.rs")]
 mod tray;
+mod updater;
 mod ui;
 mod worker;
 
@@ -779,6 +780,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     log::init();
+    updater::cleanup();
     log::install_crash_handler();
     log::start_cpu_profiler();
     autostart::migrate_legacy();
