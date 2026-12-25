@@ -44,7 +44,8 @@ pub fn migrate_legacy() {}
 
 /// Linux: Wayland taskbars ignore the window's own icon and look up a
 /// `<app_id>.desktop` file instead, so install one (and its icon) for "lumora".
-/// Rewritten only when it changed, e.g. after the exe moved.
+/// Rewritten only when it changed, e.g. after the exe moved; a start-at-login
+/// entry is pointed at this copy as well.
 #[cfg(target_os = "linux")]
 pub fn register_app() {
     let (Some(data), Ok(exe)) = (dirs::data_dir(), std::env::current_exe()) else { return };
@@ -64,6 +65,11 @@ pub fn register_app() {
     if std::fs::read_to_string(&entry).ok().as_deref() != Some(text.as_str()) {
         let _ = std::fs::create_dir_all(entry.parent().unwrap_or(&data));
         let _ = std::fs::write(&entry, text);
+    }
+    // Start at login follows this copy too, so moving or reinstalling Lumora
+    // doesn't keep starting the old one.
+    if is_enabled() {
+        let _ = set(true);
     }
 }
 

@@ -337,7 +337,9 @@ impl LumoraApp {
         ui.add_space(10.0);
         if crate::platform::caps().ram_lighting {
             self.ram_lighting(ui, cfg);
+            ui.add_space(10.0);
         }
+        settings::about(ui);
     }
 
     fn ram_lighting(&mut self, ui: &mut Ui, cfg: &Config) {

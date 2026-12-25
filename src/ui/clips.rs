@@ -23,8 +23,8 @@ const LABEL_WIDTH: f32 = 72.0;
 const AUDIO_PICKER_WIDTH: f32 = 216.0;
 const FOLDER_BUTTON_WIDTH: f32 = 56.0;
 const GAME_SOUND_TOOLTIP: &str = "Only the game in front; voice chat and music are left out";
-const SAVE_KEY: &str = "Ctrl+Shift+F8";
-const RECORD_KEY: &str = "Ctrl+Shift+F7";
+pub const SAVE_KEY: &str = "Ctrl+Shift+F8";
+pub const RECORD_KEY: &str = "Ctrl+Shift+F7";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum DateFilter {

@@ -261,3 +261,69 @@ fn kit_label(kit: RamKit) -> &'static str {
         RamKit::PatriotViperSteel => "Patriot Viper Steel RGB",
     }
 }
+
+/// "How to use" and "About" at the bottom of Settings.
+pub fn about(ui: &mut Ui) {
+    let line = |ui: &mut Ui, title: &str, text: &str| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(title).font(super::semibold(13.0)).color(TEXT));
+            ui.label(RichText::new(text).size(13.0).color(MUTED));
+        });
+    };
+    let tray = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
+
+    section_heading(ui, "How to use");
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        line(ui, "Lighting", "pick a scene, or turn off Sync all and click a zone to colour it. Keyboards with per-key lighting have a Keys editor.");
+        line(ui, "Peripherals", "DPI stages and button bindings, saved in the mouse itself so they work everywhere.");
+        line(ui, "System", "live temperatures, fan curves and power modes.");
+        line(ui, "Audio", "volume, mute and output for each app.");
+        line(ui, "Games", "Lumora notices games you play; give one a profile to switch lighting, power and the overlay while it runs.");
+        line(ui, "Clips", "keeps the last moments of your game so you can save them as a clip.");
+        line(ui, "Deck", "turns a phone or tablet into a button panel for your PC.");
+        ui.add_space(4.0);
+        ui.label(RichText::new("Hotkeys").font(super::semibold(13.0)).color(TEXT));
+        for (keys, what) in [
+            (overlay::HOTKEY_LABEL, "show or hide the performance overlay"),
+            (super::clips::SAVE_KEY, "save a clip"),
+            (super::clips::RECORD_KEY, "start or stop recording"),
+            (crate::toast::MIC_HOTKEY_LABEL, "mute or unmute your mic"),
+        ] {
+            ui.horizontal(|ui| {
+                ui.add_sized([110.0, 18.0], egui::Label::new(super::numeric(keys, 13.0).color(ACCENT)));
+                ui.label(RichText::new(what).size(13.0).color(MUTED));
+            });
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Tabs only show up when your PC supports them. Closing the window keeps Lumora running in the {tray}; quit it from there."
+            ))
+            .size(12.0)
+            .color(MUTED),
+        );
+    });
+
+    ui.add_space(10.0);
+    section_heading(ui, "About");
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(format!("Lumora {}", env!("CARGO_PKG_VERSION"))).font(super::semibold(15.0)).color(TEXT));
+        ui.label(
+            RichText::new(
+                "One small app for your gaming PC instead of a pile of vendor apps: RGB lighting, mouse settings, \
+                 a performance overlay, clips, fans, per-app audio, power modes and game profiles.",
+            )
+            .size(13.0)
+            .color(MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.hyperlink_to("GitHub", "https://github.com/flamrot/lumora");
+            ui.label(RichText::new("·").color(MUTED));
+            ui.hyperlink_to("Releases", "https://github.com/flamrot/lumora/releases");
+            ui.label(RichText::new("·").color(MUTED));
+            ui.label(RichText::new("MIT License").size(12.0).color(MUTED));
+        });
+    });
+}
