@@ -96,7 +96,8 @@ impl GamesPanel {
             empty = false;
             ui.push_id(&game.exe, |ui| {
                 card().show(ui, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // A bare right-to-left layout here would claim the page's whole height.
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), ROW_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
                         if widgets::plain_button(ui, vec2(80.0, ROW_HEIGHT), "+ Profile").clicked()
                         {
                             add_profile(shared, game.exe.clone());
@@ -131,7 +132,7 @@ impl GamesPanel {
         let mut choices = profile.clone();
 
         card().show(ui, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), ROW_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
                 remove = widgets::plain_button(ui, vec2(26.0, ROW_HEIGHT), "×")
                     .on_hover_text("Remove profile")
                     .clicked();
@@ -162,7 +163,7 @@ impl GamesPanel {
                     }
                 });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 // macOS needs a password for each power change, so profiles don't switch it there.
                 let power = !cfg!(target_os = "macos");
                 let width = widgets::column_width(ui, if power { 3 } else { 2 });
