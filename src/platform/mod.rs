@@ -34,9 +34,9 @@ pub fn caps() -> Caps {
         // No motherboard fan control or SMBus RAM on a Mac.
         Caps { fans: false, power: true, audio_per_app: true, overlay: true, autostart: true, ram_lighting: false, game_profiles: true, clips: true, deck: true }
     } else {
-        // Linux: sound, power, fans, games, clips; the overlay is MangoHud; RAM lighting is planned.
+        // Linux: sound, power, fans, games, clips; the overlay is MangoHud; RAM lighting via i2c-dev.
         let linux = cfg!(target_os = "linux");
-        Caps { fans: linux, power: linux && have("powerprofilesctl"), audio_per_app: linux, overlay: mangohud(), autostart: true, ram_lighting: false, game_profiles: linux, clips: linux, deck: true }
+        Caps { fans: linux, power: linux && have("powerprofilesctl"), audio_per_app: linux, overlay: mangohud(), autostart: true, ram_lighting: linux, game_profiles: linux, clips: linux, deck: true }
     }
 }
 

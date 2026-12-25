@@ -1,6 +1,6 @@
 [package]
 name = "lumora"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 default-run = "lumora"
 description = "One app for gaming PC lighting, performance overlay, fans, audio and power"
@@ -17,6 +17,8 @@ lumora-deck = { path = "deck" }
 # Deck control key (already in the tree via lumora-deck).
 getrandom = "0.2"
 qrcodegen = "1.8"
+# Update checksums (already in the tree).
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }

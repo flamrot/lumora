@@ -516,3 +516,329 @@ pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
     }
     Ok(out)
 }
+
+/// DPI levels and button bindings of a wired mouse's active onboard profile
+/// (feature 0x8100), as libratbag/Piper edit them. Only the DPI list and the
+/// buttons the user changed are touched; every other byte of the profile
+/// (lighting, report rate, macros) is written back as the mouse gave it.
+pub mod settings {
+    use super::{HidPP, HIDPP_LONG_USAGE, HIDPP_USAGE_PAGE, LOGITECH_VID, RECEIVER_PIDS, TIMEOUT, WIRED_INDEX};
+    use anyhow::{bail, Context, Result};
+
+    const FEATURE_ONBOARD_PROFILES: u16 = 0x8100;
+    const FEATURE_ADJUSTABLE_DPI: u16 = 0x2201;
+    const DPI_OFFSET: usize = 3;
+    const BUTTONS_OFFSET: usize = 32;
+    /// Profile directory sector; user profiles sit at 0x0001.., ROM at 0x0100..
+    const DIRECTORY: u16 = 0x0000;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Profile {
+        /// Active onboard profile, 1-based.
+        pub number: u8,
+        /// 0 = level turned off.
+        pub dpi: [u16; 5],
+        pub buttons: Vec<[u8; 4]>,
+        pub dpi_range: (u16, u16),
+    }
+
+    /// Wired Logitech mice only ("logitech:046d:pid[:serial]").
+    pub fn supported(id: &str) -> bool {
+        parse_id(id).is_some()
+    }
+
+    fn parse_id(id: &str) -> Option<(u16, Option<&str>)> {
+        let mut parts = id.strip_prefix("logitech:046d:")?.splitn(2, ':');
+        let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
+        // shortcut: mice behind a receiver aren't handled, upgrade when someone needs wireless settings.
+        (!RECEIVER_PIDS.contains(&pid)).then_some((pid, parts.next()))
+    }
+
+    struct Mouse {
+        hid: HidPP,
+        feature: u8,
+        sector_size: usize,
+        button_count: usize,
+    }
+
+    fn open(id: &str) -> Result<Mouse> {
+        let (pid, serial) = parse_id(id).context("not a wired Logitech device")?;
+        let api = hidapi::HidApi::new().context("HID init failed")?;
+        let info = api
+            .device_list()
+            .find(|d| {
+                d.vendor_id() == LOGITECH_VID
+                    && d.product_id() == pid
+                    && d.usage_page() == HIDPP_USAGE_PAGE
+                    && d.usage() == HIDPP_LONG_USAGE
+                    && serial.is_none_or(|s| d.serial_number() == Some(s))
+            })
+            .context("mouse not found; is it plugged in?")?;
+        // shortcut: a second handle next to the lighting one; replies are told apart by feature index, which is enough while lighting only uses its own feature.
+        let hid = HidPP { dev: info.open_device(&api).context("could not open the mouse")?, index: WIRED_INDEX, timeout: TIMEOUT };
+        let feature = hid
+            .feature_index(FEATURE_ONBOARD_PROFILES)?
+            .context("this mouse has no onboard profiles")?;
+        let desc = hid.request(feature, 0, &[])?;
+        // [memory model, profile format, macro format, profiles, rom profiles, buttons, sectors, size hi, size lo, ...]
+        if desc[0] != 1 || !(1..=5).contains(&desc[1]) {
+            bail!("unknown onboard memory layout ({}, {})", desc[0], desc[1]);
+        }
+        let sector_size = u16::from_be_bytes([desc[7], desc[8]]) as usize;
+        if !(BUTTONS_OFFSET + 64 + 2..=4096).contains(&sector_size) {
+            bail!("unexpected profile size {sector_size}");
+        }
+        Ok(Mouse { hid, feature, sector_size, button_count: (desc[5] as usize).min(16) })
+    }
+
+    impl Mouse {
+        fn read_sector(&self, sector: u16) -> Result<Vec<u8>> {
+            let mut data = vec![0u8; self.sector_size];
+            let mut offset = 0;
+            while offset < self.sector_size {
+                // The firmware refuses reads past the end, so the last chunk overlaps.
+                let at = offset.min(self.sector_size - 16);
+                let s = sector.to_be_bytes();
+                let o = (at as u16).to_be_bytes();
+                let chunk = self.hid.request(self.feature, 5, &[s[0], s[1], o[0], o[1]])?;
+                data[at..at + 16].copy_from_slice(&chunk);
+                offset += 16;
+            }
+            Ok(data)
+        }
+
+        fn write_sector(&self, sector: u16, data: &[u8]) -> Result<()> {
+            let s = sector.to_be_bytes();
+            let n = (data.len() as u16).to_be_bytes();
+            self.hid.request(self.feature, 6, &[s[0], s[1], 0, 0, n[0], n[1]])?;
+            for chunk in data.chunks(16) {
+                let mut p = [0u8; 16];
+                p[..chunk.len()].copy_from_slice(chunk);
+                self.hid.request(self.feature, 7, &p)?;
+            }
+            self.hid.request(self.feature, 8, &[])?;
+            Ok(())
+        }
+
+        /// The active profile's number and the user sector it lives in.
+        fn active(&self) -> Result<(u8, u16)> {
+            if self.hid.request(self.feature, 2, &[])?[0] != 1 {
+                bail!("the mouse is in host mode (another app controls it), so onboard settings don't apply");
+            }
+            let number = self.hid.request(self.feature, 4, &[])?[1];
+            let dir = self.read_sector(DIRECTORY)?;
+            if !crc_ok(&dir) {
+                bail!("the mouse still uses its factory profiles; save them once in G HUB or Piper, then try again");
+            }
+            let at = 4 * (number as usize).checked_sub(1).context("no active profile")?;
+            let sector = u16::from_be_bytes([dir[at], dir[at + 1]]);
+            if sector == DIRECTORY || sector >= 0x0100 {
+                bail!("profile {number} is not stored in user memory (sector {sector:#06x})");
+            }
+            Ok((number, sector))
+        }
+
+        /// 0x2201 getSensorDpiList: values, with 0xE000+step between a range's ends.
+        fn dpi_range(&self) -> (u16, u16) {
+            let fallback = (100, 25600);
+            let Ok(Some(f)) = self.hid.feature_index(FEATURE_ADJUSTABLE_DPI) else { return fallback };
+            let Ok(r) = self.hid.request(f, 1, &[0]) else { return fallback };
+            let values: Vec<u16> = r[1..]
+                .chunks(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .take_while(|&v| v != 0)
+                .filter(|&v| v < 0xE000)
+                .collect();
+            match (values.first(), values.last()) {
+                (Some(&lo), Some(&hi)) if lo < hi => (lo, hi),
+                _ => fallback,
+            }
+        }
+    }
+
+    /// CRC-CCITT (seed 0xFFFF) over all but the last two bytes, stored big-endian there.
+    fn crc(data: &[u8]) -> u16 {
+        let mut crc: u16 = 0xFFFF;
+        for &b in data {
+            let temp = (crc >> 8) ^ b as u16;
+            crc <<= 8;
+            let mut quick = temp ^ (temp >> 4);
+            crc ^= quick;
+            quick <<= 5;
+            crc ^= quick;
+            quick <<= 7;
+            crc ^= quick;
+        }
+        crc
+    }
+
+    fn crc_ok(sector: &[u8]) -> bool {
+        let n = sector.len() - 2;
+        crc(&sector[..n]) == u16::from_be_bytes([sector[n], sector[n + 1]])
+    }
+
+    fn apply(sector: &mut [u8], p: &Profile) {
+        for (i, dpi) in p.dpi.iter().enumerate() {
+            sector[DPI_OFFSET + 2 * i..DPI_OFFSET + 2 * i + 2].copy_from_slice(&dpi.to_le_bytes());
+        }
+        for (i, b) in p.buttons.iter().enumerate() {
+            sector[BUTTONS_OFFSET + 4 * i..BUTTONS_OFFSET + 4 * i + 4].copy_from_slice(b);
+        }
+        let n = sector.len() - 2;
+        let c = crc(&sector[..n]);
+        sector[n..].copy_from_slice(&c.to_be_bytes());
+    }
+
+    fn parse(number: u8, sector: &[u8], button_count: usize, dpi_range: (u16, u16)) -> Profile {
+        let mut dpi = [0u16; 5];
+        for (i, d) in dpi.iter_mut().enumerate() {
+            *d = u16::from_le_bytes([sector[DPI_OFFSET + 2 * i], sector[DPI_OFFSET + 2 * i + 1]]);
+        }
+        let buttons = (0..button_count)
+            .map(|i| sector[BUTTONS_OFFSET + 4 * i..BUTTONS_OFFSET + 4 * i + 4].try_into().unwrap())
+            .collect();
+        Profile { number, dpi, buttons, dpi_range }
+    }
+
+    pub fn load(id: &str) -> Result<Profile> {
+        let m = open(id)?;
+        let (number, sector) = m.active()?;
+        let data = m.read_sector(sector)?;
+        if !crc_ok(&data) {
+            bail!("profile {number} failed its checksum; not touching it");
+        }
+        Ok(parse(number, &data, m.button_count, m.dpi_range()))
+    }
+
+    /// Write `p` into the mouse's flash. Fails without writing if the active
+    /// profile changed since `load` or the stored profile looks damaged.
+    pub fn save(id: &str, p: &Profile) -> Result<()> {
+        let (lo, hi) = p.dpi_range;
+        if p.dpi.iter().any(|&d| d != 0 && !(lo..=hi).contains(&d)) || p.dpi.iter().all(|&d| d == 0) {
+            bail!("DPI must be between {lo} and {hi}, with at least one level on");
+        }
+        let m = open(id)?;
+        let (number, sector) = m.active()?;
+        if number != p.number {
+            bail!("the mouse switched to profile {number}; reload first");
+        }
+        let mut data = m.read_sector(sector)?;
+        if !crc_ok(&data) {
+            bail!("profile {number} failed its checksum; not touching it");
+        }
+        if p.buttons.len() != m.button_count {
+            bail!("button count changed; reload first");
+        }
+        apply(&mut data, p);
+        m.write_sector(sector, &data)?;
+        if m.read_sector(sector)? != data {
+            bail!("the mouse didn't keep the new profile");
+        }
+        // Re-selecting the profile makes the mouse load the new settings.
+        m.hid.request(m.feature, 3, &[0, number])?;
+        Ok(())
+    }
+
+    const KEYS: &[(&str, u8)] = &[
+        ("A", 0x04), ("B", 0x05), ("C", 0x06), ("D", 0x07), ("E", 0x08), ("F", 0x09), ("G", 0x0A),
+        ("H", 0x0B), ("I", 0x0C), ("J", 0x0D), ("K", 0x0E), ("L", 0x0F), ("M", 0x10), ("N", 0x11),
+        ("O", 0x12), ("P", 0x13), ("Q", 0x14), ("R", 0x15), ("S", 0x16), ("T", 0x17), ("U", 0x18),
+        ("V", 0x19), ("W", 0x1A), ("X", 0x1B), ("Y", 0x1C), ("Z", 0x1D), ("1", 0x1E), ("2", 0x1F),
+        ("3", 0x20), ("4", 0x21), ("5", 0x22), ("6", 0x23), ("7", 0x24), ("8", 0x25), ("9", 0x26),
+        ("0", 0x27), ("Enter", 0x28), ("Esc", 0x29), ("Backspace", 0x2A), ("Tab", 0x2B),
+        ("Space", 0x2C), ("F1", 0x3A), ("F2", 0x3B), ("F3", 0x3C), ("F4", 0x3D), ("F5", 0x3E),
+        ("F6", 0x3F), ("F7", 0x40), ("F8", 0x41), ("F9", 0x42), ("F10", 0x43), ("F11", 0x44),
+        ("F12", 0x45), ("Delete", 0x4C), ("Right", 0x4F), ("Left", 0x50), ("Down", 0x51), ("Up", 0x52),
+    ];
+
+    /// Every binding the UI offers, in menu order.
+    pub fn actions() -> Vec<(String, [u8; 4])> {
+        let mut out: Vec<(String, [u8; 4])> = [
+            ("Left click", [0x80, 0x01, 0x00, 0x01]),
+            ("Right click", [0x80, 0x01, 0x00, 0x02]),
+            ("Middle click", [0x80, 0x01, 0x00, 0x04]),
+            ("Back", [0x80, 0x01, 0x00, 0x08]),
+            ("Forward", [0x80, 0x01, 0x00, 0x10]),
+            ("Scroll left", [0x90, 0x01, 0xFF, 0xFF]),
+            ("Scroll right", [0x90, 0x02, 0xFF, 0xFF]),
+            ("DPI up", [0x90, 0x03, 0xFF, 0xFF]),
+            ("DPI down", [0x90, 0x04, 0xFF, 0xFF]),
+            ("DPI cycle", [0x90, 0x05, 0xFF, 0xFF]),
+            ("DPI shift (sniper)", [0x90, 0x07, 0xFF, 0xFF]),
+            ("Next profile", [0x90, 0x08, 0xFF, 0xFF]),
+            ("Cycle profile", [0x90, 0x0A, 0xFF, 0xFF]),
+            ("Play / pause", [0x80, 0x03, 0x00, 0xCD]),
+            ("Volume up", [0x80, 0x03, 0x00, 0xE9]),
+            ("Volume down", [0x80, 0x03, 0x00, 0xEA]),
+            ("Mute", [0x80, 0x03, 0x00, 0xE2]),
+            ("Ctrl", [0x80, 0x02, 0x01, 0x00]),
+            ("Shift", [0x80, 0x02, 0x02, 0x00]),
+            ("Alt", [0x80, 0x02, 0x04, 0x00]),
+            ("Disabled", [0xFF, 0x00, 0x00, 0x00]),
+        ]
+        .iter()
+        .map(|(n, b)| (n.to_string(), *b))
+        .collect();
+        out.extend(KEYS.iter().map(|(n, k)| (format!("Key {n}"), [0x80, 0x02, 0x00, *k])));
+        out
+    }
+
+    pub fn label(b: [u8; 4]) -> String {
+        if b[0] == 0xFF {
+            return "Disabled".into();
+        }
+        // Special actions: the firmware fills the unused bytes with FF or 00.
+        actions()
+            .into_iter()
+            .find(|(_, a)| *a == b || (b[0] == 0x90 && a[..2] == b[..2]))
+            .map(|(n, _)| n)
+            .unwrap_or_else(|| match b {
+                [0x00, ..] => "Macro".into(),
+                [0x80, 0x02, m, k] => format!("Key 0x{k:02X} (mods {m:#04x})"),
+                _ => format!("Other ({:02X} {:02X} {:02X} {:02X})", b[0], b[1], b[2], b[3]),
+            })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn crc_matches_ccitt_false() {
+            // CRC-16/CCITT-FALSE check value.
+            assert_eq!(crc(b"123456789"), 0x29B1);
+        }
+
+        #[test]
+        fn edit_keeps_other_bytes_and_fixes_crc() {
+            let mut sector: Vec<u8> = (0..255u8).collect();
+            let n = sector.len() - 2;
+            let c = crc(&sector[..n]);
+            sector[n..].copy_from_slice(&c.to_be_bytes());
+            let mut p = parse(1, &sector, 11, (100, 25600));
+            p.dpi[0] = 800;
+            p.buttons[5] = [0x90, 0x05, 0, 0];
+            assert_eq!(label([0x90, 0x07, 0xFF, 0xFF]), "DPI shift (sniper)");
+            assert_eq!(label([0x90, 0x07, 0x00, 0x00]), "DPI shift (sniper)");
+            let mut edited = sector.clone();
+            apply(&mut edited, &p);
+            assert!(crc_ok(&edited));
+            assert_eq!(parse(1, &edited, 11, (100, 25600)), p);
+            let changed: Vec<usize> = (0..n).filter(|&i| edited[i] != sector[i]).collect();
+            assert!(changed.iter().all(|&i| (3..5).contains(&i) || (52..56).contains(&i)), "{changed:?}");
+        }
+
+        #[test]
+        #[ignore = "needs a wired G502; rewrites its active profile unchanged"]
+        fn rewrite_real_mouse_unchanged() {
+            let p = load("logitech:046d:c08b").unwrap();
+            println!("{p:?}");
+            for b in &p.buttons {
+                println!("{}", label(*b));
+            }
+            // Writes the same bytes back: exercises write, read-back and reload.
+            save("logitech:046d:c08b", &p).unwrap();
+            assert_eq!(load("logitech:046d:c08b").unwrap(), p);
+        }
+    }
+}

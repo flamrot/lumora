@@ -47,6 +47,7 @@ mod power_types;
 mod profiles;
 mod sensors;
 mod shared;
+#[cfg_attr(not(windows), path = "platform/unix/smbus.rs")]
 mod smbus;
 #[cfg_attr(target_os = "macos", path = "platform/macos/toast.rs")]
 #[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/toast.rs")]
@@ -54,6 +55,7 @@ mod toast;
 #[cfg_attr(target_os = "macos", path = "platform/macos/tray.rs")]
 #[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/tray.rs")]
 mod tray;
+mod updater;
 mod ui;
 mod worker;
 
@@ -778,6 +780,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     log::init();
+    updater::cleanup();
     log::install_crash_handler();
     log::start_cpu_profiler();
     autostart::migrate_legacy();
@@ -828,7 +831,7 @@ fn main() -> anyhow::Result<()> {
         .with_app_id("lumora")
         .with_icon(icon)
         .with_visible(!start_hidden)
-        .with_inner_size([520.0, 680.0])
+        .with_inner_size([760.0, 840.0])
         .with_min_inner_size([420.0, 420.0]);
     if start_hidden {
         // eframe always shows the window after its first frame. Open it far

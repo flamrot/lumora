@@ -2,6 +2,10 @@
 
 One light, native Rust app for a gaming PC instead of a pile of vendor apps: RGB lighting, a performance overlay, instant replay clips, fans, per-app audio, power modes and per-game profiles. In the tray it uses about 15–20 MB of RAM and next to no CPU.
 
+## Download
+
+Get the latest build from [Releases](https://github.com/flamrot/lumora/releases/latest): `lumora-windows-x86_64.zip` (Windows 10/11), `lumora-linux-x86_64.tar.gz` (any x86-64 distro with glibc 2.31+, Bazzite and SteamOS included) or `Lumora-macos.zip`. Lumora checks for new versions when it starts; **Settings → Updates** installs them on Windows and Linux (on macOS it opens the release page).
+
 ## Features
 
 - **Lighting**: one scene across every device (static, breathing, colour cycle, rainbow wave), per-zone colours, per-key painting on keyboards and mice, and Windows Dynamic Lighting devices. Optionally lights off, or a chosen scene, while a game runs.
@@ -46,7 +50,7 @@ macOS: `scripts/macos-app.sh` builds `target/release/Lumora.app` (Rust from rust
 
 Linux: `scripts/linux-portable.sh` builds `target/linux-portable/lumora-linux-x86_64.tar.gz` inside Debian 11 (needs Docker). That binary runs on any distro with glibc 2.31 or newer, Bazzite and SteamOS included. A plain `cargo build` on a new distro gives a binary that only runs on distros at least as new.
 
-GitHub Actions builds Windows, Linux and macOS on every push (`.github/workflows/build.yml`).
+GitHub Actions builds Windows, Linux and macOS on every push (`.github/workflows/build.yml`). Pushing a version tag that matches `Cargo.toml` (e.g. `v0.3.0`) also publishes a release with those builds and a `SHA256SUMS` file, which the in-app updater checks downloads against.
 
 ## Running
 

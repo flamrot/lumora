@@ -39,10 +39,16 @@ fn exe_of(pid: u32) -> Option<String> {
 
 const HELPERS: &[&str] = &[
     "reaper", "steam", "steamwebhelper", "pressure-vessel", "bwrap", "srt-bwrap", "wineserver", "winedevice.exe", "services.exe",
-    "plugplay.exe", "svchost.exe", "rpcss.exe", "explorer.exe", "conhost.exe", "tabtip.exe", "crashhandler.exe", "gamescope",
+    "plugplay.exe", "svchost.exe", "rpcss.exe", "explorer.exe", "conhost.exe", "tabtip.exe", "gamescope",
     "gamescopereaper", "wineboot.exe", "start.exe", "pv-adverb", "steam.exe", "python3", "sh", "bash", "wine64-preloader",
     "wine-preloader",
 ];
+
+/// Helpers by name pattern: crash reporters games leave running (Unity's
+/// UnityCrashHandler64.exe, Unreal's CrashReportClient.exe, crashpad).
+fn is_helper(exe: &str) -> bool {
+    HELPERS.contains(&exe) || ["crashhandler", "crashreport", "crashpad"].iter().any(|h| exe.contains(h))
+}
 
 /// Launchers that start Wine/Proton games outside Steam (Lutris, Heroic, ...).
 const LAUNCHERS: &[&str] = &["lutris-wrapper", "legendary", "gogdl", "nile", "umu-run", "heroic"];
@@ -114,7 +120,7 @@ fn scan_game() -> Option<(u32, String)> {
             continue;
         }
         if let Some(exe) = exe_of(p) {
-            if !HELPERS.contains(&exe.as_str()) && !exe.ends_with(".so") {
+            if !is_helper(&exe) && !exe.ends_with(".so") {
                 // Prefer a Windows exe (Proton), else the highest pid seen.
                 if best.as_ref().map_or(true, |(_, b)| exe.ends_with(".exe") || !b.ends_with(".exe")) {
                     best = Some((p, exe));
@@ -169,7 +175,21 @@ mod tests {
     }
 
     #[test]
+    fn crash_reporters_are_not_games() {
+        for exe in ["unitycrashhandler64.exe", "unitycrashhandler32.exe", "crashreportclient.exe", "crashpad_handler"] {
+            assert!(super::is_helper(exe), "{exe}");
+        }
+        assert!(!super::is_helper("crashbandicoot.exe"));
+        assert!(!super::is_helper("risk of rain 2.exe"));
+    }
+
+    #[test]
     fn wine_games_count_only_when_a_launcher_started_them() {
+        // The scan sees the whole system: a real game would win or be found.
+        if let Some(game) = super::scan_game() {
+            eprintln!("skipped: {} is running", game.1);
+            return;
+        }
         // Wine shows the Windows program's path as the first argument.
         let by_lutris = r#"exec -a lutris-wrapper bash -c '(exec -a "C:\Games\lumoratest.exe" sleep 30); true'"#;
         assert_eq!(scan_with(by_lutris).as_deref(), Some("lumoratest.exe"));
