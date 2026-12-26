@@ -40,36 +40,19 @@ use crate::smbus::Smbus;
 use anyhow::{bail, Result};
 use std::time::Duration;
 
-/// A motherboard string as the firmware reports it (Linux: DMI in sysfs).
-#[cfg(not(windows))]
-fn board_string(linux: &str, _windows: &str) -> Option<String> {
-    std::fs::read_to_string(format!("/sys/class/dmi/id/{linux}")).ok().map(|s| s.trim().to_string())
-}
-
-/// A motherboard string as the BIOS reports it, e.g. "ASUSTeK COMPUTER INC.".
-#[cfg(windows)]
-fn board_string(_linux: &str, windows: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-    let key = crate::pawnio::wide(r"HARDWARE\DESCRIPTION\System\BIOS");
-    let value = crate::pawnio::wide(windows);
-    let mut buf = [0u16; 256];
-    let mut size = (buf.len() * 2) as u32;
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    if rc != 0 {
-        return None;
+/// A motherboard string as the firmware reports it (Linux: DMI in sysfs;
+/// Windows: the BIOS key in the registry, e.g. "ASUSTeK COMPUTER INC.").
+pub(crate) fn board_string(linux: &str, windows: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let _ = linux;
+        crate::platform::reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", windows)
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]).trim().to_string())
+    #[cfg(not(windows))]
+    {
+        let _ = windows;
+        std::fs::read_to_string(format!("/sys/class/dmi/id/{linux}")).ok().map(|s| s.trim().to_string())
+    }
 }
 
 /// (devices, warnings). Needs admin (PawnIO); returns nothing otherwise.

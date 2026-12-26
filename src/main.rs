@@ -26,6 +26,7 @@ mod deck_unelevated;
 #[cfg(target_os = "linux")]
 mod device_access;
 mod devices;
+mod diagnostics;
 mod effects;
 mod fan_types;
 #[cfg_attr(target_os = "macos", path = "platform/macos/fans.rs")]

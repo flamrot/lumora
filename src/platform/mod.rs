@@ -53,6 +53,23 @@ pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
     Ok(exe)
 }
 
+/// A text value under HKEY_LOCAL_MACHINE\\`key`.
+#[cfg(windows)]
+pub fn reg_sz(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let (key, value) = (crate::pawnio::wide(key), crate::pawnio::wide(value));
+    let mut buf = [0u16; 512];
+    let mut size = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]).trim().to_string())
+}
+
 /// What "start with the computer" is called on this system.
 pub fn autostart_label() -> &'static str {
     if cfg!(windows) {

@@ -1,0 +1,20 @@
+name: Device report
+description: Hardware that's missing or not working in Lumora. Make the report in Lumora's Settings → Device report.
+title: "Device report: "
+labels: ["device report"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What's missing or not working?
+      placeholder: e.g. My Corsair keyboard isn't listed under Lighting.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: From Settings → Device report → Send on GitHub (it's filled in, or paste it).
+      render: text
+    validations:
+      required: true

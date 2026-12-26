@@ -103,6 +103,8 @@ pub struct LumoraApp {
     fake_keyboard: keys::FakeKeyboard,
     scanning: bool,
     warnings: Vec<String>,
+    /// The device report from Settings, once made.
+    report: Option<String>,
     errors: Vec<(ErrorSource, String)>,
     new_error: bool,
     autostart: bool,
@@ -159,6 +161,7 @@ impl LumoraApp {
             fake_keyboard: keys::FakeKeyboard::new(),
             scanning: true,
             warnings: Vec::new(),
+            report: None,
             errors: Vec::new(),
             new_error: false,
             autostart: autostart::any_enabled(),
@@ -363,7 +366,42 @@ impl LumoraApp {
             self.ram_lighting(ui, cfg);
             ui.add_space(10.0);
         }
+        self.device_report(ui);
+        ui.add_space(10.0);
         settings::about(ui);
+    }
+
+    fn device_report(&mut self, ui: &mut Ui) {
+        ui::section_heading(ui, "Device report");
+        ui::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Something missing or not working? Send a report of this PC's hardware so support can be added. You see all of it before it's sent; it has no serial numbers or names.").size(13.0).color(MUTED));
+            ui.add_space(6.0);
+            let Some(report) = self.report.clone() else {
+                if ui.button("Make a report").clicked() {
+                    let mut problems = self.warnings.clone();
+                    problems.extend(self.errors.iter().map(|(_, e)| e.clone()));
+                    self.report = Some(crate::diagnostics::report(&self.devices, &problems));
+                }
+                return;
+            };
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut report.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Send on GitHub").on_hover_text("Opens a new GitHub issue with the report filled in (a free GitHub account is needed). It's also copied, to paste if the page is empty.").clicked() {
+                    ui.ctx().copy_text(report.clone());
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::diagnostics::issue_url(&report)));
+                }
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(report.clone());
+                }
+                if ui.button("Close").clicked() {
+                    self.report = None;
+                }
+            });
+        });
     }
 
     fn ram_lighting(&mut self, ui: &mut Ui, cfg: &Config) {
