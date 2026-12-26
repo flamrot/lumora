@@ -5,6 +5,7 @@
 
 use crate::config::Config;
 use crate::devices::{self, Rgb, RgbDevice};
+use crate::effects::Effect;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -62,12 +63,20 @@ pub enum Event {
     Error { device_id: String, message: String },
 }
 
+/// What a device was last told to show.
+#[derive(Clone, PartialEq)]
+enum Look {
+    Colors(Vec<Rgb>),
+    /// An effect the device plays by itself.
+    Effect(Effect),
+}
+
 struct Worker {
     state: Config,
     devs: Vec<Box<dyn RgbDevice>>,
     /// Settings key per device (unique even for identical devices).
     ids: Vec<String>,
-    last: Vec<Option<Vec<Rgb>>>,
+    last: Vec<Option<Look>>,
     epoch: Instant,
     last_error: Vec<Option<String>>,
     events: Sender<Event>,
@@ -207,12 +216,17 @@ impl Worker {
                 None => (0..n).map(|z| zone_color(z, (idx + z) as f32 / total as f32)).collect(),
             };
             idx += n;
+            let look = if !dark && sync_all && effect.is_animated() && d.plays_effect(&effect) {
+                Look::Effect(effect)
+            } else {
+                Look::Colors(colors)
+            };
             // Unchanged colours are skipped, except for devices that want a
             // periodic refresh (controllers that sleep or other apps reset).
             let stale = d
                 .refresh_interval()
                 .is_some_and(|r| self.last_write[i].is_none_or(|w| w.elapsed() >= r));
-            if self.last[i].as_ref() == Some(&colors) && !stale {
+            if self.last[i].as_ref() == Some(&look) && !stale {
                 continue;
             }
             // Slow controllers: skip this frame if the last write was too
@@ -223,10 +237,14 @@ impl Worker {
                 continue;
             }
             self.last_write[i] = Some(now);
-            let result = if d.led_layout().is_some() { d.set_leds(&colors) } else { d.set_zones(&colors) };
+            let result = match &look {
+                Look::Effect(e) => d.play_effect(e),
+                Look::Colors(c) if d.led_layout().is_some() => d.set_leds(c),
+                Look::Colors(c) => d.set_zones(c),
+            };
             match result {
                 Ok(()) => {
-                    self.last[i] = Some(colors);
+                    self.last[i] = Some(look);
                     self.last_error[i] = None;
                     self.failed.remove(id);
                 }

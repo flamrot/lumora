@@ -134,6 +134,18 @@ pub trait RgbDevice: Send {
         std::time::Duration::ZERO
     }
 
+    /// Can the device play this animated effect by itself? Then the worker
+    /// calls `play_effect` once instead of sending every frame.
+    fn plays_effect(&self, _effect: &crate::effects::Effect) -> bool {
+        false
+    }
+
+    /// Start an effect the device plays by itself. Only called when
+    /// `plays_effect` says yes.
+    fn play_effect(&mut self, _effect: &crate::effects::Effect) -> Result<()> {
+        anyhow::bail!("this device has no effects of its own")
+    }
+
     /// Re-send unchanged colours this often (None = only on change), for
     /// controllers that lose their state on sleep or to other apps.
     fn refresh_interval(&self) -> Option<std::time::Duration> {

@@ -10,9 +10,12 @@
 //!   custom mode (0x70) gives each of its 6 zones one palette colour.
 //! - GM11: 8-byte feature report 0 with checksum `FF - sum`: handshake,
 //!   mode trigger, brightness, then a 33-byte output report carrying the
-//!   palette (slot 7 = our colour) and "use slot 7".
+//!   palette (slot 7 = our colour) and "use slot 7". It has no live colour
+//!   mode and stops tracking movement while it takes a new mode, so animated
+//!   effects are the mouse's own (one write), never frames from here.
 
 use super::{Rgb, RgbDevice, Zone};
+use crate::effects::{Effect, EffectKind};
 use anyhow::{bail, Context, Result};
 use hidapi::{HidApi, HidDevice};
 use std::time::Duration;
@@ -61,6 +64,28 @@ fn gm11_packet(cmd: [u8; 7]) -> [u8; 9] {
     p
 }
 
+const GM11_HANDSHAKE: [u8; 7] = [0x03, 0x03, 0x0F, 0xF2, 0x40, 0, 0];
+
+/// The GM11's own version of an effect: mode, brightness, then speed (1..=3,
+/// high nibble) with the breathing colour or wave direction. None = it has
+/// none. A colour cycle becomes the wave, its only smooth multi-colour mode;
+/// breathing uses the nearest of its 7 colours.
+fn gm11_effect(e: &Effect) -> Option<[[u8; 7]; 3]> {
+    let (mode, option) = match e.kind {
+        EffectKind::Static => return None,
+        EffectKind::Breathing if e.color == Rgb::default() => return None,
+        EffectKind::Breathing => (0x03, palette_index(e.color) + 1),
+        EffectKind::ColorCycle | EffectKind::RainbowWave => (0x01, 0x01),
+    };
+    let speed = e.speed.round().clamp(1.0, 3.0) as u8;
+    let brightness = (e.brightness.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some([
+        [0x85, mode, 0, 0, 0, 0, 0],
+        [0x05, mode, 0x00, brightness, 0, 0, 0],
+        [0x05, mode, 0x08, (speed << 4) | option, 0, 0, 0],
+    ])
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Model {
     Gk30,
@@ -77,13 +102,15 @@ pub struct MsiPeripheral {
 }
 
 impl MsiPeripheral {
+    fn gm11_send(&self, cmd: [u8; 7]) -> Result<()> {
+        self.dev.send_feature_report(&gm11_packet(cmd))?;
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(())
+    }
+
     fn gm11_write(&self, c: Rgb) -> Result<()> {
-        let send = |cmd: [u8; 7]| -> Result<()> {
-            self.dev.send_feature_report(&gm11_packet(cmd))?;
-            std::thread::sleep(Duration::from_millis(5));
-            Ok(())
-        };
-        send([0x03, 0x03, 0x0F, 0xF2, 0x40, 0, 0])?; // handshake
+        let send = |cmd| self.gm11_send(cmd);
+        send(GM11_HANDSHAKE)?;
         if c == Rgb::default() {
             return send([0x05, 0, 0, 0, 0, 0, 0]); // lights off
         }
@@ -127,6 +154,14 @@ impl RgbDevice for MsiPeripheral {
         }
         self.colors = colors.to_vec();
         Ok(())
+    }
+    fn plays_effect(&self, effect: &Effect) -> bool {
+        self.model == Model::Gm11 && gm11_effect(effect).is_some()
+    }
+    fn play_effect(&mut self, effect: &Effect) -> Result<()> {
+        let packets = gm11_effect(effect).context("no such effect on this mouse")?;
+        self.gm11_send(GM11_HANDSHAKE)?;
+        packets.into_iter().try_for_each(|p| self.gm11_send(p))
     }
     // shortcut: both may save each change to their own memory (OpenRGB marks the GK30 "automatic save"), so writes are thinned to protect flash; lower it once confirmed they don't.
     fn min_interval(&self) -> Duration {
@@ -188,7 +223,23 @@ mod tests {
         let red_blue = [Rgb::new(255, 0, 0), Rgb::new(0, 0, 255), Rgb::default(), Rgb::default(), Rgb::default(), Rgb::new(0, 255, 0)];
         assert_eq!(gk30_packet(&red_blue), [0x07, 0xFF, 0x70, 0x04, 0x00, 0x02, 0x03, 0]);
         assert_eq!(gk30_packet(&[Rgb::default(); 6])[2], 0x00);
-        let p = gm11_packet([0x03, 0x03, 0x0F, 0xF2, 0x40, 0, 0]);
+        let p = gm11_packet(GM11_HANDSHAKE);
         assert_eq!(p[1..].iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0xFF);
+    }
+
+    #[test]
+    fn gm11_plays_effects_itself() {
+        let effect = |kind, color, speed| Effect { kind, color, speed, brightness: 1.0 };
+        let red = Rgb::new(255, 0, 0);
+        assert_eq!(
+            gm11_effect(&effect(EffectKind::RainbowWave, red, 1.0)),
+            Some([[0x85, 1, 0, 0, 0, 0, 0], [0x05, 1, 0, 0xFF, 0, 0, 0], [0x05, 1, 8, 0x11, 0, 0, 0]])
+        );
+        assert_eq!(gm11_effect(&effect(EffectKind::Breathing, red, 3.0)).unwrap()[2], [0x05, 3, 8, 0x31, 0, 0, 0]);
+        // Speeds below the mouse's slowest still give a valid speed.
+        assert_eq!(gm11_effect(&effect(EffectKind::ColorCycle, red, 0.2)).unwrap()[2][3], 0x11);
+        // Static colours, and breathing in black, go through the static path.
+        assert_eq!(gm11_effect(&effect(EffectKind::Static, red, 1.0)), None);
+        assert_eq!(gm11_effect(&effect(EffectKind::Breathing, Rgb::default(), 1.0)), None);
     }
 }

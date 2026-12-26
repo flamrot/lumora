@@ -247,7 +247,6 @@ impl LumoraApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let caps = crate::platform::caps();
-                    let has_peripherals = self.devices.iter().any(|d| ui::mouse::supported(&d.id));
                     // Tabs whose backend this system doesn't have yet are hidden.
                     let tabs: Vec<(View, &str)> = [
                         (View::Lighting, "LIGHTING"),
@@ -267,7 +266,6 @@ impl LumoraApp {
                         View::Games => caps.game_profiles,
                         View::Clips => caps.clips,
                         View::Deck => caps.deck,
-                        View::Peripherals => has_peripherals,
                         _ => true,
                     })
                     .collect();
@@ -683,7 +681,10 @@ impl LumoraApp {
     fn peripherals(&self, ui: &mut Ui) {
         let mice: Vec<_> = self.devices.iter().filter(|d| ui::mouse::supported(&d.id)).collect();
         if mice.is_empty() {
-            ui.label(RichText::new("No mouse with adjustable settings is connected.").color(MUTED));
+            ui.label(
+                RichText::new("No supported mouse is connected. DPI stages and button bindings work with Logitech mice for now; other mice only have lighting, on the Lighting tab.")
+                    .color(MUTED),
+            );
         }
         for device in mice {
             ui::section_heading(ui, &device.name);

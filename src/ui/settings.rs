@@ -284,7 +284,7 @@ pub fn about(ui: &mut Ui) {
     card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         line(ui, "Lighting", "pick a scene, or turn off Sync all and click a zone to colour it. Keyboards with per-key lighting have a Keys editor.");
-        line(ui, "Peripherals", "DPI stages and button bindings, saved in the mouse itself so they work everywhere.");
+        line(ui, "Peripherals", "DPI stages and button bindings for Logitech mice, saved in the mouse itself so they work everywhere.");
         line(ui, "System", "live temperatures, fan curves and power modes.");
         line(ui, "Audio", "volume, mute and output for each app.");
         line(ui, "Games", "Lumora notices games you play; give one a profile to switch lighting, power and the overlay while it runs.");
