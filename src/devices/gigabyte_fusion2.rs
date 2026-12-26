@@ -35,6 +35,11 @@ const SUPPORTED: &[(u16, u16)] = &[
     (ITE_VID, 0x5711),
     (GC_VID, 0xA100),
 ];
+
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    SUPPORTED.to_vec()
+}
 const USAGE_PAGE: u16 = 0xFF89;
 const USAGE: u16 = 0xCC;
 const REPORT_ID: u8 = 0xCC;

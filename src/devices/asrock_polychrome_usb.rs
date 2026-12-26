@@ -34,6 +34,11 @@ const SUPPORTED_PIDS: &[(u16, &str)] = &[
     (0x01A6, "DeskMini LED strip"),
 ];
 
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    SUPPORTED_PIDS.iter().map(|&(pid, _)| (ASROCK_VID, pid)).collect()
+}
+
 const CMD_SET_ZONE: u8 = 0x10;
 const CMD_READ_ZONE: u8 = 0x11;
 const CMD_READ_HEADER: u8 = 0x14;

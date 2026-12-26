@@ -76,6 +76,7 @@ Linux: lighting, sensors, per-app audio, game profiles, the Deck and start at lo
 - **Power modes**: power-profiles-daemon, or tuned-ppd on Fedora and Bazzite.
 - **Fans**: the motherboard's sensor driver (often `nct6775` or `it87`) and write access to `/sys/class/hwmon/*/pwm*` (root or a udev rule).
 - **RAM lighting**: the `i2c-dev` module and access to `/dev/i2c-*`.
+- **Device access**: lighting devices and the RAM's SMBus need a udev rule before a normal user can open them. When one can't be opened, Lighting shows **Set up device access**, which installs Lumora's rules ([`assets/linux/60-lumora.rules`](assets/linux/60-lumora.rules)) after one password prompt. By hand: `sudo cp 60-lumora.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger`.
 - **Clips**: gpu-screen-recorder on Wayland.
 - **Deck hotkeys and typing**: xdotool on X11; ydotool on Wayland (built into Bazzite). Lumora starts its own `ydotoold` when yours isn't running, which needs your user to be able to open `/dev/uinput`.
 

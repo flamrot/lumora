@@ -100,6 +100,11 @@ const MODELS: &[Model] = &[
     m(0x151A, "QcK Prism Cloth 5XL", Proto::QckMat, 0, None),
 ];
 
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    MODELS.iter().map(|m| (VID, m.pid)).collect()
+}
+
 /// Zones: (name, LED ids the zone drives). The ids mean what each
 /// protocol's packets expect.
 fn zones_for(proto: Proto) -> Vec<(&'static str, Vec<u8>)> {

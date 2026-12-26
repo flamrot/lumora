@@ -38,6 +38,11 @@ const SUPPORTED: &[(u16, Option<(u16, u16)>)] = &[
     (0x1BED, None),
 ];
 
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    SUPPORTED.iter().map(|&(pid, _)| (VID, pid)).collect()
+}
+
 const REPORT_ID: u8 = 0xEC;
 const PACKET: usize = 65;
 const REQ_FIRMWARE: u8 = 0x82;

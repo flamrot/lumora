@@ -21,6 +21,11 @@ const MSI_VID: u16 = 0x0DB0;
 const GK30_PID: u16 = 0x0B30;
 const GM11_PID: u16 = 0x0D11;
 
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    vec![(MSI_VID, GK30_PID), (MSI_VID, GM11_PID)]
+}
+
 /// Palette index for a colour: which of R, G, B are at the maximum.
 /// 0 red, 1 yellow, 2 green, 3 cyan, 4 blue, 5 magenta, 6 white ([r][g][b]
 /// table from OpenRGB). There is no "off" colour.
@@ -159,7 +164,7 @@ pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
                 zones: zones.into_iter().map(|name| Zone { name }).collect(),
             })),
             Err(e) if cfg!(target_os = "linux") => {
-                errors.push(format!("{name}: {e} (Linux needs a udev rule giving you access to it, like OpenRGB's 60-openrgb.rules)"))
+                errors.push(format!("{name}: {e} (Linux needs a udev rule giving you access to it: select Set up device access)"))
             }
             Err(e) => errors.push(format!("{name}: {e}")),
         }

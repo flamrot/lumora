@@ -373,6 +373,11 @@ const V2_DEVICES: &[V2Info] = &[
     ),
 ];
 
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    V1_DEVICES.iter().map(|d| d.0).chain(V2_DEVICES.iter().map(|d| d.pid)).map(|pid| (VID, pid)).collect()
+}
+
 struct V2 {
     dev: HidDevice,
     info: &'static V2Info,
