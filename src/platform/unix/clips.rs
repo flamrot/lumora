@@ -113,7 +113,11 @@ fn st() -> MutexGuard<'static, State> {
 
 pub fn status() -> Status {
     let mut s = st();
-    let mut out = Status { hotkeys_ok: false, library_rev: s.rev, last_clip: s.last_clip.clone(), saving: s.saving, ..Status::default() };
+    #[cfg(target_os = "linux")]
+    let hotkeys_ok = crate::hotkeys::clips_ok();
+    #[cfg(not(target_os = "linux"))]
+    let hotkeys_ok = false;
+    let mut out = Status { hotkeys_ok, library_rev: s.rev, last_clip: s.last_clip.clone(), saving: s.saving, ..Status::default() };
     out.recording_since = s.rec.as_ref().map(|r| r.since);
     if let Some(r) = &s.replay {
         out.running = r.started.elapsed() > Duration::from_millis(1500);

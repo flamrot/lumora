@@ -32,6 +32,9 @@ mod fans;
 #[cfg_attr(target_os = "macos", path = "platform/macos/gaming.rs")]
 #[cfg_attr(all(unix, not(target_os = "macos")), path = "platform/unix/gaming.rs")]
 mod gaming;
+#[cfg(target_os = "linux")]
+#[path = "platform/unix/hotkeys.rs"]
+mod hotkeys;
 mod icon_art;
 mod log;
 #[cfg_attr(target_os = "macos", path = "platform/macos/overlay.rs")]
@@ -832,6 +835,8 @@ fn main() -> anyhow::Result<()> {
     // Mic hotkey (Ctrl+Shift+F10) and its on-screen "Mic muted" notice.
     log::line("startup: power ok");
     toast::spawn();
+    #[cfg(target_os = "linux")]
+    hotkeys::spawn();
     log::line("startup: toast ok");
     audio::on_mic_toggled(|muted, all_ok| match (muted, all_ok) {
         (true, true) => toast::show("Mic muted", (255, 107, 107)),
