@@ -1,5 +1,6 @@
 //! SMBus on Linux through the kernel's i2c-dev (`/dev/i2c-N` of the
-//! `i2c-piix4` adapter, the same bus PawnIO reaches on Windows). Desktops that
+//! `i2c-piix4` adapter on AMD or `i2c-i801` on Intel, the same buses PawnIO
+//! reaches on Windows). Desktops that
 //! ship OpenRGB rules give the logged-in user access; otherwise it needs root
 //! or a udev rule. SPD EEPROMs are read through the kernel's `ee1004` driver
 //! (sysfs), which owns those addresses and handles DDR4 page switching, so
@@ -44,22 +45,41 @@ struct Port {
 }
 
 pub struct Smbus {
-    /// [port 0, port 1 if present].
+    /// [port 0, port 1 if present]; i801 has only port 0.
     ports: Vec<Port>,
+    kind: &'static str,
     current: Mutex<usize>,
     /// Held across multi-transfer updates so our own threads don't interleave.
     // shortcut: in-process only (Linux has no shared SMBus mutex like Windows'); fine unless OpenRGB drives the same RAM at once.
     lock: Mutex<()>,
 }
 
-/// The i2c bus number of the chipset adapter's `port N`.
-fn piix4_bus(port: u8) -> Option<u32> {
-    let want = format!("port {port} ");
+/// The i2c bus number of the first adapter whose name passes `want`.
+fn find_bus(want: impl Fn(&str) -> bool) -> Option<u32> {
     std::fs::read_dir("/sys/bus/i2c/devices").ok()?.flatten().find_map(|e| {
         let n = e.file_name().to_str()?.strip_prefix("i2c-")?.parse().ok()?;
         let name = std::fs::read_to_string(e.path().join("name")).ok()?;
-        (name.starts_with("SMBus PIIX4 adapter") && name.contains(&want)).then_some(n)
+        want(&name).then_some(n)
     })
+}
+
+/// The AMD chipset adapter's `port N` ("SMBus PIIX4 adapter port 0 at 0b00").
+fn is_piix4(name: &str, port: u8) -> bool {
+    name.starts_with("SMBus PIIX4 adapter") && name.contains(&format!("port {port} "))
+}
+
+/// The Intel chipset adapter ("SMBus I801 adapter at efa0"), which has no ports.
+fn is_i801(name: &str) -> bool {
+    name.starts_with("SMBus I801 adapter")
+}
+
+fn open_bus(bus: u32) -> std::io::Result<Port> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/i2c-{bus}"))?;
+    Ok(Port { file, bus })
+}
+
+fn no_access(bus: u32, e: std::io::Error) -> anyhow::Error {
+    anyhow::anyhow!("can't open /dev/i2c-{bus} ({e}); RAM lighting needs access to it (select Set up device access in Lighting, or run as root)")
 }
 
 impl Smbus {
@@ -69,20 +89,22 @@ impl Smbus {
         }
         let mut ports = Vec::new();
         for port in 0..=1u8 {
-            let Some(bus) = piix4_bus(port) else { continue };
-            let path = format!("/dev/i2c-{bus}");
-            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) => ports.push(Port { file, bus }),
-                Err(e) if port == 0 => {
-                    bail!("can't open {path} ({e}); RAM lighting needs access to it (select Set up device access in Lighting, or run as root)")
-                }
+            let Some(bus) = find_bus(|n| is_piix4(n, port)) else { continue };
+            match open_bus(bus) {
+                Ok(p) => ports.push(p),
+                Err(e) if port == 0 => return Err(no_access(bus, e)),
                 Err(_) => {}
             }
         }
+        let mut kind = "PIIX4";
         if ports.is_empty() {
-            bail!("no AMD chipset SMBus found (the i2c-piix4 and i2c-dev kernel modules must be loaded)");
+            let Some(bus) = find_bus(is_i801) else {
+                bail!("no chipset SMBus found (the i2c-piix4 or i2c-i801, and i2c-dev kernel modules must be loaded)");
+            };
+            ports.push(open_bus(bus).map_err(|e| no_access(bus, e))?);
+            kind = "I801";
         }
-        Ok(Self { ports, current: Mutex::new(0), lock: Mutex::new(()) })
+        Ok(Self { ports, kind, current: Mutex::new(0), lock: Mutex::new(()) })
     }
 
     fn port(&self) -> &Port {
@@ -132,23 +154,34 @@ impl Smbus {
 
     /// A word write then a block write.
     pub fn write_word_then_block(&self, addr: u8, word: (u8, u16), block_cmd: u8, data: &[u8]) -> Result<()> {
-        if data.is_empty() || data.len() > 32 {
-            bail!("SMBus block must be 1..=32 bytes");
-        }
-        let mut d = [0u8; 34];
-        d[0] = data.len() as u8;
-        d[1..=data.len()].copy_from_slice(data);
+        let mut d = block(data)?;
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.write_word_data(addr, word.0, word.1)?;
         self.xfer(addr, WRITE, block_cmd, BLOCK_DATA, Some(&mut d))
     }
 
+    /// One block write (1..=32 bytes).
+    pub fn write_block_data(&self, addr: u8, cmd: u8, data: &[u8]) -> Result<()> {
+        let mut d = block(data)?;
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.xfer(addr, WRITE, cmd, BLOCK_DATA, Some(&mut d))
+    }
+
+    /// The SMBus controller's PCI subsystem vendor (the board maker, e.g. 0x1458
+    /// Gigabyte), from the PCI device the adapter sits on. A sysfs read only.
+    pub fn pci_subsystem_vendor(&self) -> Option<u16> {
+        let dir = std::fs::canonicalize(format!("/sys/bus/i2c/devices/i2c-{}", self.port().bus)).ok()?;
+        let s = std::fs::read_to_string(dir.parent()?.join("subsystem_vendor")).ok()?;
+        u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+    }
+
     /// Returns (controller name, I/O base).
     pub fn identity(&self) -> Result<(String, u64)> {
-        Ok((format!("PIIX4 /dev/i2c-{}", self.port().bus), 0))
+        Ok((format!("{} /dev/i2c-{}", self.kind, self.port().bus), 0))
     }
 
     /// Select chipset SMBus port (0 = primary, 1 = aux). Returns the old port.
+    /// i801 has only port 0, so selecting it is a no-op there.
     pub fn select_port(&self, port: u8) -> Result<u8> {
         if port as usize >= self.ports.len() {
             bail!("SMBus port {port} isn't available");
@@ -188,5 +221,32 @@ impl Smbus {
     pub fn read_spd_page1(&self, addr: u8, offsets: &[u8]) -> Result<Vec<u8>> {
         let spd = self.spd(addr)?;
         offsets.iter().map(|&o| spd.get(256 + o as usize).copied().context("SPD has no page 1")).collect()
+    }
+}
+
+/// i2c_smbus_data for a block: length then bytes.
+fn block(data: &[u8]) -> Result<[u8; 34]> {
+    if data.is_empty() || data.len() > 32 {
+        bail!("SMBus block must be 1..=32 bytes");
+    }
+    let mut d = [0u8; 34];
+    d[0] = data.len() as u8;
+    d[1..=data.len()].copy_from_slice(data);
+    Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_names() {
+        assert!(is_piix4("SMBus PIIX4 adapter port 0 at 0b00\n", 0));
+        assert!(is_piix4("SMBus PIIX4 adapter port 1 at 0b20\n", 1));
+        assert!(!is_piix4("SMBus PIIX4 adapter port 1 at 0b20\n", 0));
+        assert!(!is_piix4("SMBus PIIX4 adapter port 2 at 0b00\n", 0));
+        assert!(is_i801("SMBus I801 adapter at efa0\n"));
+        assert!(!is_i801("SMBus PIIX4 adapter port 0 at 0b00\n"));
+        assert!(!is_piix4("SMBus I801 adapter at efa0\n", 0));
     }
 }

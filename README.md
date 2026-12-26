@@ -57,10 +57,12 @@ Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/re
 | Logitech wireless mice (Lightspeed/Unifying receiver): DPI stages, buttons and polling rate in the mouse's memory | HID++ 2.0, feature 0x8100 | Experimental |
 | MSI MPG X570 Gaming Pro Carbon WiFi (onboard, JRGB1, JRAINBOW1/2) | Mystic Light 185-byte feature report | Working |
 | RAM: Patriot Viper RGB (detected automatically) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | Working |
+| RAM and ASUS board lighting on Intel chipsets | SMBus via PawnIO `SmbusI801` (Linux: `i2c-i801`) | Experimental |
 | Other Logitech HID++ devices, incl. Lightspeed receivers and per-key keyboards | HID++ 0x8070 / 0x8071 / 0x8081 | Experimental |
 | Other MSI boards with the 185-byte report | Mystic Light | Experimental |
 | ASUS Aura (USB); ASUS boards and RAM over SMBus | Aura USB HID / ENE SMBus | Experimental |
 | Gigabyte RGB Fusion 2 (USB) | Fusion 2 HID | Experimental |
+| Gigabyte RGB Fusion 2 over SMBus (2018-era AORUS boards on OpenRGB's list) | Fusion 2 SMBus (IT8295) | Experimental |
 | ASRock Polychrome (USB) | Polychrome HID | Experimental |
 | Razer, Corsair, SteelSeries and HyperX mice and keyboards | Each vendor's HID protocol | Experimental |
 | MSI Vigor GK30 keyboard, MSI Clutch GM11 mouse (lighting) | MSI HID feature reports | Experimental |
@@ -135,7 +137,7 @@ lumora --shots DIR            save a screenshot of every tab
 
 ## Third-party
 
-- `assets/pawnio/SmbusPIIX4.bin`, `AMDFamily17.bin`, `IntelMSR.bin` and `LpcIO.bin` are from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
+- `assets/pawnio/SmbusPIIX4.bin`, `SmbusI801.bin`, `AMDFamily17.bin`, `IntelMSR.bin` and `LpcIO.bin` are from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
 - `assets/fonts/` holds the Barlow fonts, SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
 
 ## License
