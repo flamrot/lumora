@@ -517,13 +517,14 @@ pub fn discover(api: &HidApi) -> Result<Vec<Box<dyn RgbDevice>>> {
     Ok(out)
 }
 
-/// DPI levels and button bindings of a wired mouse's active onboard profile
+/// DPI levels and button bindings of a mouse's active onboard profile
 /// (feature 0x8100), as libratbag/Piper edit them. Only the DPI list and the
 /// buttons the user changed are touched; every other byte of the profile
 /// (lighting, report rate, macros) is written back as the mouse gave it.
 pub mod settings {
-    use super::{HidPP, HIDPP_LONG_USAGE, HIDPP_USAGE_PAGE, LOGITECH_VID, RECEIVER_PIDS, TIMEOUT, WIRED_INDEX};
+    use super::{HidPP, HIDPP_LONG_USAGE, HIDPP_USAGE_PAGE, LOGITECH_VID, RECEIVER_PIDS, RECEIVER_SLOTS, TIMEOUT, WIRED_INDEX};
     use anyhow::{bail, Context, Result};
+    use std::time::Duration;
 
     const FEATURE_ONBOARD_PROFILES: u16 = 0x8100;
     const FEATURE_ADJUSTABLE_DPI: u16 = 0x2201;
@@ -552,16 +553,39 @@ pub mod settings {
         pub intervals: Vec<u8>,
     }
 
-    /// Wired Logitech mice only ("logitech:046d:pid[:serial]").
+    /// Wireless requests cross the receiver and the radio, and a flash write must not time out halfway.
+    const WIRELESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Logitech mice, wired ("logitech:046d:pid[:serial]") or behind a receiver
+    /// ("logitech:046d:receiver-pid:slot[:serial]", as `discover` names them).
     pub fn supported(id: &str) -> bool {
         parse_id(id).is_some()
     }
 
-    fn parse_id(id: &str) -> Option<(u16, Option<&str>)> {
+    /// (product id, HID++ device index, serial).
+    fn parse_id(id: &str) -> Option<(u16, u8, Option<&str>)> {
         let mut parts = id.strip_prefix("logitech:046d:")?.splitn(2, ':');
         let pid = u16::from_str_radix(parts.next()?, 16).ok()?;
-        // shortcut: mice behind a receiver aren't handled, upgrade when someone needs wireless settings.
-        (!RECEIVER_PIDS.contains(&pid)).then_some((pid, parts.next()))
+        if !RECEIVER_PIDS.contains(&pid) {
+            return Some((pid, WIRED_INDEX, parts.next()));
+        }
+        let mut rest = parts.next()?.splitn(2, ':');
+        let slot = rest.next()?.parse().ok().filter(|s| RECEIVER_SLOTS.contains(s))?;
+        Some((pid, slot, rest.next()))
+    }
+
+    /// Plain words for what a wireless mouse's first answer (or silence) means.
+    fn wireless_error(e: anyhow::Error) -> anyhow::Error {
+        let msg = format!("{e:#}");
+        if msg.contains("timed out") || msg.contains("1.0 error 0x09") || msg.contains("1.0 error 0x08") {
+            // 0x09 resource error: the receiver can't reach the mouse; 0x08: nothing paired in that slot.
+            anyhow::anyhow!("the mouse didn't answer; turn the mouse on (or wake it) and try again")
+        } else if msg.contains("1.0 error 0x01") {
+            // HID++ 1.0 mice (G602, G700) don't know the 2.0 root feature.
+            anyhow::anyhow!("this mouse has no onboard profiles")
+        } else {
+            e
+        }
     }
 
     struct Mouse {
@@ -572,7 +596,8 @@ pub mod settings {
     }
 
     fn open(id: &str) -> Result<Mouse> {
-        let (pid, serial) = parse_id(id).context("not a wired Logitech device")?;
+        let (pid, index, serial) = parse_id(id).context("not a Logitech mouse")?;
+        let wireless = index != WIRED_INDEX;
         let api = hidapi::HidApi::new().context("HID init failed")?;
         let info = api
             .device_list()
@@ -583,12 +608,15 @@ pub mod settings {
                     && d.usage() == HIDPP_LONG_USAGE
                     && serial.is_none_or(|s| d.serial_number() == Some(s))
             })
-            .context("mouse not found; is it plugged in?")?;
+            .with_context(|| if wireless { "receiver not found; is it plugged in?" } else { "mouse not found; is it plugged in?" })?;
         // shortcut: a second handle next to the lighting one; replies are told apart by feature index, which is enough while lighting only uses its own feature.
-        let hid = HidPP { dev: info.open_device(&api).context("could not open the mouse")?, index: WIRED_INDEX, timeout: TIMEOUT };
-        let feature = hid
-            .feature_index(FEATURE_ONBOARD_PROFILES)?
-            .context("this mouse has no onboard profiles")?;
+        let timeout = if wireless { WIRELESS_TIMEOUT } else { TIMEOUT };
+        let hid = HidPP { dev: info.open_device(&api).context("could not open the mouse")?, index, timeout };
+        let feature = match hid.feature_index(FEATURE_ONBOARD_PROFILES) {
+            Err(e) if wireless => return Err(wireless_error(e)),
+            r => r?,
+        }
+        .context("this mouse has no onboard profiles")?;
         let desc = hid.request(feature, 0, &[])?;
         // [memory model, profile format, macro format, profiles, rom profiles, buttons, sectors, size hi, size lo, ...]
         if desc[0] != 1 || !(1..=5).contains(&desc[1]) {
@@ -916,6 +944,25 @@ pub mod settings {
             assert!(check(&p, &stored).is_ok());
             stored[1] = 1;
             assert!(check(&p, &stored).is_err());
+        }
+
+        #[test]
+        fn ids_and_device_index() {
+            assert_eq!(parse_id("logitech:046d:c08b"), Some((0xC08B, WIRED_INDEX, None)));
+            assert_eq!(parse_id("logitech:046d:c08b:ABC1"), Some((0xC08B, WIRED_INDEX, Some("ABC1"))));
+            // Behind a receiver: the slot is the device index, as `discover` builds the id.
+            assert_eq!(parse_id("logitech:046d:c539:2"), Some((0xC539, 2, None)));
+            assert_eq!(parse_id("logitech:046d:c539:2:ABC1"), Some((0xC539, 2, Some("ABC1"))));
+            assert_eq!(parse_id("logitech:046d:c539"), None);
+            assert_eq!(parse_id("logitech:046d:c539:0"), None);
+            assert_eq!(parse_id("logitech:046d:c539:7"), None);
+            assert_eq!(parse_id("logitech:046d:c539:ABC1"), None);
+            assert_eq!(parse_id("razer:1532:0084"), None);
+            let msg = |e: &str| wireless_error(anyhow::anyhow!("{e}")).to_string();
+            assert!(msg("timed out waiting for HID++ reply").contains("turn the mouse on"));
+            assert!(msg("HID++ 1.0 error 0x09").contains("turn the mouse on"));
+            assert_eq!(msg("HID++ 1.0 error 0x01"), "this mouse has no onboard profiles");
+            assert_eq!(msg("HID write failed"), "HID write failed");
         }
 
         #[test]

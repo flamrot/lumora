@@ -54,6 +54,7 @@ Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/re
 | Device | Backend | Status |
 |---|---|---|
 | Logitech G502 HERO: lighting, and DPI stages, buttons and polling rate in the mouse's memory | HID++ 2.0, features 0x8070 and 0x8100 | Working |
+| Logitech wireless mice (Lightspeed/Unifying receiver): DPI stages, buttons and polling rate in the mouse's memory | HID++ 2.0, feature 0x8100 | Experimental |
 | MSI MPG X570 Gaming Pro Carbon WiFi (onboard, JRGB1, JRAINBOW1/2) | Mystic Light 185-byte feature report | Working |
 | RAM: Patriot Viper RGB (detected automatically) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | Working |
 | Other Logitech HID++ devices, incl. Lightspeed receivers and per-key keyboards | HID++ 0x8070 / 0x8071 / 0x8081 | Experimental |
