@@ -2,6 +2,12 @@
 
 One light, native Rust app for a gaming PC instead of a pile of vendor apps: RGB lighting, a performance overlay, instant replay clips, fans, per-app audio, power modes and per-game profiles. In the tray it uses about 15–20 MB of RAM and next to no CPU.
 
+<p>
+  <img src="docs/screenshots/system.png" width="32%" alt="System: power modes, CPU and GPU readings, fans">
+  <img src="docs/screenshots/games.png" width="32%" alt="Games: per-game lighting, power and overlay">
+  <img src="docs/screenshots/overlay.png" width="32%" alt="Overlay settings">
+</p>
+
 ## Install
 
 ### Linux (Bazzite, SteamOS, Fedora, Ubuntu, Arch, ...)
@@ -9,10 +15,10 @@ One light, native Rust app for a gaming PC instead of a pile of vendor apps: RGB
 Open a terminal, paste this line and press Enter:
 
 ```bash
-curl -fsSL https://github.com/flamrot/lumora/releases/latest/download/lumora-linux-x86_64.tar.gz | tar -xz -C ~/.local/share && setsid -f ~/.local/share/lumora/lumora
+mkdir -p ~/.local/share && curl -fsSL https://github.com/flamrot/lumora/releases/latest/download/lumora-linux-x86_64.tar.gz | tar -xz -C ~/.local/share && setsid -f ~/.local/share/lumora/lumora --takeover
 ```
 
-That's it: Lumora opens, and from then on it's in your app menu like any other app. It lives in `~/.local/share/lumora` and updates itself (**Settings → Updates**). Any x86-64 distro with glibc 2.31 or newer works.
+That's it: Lumora opens, and from then on it's in your app menu like any other app. It lives in `~/.local/share/lumora` and updates itself (**Settings → Updates**). Running the same line again reinstalls it, replacing a copy that's running. Any x86-64 distro with glibc 2.31 or newer works.
 
 To remove it later:
 
@@ -47,7 +53,7 @@ Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/re
 
 | Device | Backend | Status |
 |---|---|---|
-| Logitech G502 HERO | HID++ 2.0, feature 0x8070 | Working |
+| Logitech G502 HERO: lighting, and DPI stages, buttons and polling rate in the mouse's memory | HID++ 2.0, features 0x8070 and 0x8100 | Working |
 | MSI MPG X570 Gaming Pro Carbon WiFi (onboard, JRGB1, JRAINBOW1/2) | Mystic Light 185-byte feature report | Working |
 | RAM: Patriot Viper RGB (detected automatically) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | Working |
 | Other Logitech HID++ devices, incl. Lightspeed receivers and per-key keyboards | HID++ 0x8070 / 0x8071 / 0x8081 | Experimental |
@@ -56,6 +62,7 @@ Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/re
 | Gigabyte RGB Fusion 2 (USB) | Fusion 2 HID | Experimental |
 | ASRock Polychrome (USB) | Polychrome HID | Experimental |
 | Razer, Corsair, SteelSeries and HyperX mice and keyboards | Each vendor's HID protocol | Experimental |
+| MSI Vigor GK30 keyboard, MSI Clutch GM11 mouse (lighting) | MSI HID feature reports | Experimental |
 | Windows Dynamic Lighting devices | HID LampArray | Experimental |
 
 Experimental backends follow the published protocols but haven't been confirmed on real hardware yet; the app marks them as such.
@@ -63,6 +70,13 @@ Experimental backends follow the published protocols but haven't been confirmed 
 ## Platforms
 
 Windows 10/11 is the main target. Lumora also builds for Linux (including SteamOS) and macOS.
+
+Linux: lighting, sensors, per-app audio, game profiles, the Deck and start at login work out of the box. A few features use what the system has:
+- **Overlay**: [MangoHud](https://github.com/flightlessmango/MangoHud) (built into Bazzite and SteamOS). It shows in games started after you log out and back in; OpenGL games also need `mangohud %command%` in their Steam launch options.
+- **Power modes**: power-profiles-daemon, or tuned-ppd on Fedora and Bazzite.
+- **Fans**: the motherboard's sensor driver (often `nct6775` or `it87`) and write access to `/sys/class/hwmon/*/pwm*` (root or a udev rule).
+- **RAM lighting**: the `i2c-dev` module and access to `/dev/i2c-*`.
+- **Clips**: gpu-screen-recorder on Wayland.
 
 macOS (13 or later; per-app audio needs 14.2): a menu bar app with USB lighting, CPU/GPU/RAM sensors and temperatures, the overlay and notices, clips through ScreenCaptureKit and VideoToolbox, per-app volume, mute and output through Core Audio process taps, game profiles, Low Power / High Power Mode, the Deck, and start at login. Not on a Mac: game FPS, per-app microphones, fan control and RAM lighting. Changing the power mode asks for an administrator password, so it never switches by itself while gaming. macOS asks once each for Screen Recording (clips), System Audio Recording (per-app audio), Microphone (mic in clips) and Accessibility (Deck hotkeys).
 

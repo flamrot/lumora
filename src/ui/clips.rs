@@ -1126,6 +1126,8 @@ fn clip_row(
     let row = card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
+            // The row's full height up front, so the checkbox centres on the thumbnail.
+            ui.set_min_height(THUMB_SIZE.y);
             let mut toggled = false;
             if let Some(mut selected) = selection {
                 let checkbox = follow(ui.add_enabled(
@@ -1212,7 +1214,7 @@ fn clip_row(
                             !delete_disabled,
                             secondary_button(RichText::new(label).color(color), 66.0),
                         ))
-                        .on_hover_text("Move to the Recycle Bin")
+                        .on_hover_text(if cfg!(windows) { "Move to the Recycle Bin" } else { "Move to the Trash" })
                         .clicked()
                     })
                     .inner

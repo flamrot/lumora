@@ -170,16 +170,19 @@ impl DeckPanel {
             }
             for device in devices {
                 ui.horizontal(|ui| {
-                    let (dot, response) =
-                        ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(
-                        dot.center(),
-                        3.0,
-                        if device.online { ACCENT } else { MUTED },
-                    );
-                    response.on_hover_text(if device.online { "Online" } else { "Offline" });
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&device.name).font(super::semibold(14.0)));
+                        // The status dot sits on the name's line.
+                        ui.horizontal(|ui| {
+                            let (dot, response) =
+                                ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                3.0,
+                                if device.online { ACCENT } else { MUTED },
+                            );
+                            response.on_hover_text(if device.online { "Online" } else { "Offline" });
+                            ui.label(RichText::new(&device.name).font(super::semibold(14.0)));
+                        });
                         ui.label(
                             RichText::new(format!(
                                 "paired {} · last seen {}",
@@ -227,8 +230,13 @@ impl DeckPanel {
             if !self.editing_folder {
                 self.folder = cfg.deck.photos_dir.clone().unwrap_or_default();
             }
+            // One label column, so the two fields line up.
+            let label = |ui: &mut Ui, text: &str| {
+                let height = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(vec2(90.0, height), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.label(text));
+            };
             ui.horizontal(|ui| {
-                ui.label("Port");
+                label(ui, "Port");
                 let response =
                     ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
                 self.editing_port = response.has_focus();
@@ -241,7 +249,7 @@ impl DeckPanel {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Photo folder");
+                label(ui, "Photo folder");
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.folder)
                         .hint_text("Pictures")

@@ -166,7 +166,8 @@ impl AudioPanel {
         frame.show(ui, |ui| {
             ui.set_width(width);
             let gap = ui.spacing().item_spacing.x;
-            let inline_routes = snapshot.routing_available && width >= 650.0;
+            // Below this the volume slider would shrink to a stub next to the route pickers.
+            let inline_routes = snapshot.routing_available && width >= 760.0;
             let name_width = if inline_routes {
                 154.0
             } else {
