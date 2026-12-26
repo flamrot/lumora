@@ -1,5 +1,6 @@
 //! Motherboard lighting over SMBus: older ASUS Aura boards (ENE mainboard
-//! controllers). AMD chipsets only (PawnIO's SmbusPIIX4 module), admin only.
+//! controllers). AMD or Intel chipset SMBus (PawnIO's SmbusPIIX4 or SmbusI801
+//! module on Windows, i2c-dev on Linux), admin only.
 //!
 //! Protocol facts from OpenRGB's ENE SMBus controller; this is an
 //! independent implementation.

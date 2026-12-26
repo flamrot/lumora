@@ -1,5 +1,7 @@
-//! SMBus access on AMD chipsets through the PawnIO driver and its signed
-//! `SmbusPIIX4` module (LGPL-2.1, see assets/pawnio/COPYING).
+//! SMBus access through the PawnIO driver and its signed modules: `SmbusPIIX4`
+//! on AMD chipsets, `SmbusI801` on Intel (LGPL-2.1, see assets/pawnio/COPYING).
+//! Both modules take the same `ioctl_smbus_xfer` arguments; only PIIX4 has
+//! port selection.
 //!
 //! PawnIOLib.dll is loaded at runtime from the PawnIO install folder, so the
 //! app still starts (without RAM support) when PawnIO isn't installed.
@@ -11,6 +13,7 @@ use crate::pawnio::{GlobalMutex, MutexGuard, PawnIo};
 use anyhow::{bail, Context, Result};
 
 static PIIX4_MODULE: &[u8] = include_bytes!("../assets/pawnio/SmbusPIIX4.bin");
+static I801_MODULE: &[u8] = include_bytes!("../assets/pawnio/SmbusI801.bin");
 
 const SMBUS_READ: u64 = 1;
 const SMBUS_WRITE: u64 = 0;
@@ -35,13 +38,19 @@ pub fn is_forbidden(addr: u8) -> bool {
 pub struct Smbus {
     io: PawnIo,
     mutex: GlobalMutex,
+    /// Intel i801: a single bus, no port selection.
+    i801: bool,
 }
 
 impl Smbus {
     pub fn open() -> Result<Self> {
-        let io = PawnIo::open(PIIX4_MODULE, "RAM lighting")?;
+        // Each module's load refuses chipsets that aren't its own (PCI vendor check).
+        let (io, i801) = match PawnIo::open(PIIX4_MODULE, "RAM lighting") {
+            Ok(io) => (io, false),
+            Err(e) => (PawnIo::open(I801_MODULE, "RAM lighting").map_err(|_| e)?, true),
+        };
         let mutex = GlobalMutex::new(r"Global\Access_SMBUS.HTP.Method")?;
-        Ok(Self { io, mutex })
+        Ok(Self { io, mutex, i801 })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_>> {
@@ -110,7 +119,14 @@ impl Smbus {
 
     /// Select chipset SMBus port (0 = primary, 1 = aux). Returns the old port.
     /// Ports 2..4 are deliberately not allowed: other software expects port 0.
+    /// Intel i801 has only port 0.
     pub fn select_port(&self, port: u8) -> Result<u8> {
+        if self.i801 {
+            if port != 0 {
+                bail!("SMBus port {port} isn't available (Intel SMBus has one port)");
+            }
+            return Ok(0);
+        }
         if port > 1 {
             bail!("only SMBus ports 0 and 1 are allowed");
         }

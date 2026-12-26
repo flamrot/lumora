@@ -56,6 +56,7 @@ Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/re
 | Logitech G502 HERO: lighting, and DPI stages, buttons and polling rate in the mouse's memory | HID++ 2.0, features 0x8070 and 0x8100 | Working |
 | MSI MPG X570 Gaming Pro Carbon WiFi (onboard, JRGB1, JRAINBOW1/2) | Mystic Light 185-byte feature report | Working |
 | RAM: Patriot Viper RGB (detected automatically) | SMBus via [PawnIO](https://pawnio.eu/) `SmbusPIIX4` | Working |
+| RAM and ASUS board lighting on Intel chipsets | SMBus via PawnIO `SmbusI801` (Linux: `i2c-i801`) | Experimental |
 | Other Logitech HID++ devices, incl. Lightspeed receivers and per-key keyboards | HID++ 0x8070 / 0x8071 / 0x8081 | Experimental |
 | Other MSI boards with the 185-byte report | Mystic Light | Experimental |
 | ASUS Aura (USB); ASUS boards and RAM over SMBus | Aura USB HID / ENE SMBus | Experimental |
@@ -130,7 +131,7 @@ lumora --shots DIR            save a screenshot of every tab
 
 ## Third-party
 
-- `assets/pawnio/SmbusPIIX4.bin`, `AMDFamily17.bin` and `LpcIO.bin` are from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
+- `assets/pawnio/SmbusPIIX4.bin`, `SmbusI801.bin`, `AMDFamily17.bin` and `LpcIO.bin` are from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
 - `assets/fonts/` holds the Barlow fonts, SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
 
 ## License
