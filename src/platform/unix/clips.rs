@@ -2,7 +2,8 @@
 //!
 //! Backends (first usable one wins):
 //! - `gpu-screen-recorder`: its own replay buffer (SIGUSR1 saves), works on
-//!   X11 and on Wayland (KMS capture).
+//!   X11 and on Wayland (KMS capture). Without it on PATH, its Flathub build,
+//!   which on Wayland captures through the desktop's screen-share portal.
 //! - `ffmpeg` with `x11grab` (X11 sessions): encodes 1 s MPEG-TS segments
 //!   into a small wrapping ring directory; saving concatenates the newest
 //!   segments with `-c copy`.
@@ -50,6 +51,8 @@ enum Backend {
 struct Tools {
     ffmpeg: bool,
     gsr: bool,
+    /// gpu-screen-recorder is the Flathub build (none on PATH).
+    gsr_flatpak: bool,
     wf: bool,
     x11grab: bool,
     pulse: bool,
@@ -345,7 +348,21 @@ fn detect_tools() -> Tools {
         x265 = enc.contains("libx265");
     }
     let screen = if std::env::var_os("DISPLAY").is_some() { screen_size() } else { None };
-    Tools { ffmpeg, gsr: which("gpu-screen-recorder"), wf: which("wf-recorder"), x11grab, pulse, x264, x265, screen }
+    let gsr = which("gpu-screen-recorder");
+    let installs: Vec<PathBuf> = [Some(PathBuf::from("/var/lib/flatpak")), dirs::data_dir().map(|d| d.join("flatpak"))].into_iter().flatten().collect();
+    let gsr_flatpak = !gsr && flatpak_in(&installs);
+    Tools { ffmpeg, gsr: gsr || gsr_flatpak, gsr_flatpak, wf: which("wf-recorder"), x11grab, pulse, x264, x265, screen }
+}
+
+const GSR_FLATPAK: &str = "com.dec05eba.gpu_screen_recorder";
+
+/// Is Flathub's gpu-screen-recorder deployed in one of these Flatpak installations?
+fn flatpak_in(installs: &[PathBuf]) -> bool {
+    installs.iter().any(|d| d.join("app").join(GSR_FLATPAK).join("current/active").exists())
+}
+
+fn wayland() -> bool {
+    std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 fn screen_size() -> Option<(u32, u32)> {
@@ -370,7 +387,7 @@ fn pick_backend(t: &Tools) -> Result<Backend, String> {
     if !cfg!(target_os = "linux") {
         return Err("Clip recording isn't available on this system yet.".into());
     }
-    let wayland = std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let wayland = wayland();
     let x11 = std::env::var_os("DISPLAY").is_some() && !wayland;
     if t.gsr {
         return Ok(Backend::Gsr);
@@ -388,7 +405,7 @@ fn pick_backend(t: &Tools) -> Result<Backend, String> {
         if t.wf && t.ffmpeg {
             return Ok(Backend::Wf);
         }
-        return Err("Recording on Wayland needs gpu-screen-recorder (or wf-recorder plus ffmpeg on wlroots desktops). Install gpu-screen-recorder.".into());
+        return Err("Recording on Wayland needs gpu-screen-recorder (or wf-recorder plus ffmpeg on wlroots desktops). Install it with \"flatpak install --user -y flathub com.dec05eba.gpu_screen_recorder\", then restart Lumora.".into());
     }
     Err("No graphical session found to record.".into())
 }
@@ -554,8 +571,23 @@ fn finish_ffmpeg(
     }
 }
 
-fn gsr_args(cfg: &ClipsConfig, replay: bool, out: &Path) -> Vec<String> {
-    let mut a: Vec<String> = ["-w", "screen", "-f"].map(String::from).to_vec();
+/// gpu-screen-recorder from PATH, else the Flathub build run the same way.
+fn gsr_command(t: &Tools, cfg: &ClipsConfig, replay: bool, out: &Path) -> Command {
+    let mut c = Command::new(if t.gsr_flatpak { "flatpak" } else { "gpu-screen-recorder" });
+    if t.gsr_flatpak {
+        // The sandbox dies with the thread that spawned it: ours all live as long as Lumora.
+        c.args(["run", "--die-with-parent", "--command=gpu-screen-recorder", GSR_FLATPAK]);
+    }
+    c.args(gsr_args(cfg, replay, out, t.gsr_flatpak && wayland()));
+    c
+}
+
+/// `portal`: capture through the screen-share portal. The Flatpak's KMS
+/// capture of a Wayland screen asks for the root password at every start.
+fn gsr_args(cfg: &ClipsConfig, replay: bool, out: &Path, portal: bool) -> Vec<String> {
+    let window: &[&str] = if portal { &["-w", "portal", "-restore-portal-session", "yes"] } else { &["-w", "screen"] };
+    let mut a: Vec<String> = window.iter().map(|s| s.to_string()).collect();
+    a.push("-f".into());
     a.push(cfg.fps.clamp(10, 144).to_string());
     let mut audio = Vec::new();
     if cfg.game_audio {
@@ -591,8 +623,7 @@ fn start_replay(cfg: &ClipsConfig) -> Result<Replay, String> {
         Backend::Gsr => {
             let dir = folder(cfg);
             fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
-            let mut child = Command::new("gpu-screen-recorder")
-                .args(gsr_args(cfg, true, &dir))
+            let mut child = gsr_command(t, cfg, true, &dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(open_log(&log))
@@ -659,7 +690,7 @@ fn stop_children(mut children: Vec<Child>, timeout: Duration) -> bool {
             continue;
         }
         unsafe {
-            libc::kill(c.id() as i32, libc::SIGINT);
+            libc::kill(gsr_pid(c).unwrap_or(c.id() as i32), libc::SIGINT);
         }
         let until = if i == last { end } else { (Instant::now() + timeout / n).min(end) };
         while c.try_wait().ok().flatten().is_none() && Instant::now() < until {
@@ -670,11 +701,52 @@ fn stop_children(mut children: Vec<Child>, timeout: Duration) -> bool {
     for (i, c) in children.iter_mut().enumerate() {
         if c.try_wait().ok().flatten().is_none() {
             clean &= i != last;
+            if let Some(pid) = gsr_pid(c) {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
             let _ = c.kill();
             let _ = c.wait();
         }
     }
     clean
+}
+
+/// The gpu-screen-recorder process to signal: `child` itself, or the one
+/// under the Flatpak's bwrap, which dies on SIGINT and SIGUSR1 instead of
+/// passing them on.
+fn gsr_pid(child: &Child) -> Option<i32> {
+    in_tree(&procs(), child.id() as i32, "gpu-screen-reco")
+}
+
+/// The first process in the tree under `root` (itself included) whose
+/// name (comm, cut to 15 bytes) starts with `name`.
+fn in_tree(procs: &[(i32, i32, String)], root: i32, name: &str) -> Option<i32> {
+    let mut tree = vec![root];
+    // Bounded: a pid reused during the /proc scan could make a loop.
+    for i in 0..=procs.len() {
+        let &p = tree.get(i)?;
+        if procs.iter().any(|x| x.0 == p && x.2.starts_with(name)) {
+            return Some(p);
+        }
+        tree.extend(procs.iter().filter(|x| x.1 == p).map(|x| x.0));
+    }
+    None
+}
+
+/// (pid, parent pid, comm) of every process.
+fn procs() -> Vec<(i32, i32, String)> {
+    let Ok(rd) = fs::read_dir("/proc") else { return Vec::new() };
+    rd.flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(e.path().join("stat")).ok()?;
+            // "pid (comm) state ppid ...", where comm may hold spaces and ')'.
+            let (head, rest) = stat.rsplit_once(") ")?;
+            Some((pid, rest.split(' ').nth(1)?.parse().ok()?, head.split_once('(')?.1.to_string()))
+        })
+        .collect()
 }
 
 pub fn save_clip() {
@@ -686,15 +758,15 @@ pub fn save_clip() {
     let seconds = r.cfg.seconds;
     let backend = r.backend;
     if backend == Backend::Gsr {
-        // Before the recorder installs its handler SIGUSR1 would kill it.
-        if r.started.elapsed() < Duration::from_millis(2500) {
+        // Before the recorder installs its handler SIGUSR1 would kill it; the
+        // Flatpak's wrapper (until it has started the recorder) always dies of it.
+        let pid = r.children.first().and_then(gsr_pid);
+        let Some(pid) = pid.filter(|_| r.started.elapsed() >= Duration::from_millis(2500)) else {
             s.transient = Some(("The recorder is still starting, try again in a moment.".into(), Instant::now() + Duration::from_secs(4)));
             return;
-        }
-        if let Some(c) = r.children.first() {
-            unsafe {
-                libc::kill(c.id() as i32, libc::SIGUSR1);
-            }
+        };
+        unsafe {
+            libc::kill(pid, libc::SIGUSR1);
         }
         s.saving += 1;
         s.saving_since = Some(Instant::now());
@@ -869,8 +941,7 @@ fn start_recording(cfg: &ClipsConfig) -> Result<Rec, String> {
     let hidden = dir.join(format!(".rec-{}.mp4", local_stamp()));
     let children = match backend {
         Backend::Gsr => {
-            let child = Command::new("gpu-screen-recorder")
-                .args(gsr_args(cfg, false, &hidden))
+            let child = gsr_command(t, cfg, false, &hidden)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(open_log(&log))
@@ -1223,5 +1294,49 @@ mod tests {
         let stubborn = Command::new("sh").args(["-c", "trap '' INT; sleep 30"]).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert!(!stop_children(vec![stubborn], Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn flatpak_counts_once_deployed() {
+        let dir = std::env::temp_dir().join(format!("lumora-flatpak-{}", std::process::id()));
+        let installs = [PathBuf::from("/nonexistent"), dir.clone()];
+        let app = dir.join("app").join(GSR_FLATPAK);
+        fs::create_dir_all(&app).unwrap();
+        assert!(!flatpak_in(&installs), "an app folder without a deployed copy");
+        fs::create_dir_all(app.join("current/active")).unwrap();
+        assert!(flatpak_in(&installs));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portal_capture_only_when_asked() {
+        let cfg = ClipsConfig::default();
+        assert_eq!(gsr_args(&cfg, true, Path::new("/v"), false)[..3], ["-w", "screen", "-f"]);
+        assert_eq!(gsr_args(&cfg, true, Path::new("/v"), true)[..5], ["-w", "portal", "-restore-portal-session", "yes", "-f"]);
+    }
+
+    #[test]
+    fn signals_find_the_recorder_under_a_wrapper() {
+        // Lumora 100 -> bwrap 200 -> bwrap 201 -> recorder 202; 300 is someone else's recorder.
+        let p = |pid, ppid, comm: &str| (pid, ppid, comm.to_string());
+        let list = [p(100, 1, "lumora"), p(200, 100, "bwrap"), p(201, 200, "bwrap"), p(202, 201, "gpu-screen-reco"), p(203, 202, "gsr-kms-server"), p(300, 1, "gpu-screen-reco"), p(400, 100, "ffmpeg")];
+        assert_eq!(in_tree(&list, 200, "gpu-screen-reco"), Some(202));
+        assert_eq!(in_tree(&list, 300, "gpu-screen-reco"), Some(300), "a recorder from PATH is the child itself");
+        assert_eq!(in_tree(&list, 400, "gpu-screen-reco"), None);
+        // The real /proc: sh forks sleep, as it isn't the last command.
+        let mut sh = Command::new("sh").args(["-c", "sleep 30; true"]).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut sleep = None;
+        while sleep.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            sleep = in_tree(&procs(), sh.id() as i32, "sleep");
+        }
+        let _ = sh.kill();
+        let _ = sh.wait();
+        let sleep = sleep.expect("sleep under sh");
+        unsafe {
+            libc::kill(sleep, libc::SIGKILL);
+        }
+        assert_ne!(sleep, sh.id() as i32);
     }
 }
