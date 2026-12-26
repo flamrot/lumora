@@ -52,7 +52,9 @@ fn mangohud_conf(cfg: &OverlayConfig) -> String {
         format!("no_display={}", on(!(cfg.enabled && cfg.any_stat()))),
         format!("toggle_hud=Control_L+Shift_L+F9"),
         format!("position={position}"),
-        format!("font_size={}", (24.0 * cfg.size.scale()).round() as u32),
+        // 15 px like the Windows overlay's values (MangoHud's own 24 is far bigger).
+        format!("font_size={}", (15.0 * cfg.size.scale()).round() as u32),
+        "hud_compact=1".into(),
         format!("background_alpha={:.2}", cfg.opacity.clamp(0.0, 1.0)),
         format!("horizontal={}", on(cfg.layout == Layout::Horizontal)),
         format!("fps={}", on(cfg.show_fps)),
