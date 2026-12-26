@@ -74,7 +74,7 @@ impl Smbus {
             match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
                 Ok(file) => ports.push(Port { file, bus }),
                 Err(e) if port == 0 => {
-                    bail!("can't open {path} ({e}); RAM lighting needs access to it (root, or a udev rule like OpenRGB's)")
+                    bail!("can't open {path} ({e}); RAM lighting needs access to it (select Set up device access in Lighting, or run as root)")
                 }
                 Err(_) => {}
             }

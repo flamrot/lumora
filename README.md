@@ -76,6 +76,7 @@ Linux: lighting, sensors, per-app audio, game profiles, the Deck and start at lo
 - **Power modes**: power-profiles-daemon, or tuned-ppd on Fedora and Bazzite.
 - **Fans**: the motherboard's sensor driver (often `nct6775` or `it87`) and write access to `/sys/class/hwmon/*/pwm*` (root or a udev rule).
 - **RAM lighting**: the `i2c-dev` module and access to `/dev/i2c-*`.
+- **Device access**: lighting devices and the RAM's SMBus need a udev rule before a normal user can open them. When one can't be opened, Lighting shows **Set up device access**, which installs Lumora's rules ([`assets/linux/60-lumora.rules`](assets/linux/60-lumora.rules)) after one password prompt. By hand: `sudo cp 60-lumora.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger`.
 - **Clips**: gpu-screen-recorder on Wayland.
 
 macOS (13 or later; per-app audio needs 14.2): a menu bar app with USB lighting, CPU/GPU/RAM sensors and temperatures, the overlay and notices, clips through ScreenCaptureKit and VideoToolbox, per-app volume, mute and output through Core Audio process taps, game profiles, Low Power / High Power Mode, the Deck, and start at login. Not on a Mac: game FPS, per-app microphones, fan control and RAM lighting. Changing the power mode asks for an administrator password, so it never switches by itself while gaming. macOS asks once each for Screen Recording (clips), System Audio Recording (per-app audio), Microphone (mic in clips) and Accessibility (Deck hotkeys).

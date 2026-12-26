@@ -126,6 +126,11 @@ const DEVICES: &[Dev] = &[
     Dev { name: "Base Station V2 Chroma", pid: 0x0F20, matrix: Matrix::Extended, tid: 0x1F, rows: 1, cols: 8, zones: &[("LED Strip", 1, 8)] },
 ];
 
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    DEVICES.iter().map(|d| (RAZER_VID, d.pid)).chain(INTERFACES.iter().map(|i| (RAZER_VID, i.0))).collect()
+}
+
 /// (pid, interface number, usage page, usage) of the HID interface that
 /// takes lighting reports (some PIDs list two for firmware differences).
 #[rustfmt::skip]

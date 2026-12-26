@@ -541,6 +541,24 @@ impl LumoraApp {
                         ui.add(egui::Label::new(warning).wrap());
                     }
                 });
+                #[cfg(target_os = "linux")]
+                if crate::device_access::needed(&self.warnings) {
+                    let state = crate::device_access::state();
+                    ui.label(
+                        RichText::new("Lumora can't open some devices. Set up access once (asks for your password).")
+                            .color(MUTED),
+                    );
+                    let label = if state.running { "Setting up\u{2026}" } else { "Set up device access" };
+                    if ui.add_enabled(!state.running, ui::selectable_button(label, true)).clicked() {
+                        crate::device_access::start(self.shared.clone());
+                    }
+                    if state.running {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                    if let Some(message) = state.message {
+                        ui.label(RichText::new(message).color(WARNING));
+                    }
+                }
             });
             ui.add_space(6.0);
         }

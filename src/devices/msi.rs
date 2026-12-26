@@ -27,7 +27,7 @@ use anyhow::{bail, Context, Result};
 use hidapi::{HidApi, HidDevice};
 use std::path::PathBuf;
 
-const MSI_VID: u16 = 0x1462;
+pub(super) const MSI_VID: u16 = 0x1462;
 const REPORT_ID: u8 = 0x52;
 pub const PACKET_LEN: usize = 185;
 

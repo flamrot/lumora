@@ -23,6 +23,8 @@ mod deck_setup;
 mod deck_sup;
 #[cfg_attr(not(windows), path = "platform/unix/deck_unelevated.rs")]
 mod deck_unelevated;
+#[cfg(target_os = "linux")]
+mod device_access;
 mod devices;
 mod effects;
 mod fan_types;

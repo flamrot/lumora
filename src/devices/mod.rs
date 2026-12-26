@@ -263,4 +263,48 @@ mod tests {
             assert!(!crate::smbus::is_forbidden(addr), "{addr:#x}");
         }
     }
+
+    /// assets/linux/60-lumora.rules lists exactly the USB ids the backends' tables hold (plus the
+    /// vendor-wide Logitech and MSI Mystic Light lines), so the two can't drift apart.
+    #[test]
+    fn udev_rules_match_backends() {
+        use super::*;
+        use std::collections::BTreeSet;
+        const RULES: &str = include_str!("../../assets/linux/60-lumora.rules");
+        let mut vendors = BTreeSet::new();
+        let mut products = BTreeSet::new();
+        let hex = |line: &str, key: &str| {
+            let v = line.split(&format!("ATTRS{{{key}}}==\"")).nth(1)?;
+            u16::from_str_radix(v.get(..4)?, 16).ok()
+        };
+        for line in RULES.lines().filter(|l| l.contains("idVendor")) {
+            assert!(line.starts_with("SUBSYSTEM==\"hidraw\", ") && line.ends_with(", TAG+=\"uaccess\""), "{line}");
+            let vid = hex(line, "idVendor").unwrap();
+            match hex(line, "idProduct") {
+                Some(pid) => assert!(products.insert((vid, pid)), "duplicate {line}"),
+                None => assert!(vendors.insert(vid), "duplicate {line}"),
+            }
+        }
+        assert_eq!(vendors, BTreeSet::from([logitech::LOGITECH_VID, msi::MSI_VID]));
+        let tables: BTreeSet<(u16, u16)> = [
+            asrock_polychrome_usb::usb_ids(),
+            asus_aura_usb::usb_ids(),
+            corsair_peripheral::usb_ids(),
+            gigabyte_fusion2::usb_ids(),
+            hyperx::usb_ids(),
+            msi_peripherals::usb_ids(),
+            razer::usb_ids(),
+            steelseries::usb_ids(),
+        ]
+        .concat()
+        .into_iter()
+        .filter(|(vid, _)| !vendors.contains(vid))
+        .collect();
+        assert_eq!(tables.difference(&products).collect::<Vec<_>>(), Vec::<&(u16, u16)>::new(), "missing from the rules");
+        assert_eq!(products.difference(&tables).collect::<Vec<_>>(), Vec::<&(u16, u16)>::new(), "not in any backend");
+        for adapter in ["SMBus PIIX4 adapter*", "SMBus I801 adapter*"] {
+            let line = format!("SUBSYSTEM==\"i2c-dev\", ATTR{{name}}==\"{adapter}\", TAG+=\"uaccess\"");
+            assert!(RULES.lines().any(|l| l == line), "{line}");
+        }
+    }
 }

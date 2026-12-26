@@ -96,6 +96,11 @@ const MODELS: &[Model] = &[
     m(K, 0x1741, "Pulsefire Mat XL", Proto::Mat, Some(1), Some(0xFF90)),
 ];
 
+#[cfg(test)]
+pub(super) fn usb_ids() -> Vec<(u16, u16)> {
+    MODELS.iter().map(|m| (m.vid, m.pid)).collect()
+}
+
 fn zone_names(proto: Proto) -> Vec<&'static str> {
     match proto {
         Proto::Surge => vec!["LED strip", "Logo"],

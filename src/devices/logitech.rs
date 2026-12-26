@@ -24,7 +24,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use hidapi::{HidApi, HidDevice};
 use std::time::{Duration, Instant};
 
-const LOGITECH_VID: u16 = 0x046D;
+pub(super) const LOGITECH_VID: u16 = 0x046D;
 const HIDPP_USAGE_PAGE: u16 = 0xFF00;
 const HIDPP_LONG_USAGE: u16 = 0x0002;
 const REPORT_LONG: u8 = 0x11;
