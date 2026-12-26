@@ -710,3 +710,28 @@ with `data-vk="<buttonId>|<appId>"` and `--v` (level 0..1). Inside:
   restart.
 - macOS per-app control works only after the permission was granted in
   Lumora.
+
+## Pairing that survives a new PC address (added 2026-12-07)
+
+A phone keeps its pairing (the token, in `localStorage`) per web address, so
+a PC that got a new IP used to mean pairing again. The host now also answers
+under the PC's mDNS name, which follows the PC to any IP:
+
+- The name: macOS `scutil --get LocalHostName`, Windows `COMPUTERNAME`,
+  Linux `/proc/sys/kernel/hostname` (avahi announces it), first label only,
+  lower case, a plain DNS label, plus `.local` (`host.rs` `local_name`). The
+  host does not announce it itself; the OS does.
+- The Host header may be the IP or that name; a WebSocket `Origin` must be
+  `http://` plus the Host the request came to (`http.rs`).
+- `GET /probe` (no login): `{id, name}`, where `id` is random per host run
+  and `name` is `"<name>.local:<port>"` or null.
+  `Access-Control-Allow-Origin` is the IP origin, and the CSP allows
+  `connect-src http://*.local:*`, so the IP page can read it from the name.
+- An unpaired page opened by IP reads `/probe` from both addresses and moves
+  to the name when the ids match (`logic.js` `nameTarget`). Pairing and the
+  Home Screen icon then use the name. A phone that can't resolve `.local`
+  (some Android versions) stays on the IP, as before.
+- Phones paired before this change stay on the IP until they pair again.
+- Checked: Deck tests for the Host, Origin and `/probe` rules; in headless
+  Chrome an unpaired page at the IP moved to `roaid-mac.local`. Not checked
+  on a real phone, or across a real address change.

@@ -637,5 +637,25 @@ const activity = () => { S.lastActivity = Date.now(); };
 document.addEventListener('pointerdown', activity, true);
 document.addEventListener('keydown', activity, true);
 
+// Not paired yet and opened by IP: pair under the PC's .local name instead
+// when this phone can reach it, so the pairing survives a new PC address.
+// Phones that can't resolve .local (some Android) pair on the IP as before.
+async function moveToName() {
+  const get = async url => {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 2500);
+    try { const r = await fetch(url, { cache: 'no-store', signal: ctl.signal }); return r.ok ? await r.json() : null; }
+    finally { clearTimeout(t); }
+  };
+  try {
+    if (!/^\d/.test(location.hostname)) return false;
+    const here = await get('/probe');
+    if (!here?.name) return false;
+    const url = L.nameTarget(location.hostname, here, await get(`http://${here.name}/probe`));
+    if (url) { location.replace(url); return true; }
+  } catch { /* not reachable by name: stay on the IP */ }
+  return false;
+}
+
 initPhoto();
-if (P.token) { showConn(false); net.start(); } else showPair();
+if (P.token) { showConn(false); net.start(); } else { showConn(false); moveToName().then(moved => { if (!moved) showPair(); }); }
