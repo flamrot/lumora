@@ -97,16 +97,23 @@ impl Smbus {
 
     /// A word write then a block write, under one lock (see above).
     pub fn write_word_then_block(&self, addr: u8, word: (u8, u16), block_cmd: u8, data: &[u8]) -> Result<()> {
-        if data.is_empty() || data.len() > 32 {
-            bail!("SMBus block must be 1..=32 bytes");
-        }
-        let mut bytes = [0u8; 40];
-        bytes[0] = data.len() as u8;
-        bytes[1..=data.len()].copy_from_slice(data);
-        let words: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let words = block_words(data)?;
         let _g = self.lock()?;
         self.xfer_locked(addr, SMBUS_WRITE, word.0, PROTO_WORD_DATA, &[word.1 as u64], &mut [])?;
         self.xfer_locked(addr, SMBUS_WRITE, block_cmd, PROTO_BLOCK_DATA, &words, &mut [])
+    }
+
+    /// One block write (1..=32 bytes).
+    pub fn write_block_data(&self, addr: u8, cmd: u8, data: &[u8]) -> Result<()> {
+        let words = block_words(data)?;
+        self.xfer(addr, SMBUS_WRITE, cmd, PROTO_BLOCK_DATA, &words, &mut [])
+    }
+
+    /// The SMBus controller's PCI subsystem vendor (the board maker, e.g. 0x1458 Gigabyte).
+    pub fn pci_subsystem_vendor(&self) -> Option<u16> {
+        let mut out = [0u64; 3];
+        self.exec("ioctl_identity", &[], &mut out).ok()?;
+        Some((out[2] >> 32) as u16)
     }
 
     /// Returns (controller name, I/O base).
@@ -207,6 +214,17 @@ impl Smbus {
         self.xfer(addr, SMBUS_WRITE, cmd, PROTO_WORD_DATA, &[val as u64], &mut [])
     }
 
+}
+
+/// The module's block data: length then bytes, packed into u64s.
+fn block_words(data: &[u8]) -> Result<Vec<u64>> {
+    if data.is_empty() || data.len() > 32 {
+        bail!("SMBus block must be 1..=32 bytes");
+    }
+    let mut bytes = [0u8; 40];
+    bytes[0] = data.len() as u8;
+    bytes[1..=data.len()].copy_from_slice(data);
+    Ok(bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 // PawnIo and GlobalMutex close their handles in their own Drop impls.

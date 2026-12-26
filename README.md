@@ -61,6 +61,7 @@ Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/re
 | Other MSI boards with the 185-byte report | Mystic Light | Experimental |
 | ASUS Aura (USB); ASUS boards and RAM over SMBus | Aura USB HID / ENE SMBus | Experimental |
 | Gigabyte RGB Fusion 2 (USB) | Fusion 2 HID | Experimental |
+| Gigabyte RGB Fusion 2 over SMBus (2018-era AORUS boards on OpenRGB's list) | Fusion 2 SMBus (IT8295) | Experimental |
 | ASRock Polychrome (USB) | Polychrome HID | Experimental |
 | Razer, Corsair, SteelSeries and HyperX mice and keyboards | Each vendor's HID protocol | Experimental |
 | MSI Vigor GK30 keyboard, MSI Clutch GM11 mouse (lighting) | MSI HID feature reports | Experimental |

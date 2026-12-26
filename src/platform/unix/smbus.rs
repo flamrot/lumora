@@ -154,15 +154,25 @@ impl Smbus {
 
     /// A word write then a block write.
     pub fn write_word_then_block(&self, addr: u8, word: (u8, u16), block_cmd: u8, data: &[u8]) -> Result<()> {
-        if data.is_empty() || data.len() > 32 {
-            bail!("SMBus block must be 1..=32 bytes");
-        }
-        let mut d = [0u8; 34];
-        d[0] = data.len() as u8;
-        d[1..=data.len()].copy_from_slice(data);
+        let mut d = block(data)?;
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.write_word_data(addr, word.0, word.1)?;
         self.xfer(addr, WRITE, block_cmd, BLOCK_DATA, Some(&mut d))
+    }
+
+    /// One block write (1..=32 bytes).
+    pub fn write_block_data(&self, addr: u8, cmd: u8, data: &[u8]) -> Result<()> {
+        let mut d = block(data)?;
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.xfer(addr, WRITE, cmd, BLOCK_DATA, Some(&mut d))
+    }
+
+    /// The SMBus controller's PCI subsystem vendor (the board maker, e.g. 0x1458
+    /// Gigabyte), from the PCI device the adapter sits on. A sysfs read only.
+    pub fn pci_subsystem_vendor(&self) -> Option<u16> {
+        let dir = std::fs::canonicalize(format!("/sys/bus/i2c/devices/i2c-{}", self.port().bus)).ok()?;
+        let s = std::fs::read_to_string(dir.parent()?.join("subsystem_vendor")).ok()?;
+        u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
     }
 
     /// Returns (controller name, I/O base).
@@ -212,6 +222,17 @@ impl Smbus {
         let spd = self.spd(addr)?;
         offsets.iter().map(|&o| spd.get(256 + o as usize).copied().context("SPD has no page 1")).collect()
     }
+}
+
+/// i2c_smbus_data for a block: length then bytes.
+fn block(data: &[u8]) -> Result<[u8; 34]> {
+    if data.is_empty() || data.len() > 32 {
+        bail!("SMBus block must be 1..=32 bytes");
+    }
+    let mut d = [0u8; 34];
+    d[0] = data.len() as u8;
+    d[1..=data.len()].copy_from_slice(data);
+    Ok(d)
 }
 
 #[cfg(test)]
