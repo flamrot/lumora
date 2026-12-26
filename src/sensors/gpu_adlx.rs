@@ -2,7 +2,7 @@
 //! Radeon driver). Uses the C interface: every ADLX object is a pointer to
 //! a struct whose first field is its vtable. Vtable indices below come from
 //! the ADLX SDK v2.0 headers (ISystem.h, IPerformanceMonitoring.h); the
-//! interfaces used here are unchanged since ADLX 1.0.
+//! interfaces used here are unchanged since ADLX 1.0. NVIDIA: gpu_nvml.rs.
 
 use anyhow::{anyhow, bail, Result};
 use std::ffi::c_void;
@@ -211,20 +211,34 @@ impl Drop for AdlxSession {
 static SHARED: std::sync::Mutex<std::sync::Weak<std::sync::Mutex<AdlxSession>>> =
     std::sync::Mutex::new(std::sync::Weak::new());
 
-pub struct Adlx(Option<std::sync::Arc<std::sync::Mutex<AdlxSession>>>);
+/// AMD through ADLX or NVIDIA through NVML (the name predates NVIDIA).
+pub struct Adlx(Option<std::sync::Arc<std::sync::Mutex<AdlxSession>>>, Option<super::gpu_nvml::Nvml>);
 
 impl Adlx {
     pub fn open() -> Result<Self> {
+        // NVML first: nvml.dll only works with an NVIDIA GPU present, while
+        // ADLX also loads for the Radeon iGPU next to an NVIDIA card.
+        let nv_err = match super::gpu_nvml::Nvml::open() {
+            Ok(n) => return Ok(Self(None, Some(n))),
+            Err(e) => e,
+        };
+        Self::open_amd().map_err(|e| anyhow!("{e:#}; {nv_err:#}"))
+    }
+
+    fn open_amd() -> Result<Self> {
         let mut slot = SHARED.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = slot.upgrade() {
-            return Ok(Self(Some(existing)));
+            return Ok(Self(Some(existing), None));
         }
         let session = std::sync::Arc::new(std::sync::Mutex::new(AdlxSession::open()?));
         *slot = std::sync::Arc::downgrade(&session);
-        Ok(Self(Some(session)))
+        Ok(Self(Some(session), None))
     }
 
     pub fn sample(&mut self) -> GpuReading {
+        if let Some(n) = self.1.as_mut() {
+            return n.sample();
+        }
         self.0.as_ref().and_then(|s| s.lock().ok().map(|mut s| s.sample())).unwrap_or_default()
     }
 }
