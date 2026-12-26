@@ -9,6 +9,8 @@ mod fps_etw;
 #[cfg_attr(target_os = "macos", path = "macos/gpu.rs")]
 #[cfg_attr(all(unix, not(target_os = "macos")), path = "unix/gpu_adlx.rs")]
 mod gpu_adlx;
+#[cfg(windows)]
+mod gpu_nvml;
 #[cfg(target_os = "macos")]
 #[path = "macos/iokit.rs"]
 pub mod iokit;

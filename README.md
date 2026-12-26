@@ -64,6 +64,8 @@ Download `Lumora-macos.zip` from [Releases](https://github.com/flamrot/lumora/re
 | Razer, Corsair, SteelSeries and HyperX mice and keyboards | Each vendor's HID protocol | Experimental |
 | MSI Vigor GK30 keyboard, MSI Clutch GM11 mouse (lighting) | MSI HID feature reports | Experimental |
 | Windows Dynamic Lighting devices | HID LampArray | Experimental |
+| Sensors on Windows: AMD Ryzen CPU temperature and clocks, Radeon GPU | PawnIO `AMDFamily17`, AMD ADLX | Working |
+| Sensors on Windows: Intel CPU temperature and clocks, NVIDIA GPU | PawnIO `IntelMSR`, NVIDIA NVML | Experimental |
 
 Experimental backends follow the published protocols but haven't been confirmed on real hardware yet; the app marks them as such.
 
@@ -130,7 +132,7 @@ lumora --shots DIR            save a screenshot of every tab
 
 ## Third-party
 
-- `assets/pawnio/SmbusPIIX4.bin`, `AMDFamily17.bin` and `LpcIO.bin` are from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
+- `assets/pawnio/SmbusPIIX4.bin`, `AMDFamily17.bin`, `IntelMSR.bin` and `LpcIO.bin` are from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), LGPL-2.1 (see `assets/pawnio/COPYING`).
 - `assets/fonts/` holds the Barlow fonts, SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
 
 ## License

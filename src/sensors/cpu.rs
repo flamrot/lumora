@@ -1,11 +1,12 @@
-//! CPU usage (all users, no admin) plus Ryzen temperature and clocks
-//! through PawnIO's signed AMDFamily17 module (admin).
+//! CPU usage (all users, no admin) plus temperature and clocks through
+//! PawnIO's signed AMDFamily17 (Ryzen) or IntelMSR module (admin).
 
 use crate::pawnio::{GlobalMutex, PawnIo};
 use anyhow::{bail, Result};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
 static AMD_MODULE: &[u8] = include_bytes!("../../assets/pawnio/AMDFamily17.bin");
+static INTEL_MODULE: &[u8] = include_bytes!("../../assets/pawnio/IntelMSR.bin");
 
 // ---------------------------------------------------------------- usage
 
@@ -54,18 +55,57 @@ const MSR_MPERF: u64 = 0xC000_00E7;
 const MSR_APERF: u64 = 0xC000_00E8;
 const MSR_PSTATE_DEF0: u64 = 0xC001_0064;
 
-struct Ryzen {
+// ---------------------------------------------------------------- Intel
+
+const MSR_IA32_MPERF: u64 = 0xE7;
+const MSR_IA32_APERF: u64 = 0xE8;
+const MSR_PLATFORM_INFO: u64 = 0xCE;
+const MSR_IA32_TEMPERATURE_TARGET: u64 = 0x1A2;
+const MSR_IA32_PACKAGE_THERM_STATUS: u64 = 0x1B1;
+
+/// Package temperature in °C: TjMax (TEMPERATURE_TARGET bits 23:16) minus
+/// the digital readout below it (PACKAGE_THERM_STATUS bits 22:16).
+fn intel_temp(target: u64, status: u64) -> f32 {
+    ((target >> 16) & 0xFF) as f32 - ((status >> 16) & 0x7F) as f32
+}
+
+/// Base (non-turbo) clock: PLATFORM_INFO bits 15:8 times 100 MHz.
+fn intel_base_mhz(platform_info: u64) -> f32 {
+    ((platform_info >> 8) & 0xFF) as f32 * 100.0
+}
+
+fn is_intel() -> bool {
+    let r = std::arch::x86_64::__cpuid(0);
+    [r.ebx, r.edx, r.ecx] == [0x756E_6547, 0x4965_6E69, 0x6C65_746E] // "GenuineIntel"
+}
+
+/// Ryzen or Intel CPU sensors through one PawnIO module.
+struct CpuMsr {
     io: PawnIo,
-    pci_lock: GlobalMutex,
+    /// Ryzen only: SMN reads go through the PCI config space.
+    pci_lock: Option<GlobalMutex>,
+    intel: bool,
+    /// APERF/MPERF reference clock: P0 on Ryzen, base clock on Intel.
     p0_mhz: f32,
+    mperf: u64,
+    aperf: u64,
     prev: Vec<Option<(u64, u64)>>,
 }
 
-impl Ryzen {
+impl CpuMsr {
     fn open(threads: usize) -> Result<Self> {
+        if is_intel() {
+            let io = PawnIo::open(INTEL_MODULE, "CPU temperature")?;
+            let mut r = Self { io, pci_lock: None, intel: true, p0_mhz: 0.0, mperf: MSR_IA32_MPERF, aperf: MSR_IA32_APERF, prev: vec![None; threads] };
+            r.p0_mhz = intel_base_mhz(r.read_msr(MSR_PLATFORM_INFO)?);
+            if r.p0_mhz == 0.0 {
+                bail!("unexpected platform info");
+            }
+            return Ok(r);
+        }
         let io = PawnIo::open(AMD_MODULE, "CPU temperature")?;
-        let pci_lock = GlobalMutex::new(r"Global\Access_PCI")?;
-        let mut r = Self { io, pci_lock, p0_mhz: 0.0, prev: vec![None; threads] };
+        let pci_lock = Some(GlobalMutex::new(r"Global\Access_PCI")?);
+        let mut r = Self { io, pci_lock, intel: false, p0_mhz: 0.0, mperf: MSR_MPERF, aperf: MSR_APERF, prev: vec![None; threads] };
         // P0 frequency: CoreCOF = CpuFid / CpuDfsId * 200 MHz.
         let p0 = r.read_msr(MSR_PSTATE_DEF0)?;
         let fid = (p0 & 0xFF) as f32;
@@ -83,9 +123,13 @@ impl Ryzen {
         Ok(out[0])
     }
 
-    /// Tctl/Tdie in °C (Zen 3 desktop parts have no Tctl offset).
+    /// Tctl/Tdie in °C (Zen 3 desktop parts have no Tctl offset), or the
+    /// Intel package temperature.
     fn temperature(&self) -> Result<f32> {
-        let _g = self.pci_lock.lock(500)?;
+        if self.intel {
+            return Ok(intel_temp(self.read_msr(MSR_IA32_TEMPERATURE_TARGET)?, self.read_msr(MSR_IA32_PACKAGE_THERM_STATUS)?));
+        }
+        let _g = self.pci_lock.as_ref().map(|l| l.lock(500)).transpose()?;
         let mut out = [0u64; 1];
         self.io.exec("ioctl_read_smn", &[SMN_THM_TCON_CUR_TMP], &mut out)?;
         let v = out[0] as u32;
@@ -111,7 +155,7 @@ impl Ryzen {
             if original == 0 {
                 original = prev_mask;
             }
-            let (Ok(a), Ok(m)) = (self.read_msr(MSR_APERF), self.read_msr(MSR_MPERF)) else { continue };
+            let (Ok(a), Ok(m)) = (self.read_msr(self.aperf), self.read_msr(self.mperf)) else { continue };
             if let Some((pa, pm)) = self.prev[i] {
                 let (da, dm) = (a.wrapping_sub(pa), m.wrapping_sub(pm));
                 if dm > 0 {
@@ -144,18 +188,18 @@ pub struct CpuReading {
 
 pub struct CpuSampler {
     prev: Vec<(i64, i64)>,
-    ryzen: Option<Ryzen>,
+    msr: Option<CpuMsr>,
 }
 
 impl CpuSampler {
     /// Returns the sampler and, if temperature/clocks are unavailable, why.
     pub fn new() -> (Self, Option<String>) {
         let prev = core_times();
-        let (ryzen, warn) = match Ryzen::open(prev.len()) {
+        let (msr, warn) = match CpuMsr::open(prev.len()) {
             Ok(r) => (Some(r), None),
             Err(e) => (None, Some(format!("CPU temperature/clock unavailable: {e:#}"))),
         };
-        (Self { prev, ryzen }, warn)
+        (Self { prev, msr }, warn)
     }
 
     pub fn sample(&mut self) -> CpuReading {
@@ -173,7 +217,7 @@ impl CpuSampler {
         let usage = if per_core.is_empty() { 0.0 } else { per_core.iter().sum::<f32>() / per_core.len() as f32 };
         let usage_max_core = per_core.iter().cloned().fold(0.0, f32::max);
 
-        let (temp, clocks) = match self.ryzen.as_mut() {
+        let (temp, clocks) = match self.msr.as_mut() {
             Some(r) => (r.temperature().ok(), r.clocks()),
             None => (None, None),
         };
@@ -184,5 +228,19 @@ impl CpuSampler {
             clock_avg_ghz: clocks.map(|c| c.0),
             clock_max_ghz: clocks.map(|c| c.1),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intel_msr_decoding() {
+        // TjMax 100 (with a TCC offset in bits 29:24 that must be ignored),
+        // readout 35 below it, plus status flags around the readout field.
+        assert_eq!(intel_temp(0x0564_0000, 0x8823_0003), 65.0);
+        assert_eq!(intel_temp(0x0069_0000, 0x0000_0000), 105.0);
+        assert_eq!(intel_base_mhz(0x0000_2400), 3600.0);
     }
 }
