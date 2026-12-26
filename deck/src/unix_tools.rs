@@ -194,16 +194,31 @@ pub fn ydotool_socket(env_socket: Option<&str>, runtime_dir: Option<&str>) -> Pa
     }
 }
 
+/// The host's own ydotoold socket, in the user-only runtime dir.
+pub fn own_ydotool_socket(runtime_dir: &str) -> PathBuf {
+    PathBuf::from(format!("{runtime_dir}/lumora/ydotool_socket"))
+}
+
+pub fn ydotoold_args(socket: &str) -> Vec<String> {
+    // Keyboard only: the deck never moves the mouse. The default socket mode is 0600.
+    ["--socket-path", socket, "--mouse-off"].map(String::from).to_vec()
+}
+
 // ---- capabilities ----
 
 pub enum Input {
     X11,
+    /// The user's own ydotoold answers on its socket.
     Ydotool,
+    /// ydotool is installed and /dev/uinput is open to the user: the host runs its own ydotoold.
+    OwnYdotoold,
     /// Not usable: the capability to report and the error an action gets.
     Off { cap: Cap, error: ActionError },
 }
 
-pub fn input_backend(has: &dyn Fn(&str) -> bool, x11: bool, ydotool_socket_exists: bool) -> Input {
+/// `socket_answers`: the user's ydotoold socket accepts a connection (a stale file left by a
+/// crashed daemon does not). `can_start`: the user can open /dev/uinput and has a runtime dir.
+pub fn input_backend(has: &dyn Fn(&str) -> bool, x11: bool, socket_answers: bool, can_start: bool) -> Input {
     if x11 {
         if has("xdotool") {
             return Input::X11;
@@ -215,20 +230,30 @@ pub fn input_backend(has: &dyn Fn(&str) -> bool, x11: bool, ydotool_socket_exist
         };
     }
     // shortcut: no RemoteDesktop portal support yet (needs a D-Bus library); add it when Wayland users without ydotool ask.
-    if has("ydotool") && ydotool_socket_exists {
+    if has("ydotool") && socket_answers {
         return Input::Ydotool;
     }
-    let hint = "Install ydotool and start ydotoold, or log in to an X11 session.";
+    if has("ydotool") && has("ydotoold") {
+        if can_start {
+            return Input::OwnYdotoold;
+        }
+        let hint = "Your user can't open /dev/uinput. Give it access (for example a udev rule with TAG+=\"uaccess\") or start ydotoold yourself, or log in to an X11 session.";
+        return Input::Off {
+            cap: Cap::no("uinput-denied", hint),
+            error: ActionError::new("permission", "Keyboard input is not allowed for this Wayland session.").hint(hint),
+        };
+    }
+    let hint = "Install ydotool (it includes ydotoold), or log in to an X11 session.";
     Input::Off {
         cap: Cap::no("wayland-input-not-set-up", hint),
         error: ActionError::new("unavailable", "Keyboard input is not set up for this Wayland session.").hint(hint),
     }
 }
 
-pub fn capabilities(has: &dyn Fn(&str) -> bool, x11: bool, ydotool_socket_exists: bool) -> Capabilities {
+pub fn capabilities(has: &dyn Fn(&str) -> bool, x11: bool, socket_answers: bool, can_start: bool) -> Capabilities {
     let any = |names: &[&str]| names.iter().any(|n| has(n));
     let need = |name: &str, hint: &str| if has(name) { Cap::yes() } else { Cap::no(format!("{name}-missing"), hint) };
-    let input = match input_backend(has, x11, ydotool_socket_exists) {
+    let input = match input_backend(has, x11, socket_answers, can_start) {
         Input::Off { cap, .. } => cap,
         _ => Cap::yes(),
     };
@@ -911,36 +936,55 @@ mod tests {
         assert_eq!(ydotool_socket(Some("/s"), Some("/run")), PathBuf::from("/s"));
         assert_eq!(ydotool_socket(None, Some("/run/user/1")), PathBuf::from("/run/user/1/.ydotool_socket"));
         assert_eq!(ydotool_socket(Some(""), None), PathBuf::from("/tmp/.ydotool_socket"));
+        assert_eq!(own_ydotool_socket("/run/user/1"), PathBuf::from("/run/user/1/lumora/ydotool_socket"));
+        assert_eq!(ydotoold_args("/s"), ["--socket-path", "/s", "--mouse-off"]);
     }
 
     #[test]
     fn capabilities_with_reasons_and_hints() {
         let all = |n: &str| ["gio", "xdg-open", "xdotool", "playerctl", "loginctl"].contains(&n);
-        let c = capabilities(&all, true, false);
+        let c = capabilities(&all, true, false, false);
         assert_eq!(c, Capabilities::all());
-        let none = capabilities(&|_| false, true, false);
+        let none = capabilities(&|_| false, true, false, false);
         for cap in [&none.app, &none.url, &none.hotkey, &none.text, &none.media, &none.system] {
             assert!(!cap.ok && cap.reason.is_some() && cap.hint.is_some());
         }
         assert!(none.app.hint.as_deref().unwrap().contains("glib"));
         assert_eq!(none.hotkey.reason.as_deref(), Some("xdotool-missing"));
-        // Wayland: ydotool alone is not enough, ydotoold's socket must exist.
-        let way = |n: &str| n == "ydotool";
-        let off = capabilities(&way, false, false);
+        // Wayland without ydotool: nothing to start.
+        let off = capabilities(&|_| false, false, true, true);
         assert_eq!(off.hotkey.reason.as_deref(), Some("wayland-input-not-set-up"));
-        assert!(off.text.hint.as_deref().unwrap().contains("ydotoold"));
-        assert!(capabilities(&way, false, true).text.ok);
-        match input_backend(&way, false, false) {
+        assert!(off.text.hint.as_deref().unwrap().contains("Install ydotool"));
+        // A user ydotoold that answers is used as before, even without ydotoold on PATH.
+        let way = |n: &str| n == "ydotool";
+        assert!(matches!(input_backend(&way, false, true, false), Input::Ydotool));
+        assert!(capabilities(&way, false, true, false).text.ok);
+        match input_backend(&way, false, false, true) {
             Input::Off { error, .. } => assert_eq!(error.code, "unavailable"),
             _ => panic!("expected off"),
         }
-        match input_backend(&|_| false, true, true) {
+        // ydotool and ydotoold installed, no answering socket (none or stale): the host starts its own.
+        let both = |n: &str| n == "ydotool" || n == "ydotoold";
+        assert!(matches!(input_backend(&both, false, false, true), Input::OwnYdotoold));
+        assert!(matches!(input_backend(&both, false, true, true), Input::Ydotool));
+        assert!(capabilities(&both, false, false, true).hotkey.ok);
+        // ...unless the user can't open /dev/uinput.
+        let denied = capabilities(&both, false, false, false);
+        assert_eq!(denied.hotkey.reason.as_deref(), Some("uinput-denied"));
+        assert!(denied.text.hint.as_deref().unwrap().contains("/dev/uinput"));
+        match input_backend(&both, false, false, false) {
+            Input::Off { error, .. } => assert_eq!(error.code, "permission"),
+            _ => panic!("expected off"),
+        }
+        // X11 ignores ydotool entirely.
+        match input_backend(&|_| false, true, true, true) {
             Input::Off { error, .. } => assert_eq!(error.code, "missing-dependency"),
             _ => panic!("expected off"),
         }
-        assert!(capabilities(&|n| n == "xdg-screensaver", true, false).system.ok);
-        assert!(!capabilities(&|n| n == "xdg-screensaver", false, false).system.ok);
-        assert!(capabilities(&|n| n == "pactl", true, false).media.ok);
+        assert!(matches!(input_backend(&|n| n == "xdotool", true, true, true), Input::X11));
+        assert!(capabilities(&|n| n == "xdg-screensaver", true, false, false).system.ok);
+        assert!(!capabilities(&|n| n == "xdg-screensaver", false, false, false).system.ok);
+        assert!(capabilities(&|n| n == "pactl", true, false, false).media.ok);
     }
 
     #[test]
