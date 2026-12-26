@@ -21,12 +21,14 @@ const OUT_LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_DESKTOP_FILE: u64 = 256 * 1024;
 
 pub fn new_adapter() -> Arc<dyn Adapter> {
-    Arc::new(UnixAdapter { caps: Mutex::new(None) })
+    Arc::new(UnixAdapter { caps: Mutex::new(None), ydotoold: Mutex::new(()) })
 }
 
 pub struct UnixAdapter {
     /// Capabilities, probed at most once a minute.
     caps: Mutex<Option<(Instant, Capabilities)>>,
+    /// Held while checking or starting the host's own ydotoold, so two actions never start two.
+    ydotoold: Mutex<()>,
 }
 
 // ---- environment and PATH ----
@@ -54,6 +56,30 @@ fn x11() -> bool {
 
 fn ydotool_socket() -> PathBuf {
     t::ydotool_socket(env("YDOTOOL_SOCKET").as_deref(), env("XDG_RUNTIME_DIR").as_deref())
+}
+
+/// A live ydotoold accepts a connection; a file left by a crashed one is refused.
+fn socket_answers(p: &Path) -> bool {
+    match std::os::unix::net::UnixDatagram::unbound().and_then(|s| s.connect(p)) {
+        Ok(_) => true,
+        // Something listens on a stream socket (ydotool 0.1.x): leave it to ydotool, as before.
+        Err(e) => e.raw_os_error() == Some(libc::EPROTOTYPE),
+    }
+}
+
+fn own_ydotool_socket() -> Option<PathBuf> {
+    env("XDG_RUNTIME_DIR").map(|d| t::own_ydotool_socket(&d))
+}
+
+/// Opening /dev/uinput creates no device; it only tells whether ydotoold could.
+fn uinput_ok() -> bool {
+    std::fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+}
+
+/// (X11, the user's ydotoold answers, the host could start its own); Wayland probes skipped on X11.
+fn input_probe() -> (bool, bool, bool) {
+    let x = x11();
+    (x, !x && socket_answers(&ydotool_socket()), !x && own_ydotool_socket().is_some() && uinput_ok())
 }
 
 // ---- macOS ----
@@ -360,14 +386,62 @@ fn interfaces() -> Vec<t::IfAddr> {
 
 impl UnixAdapter {
     fn input_run(&self, a: Vec<String>, secs: u64) -> ActionResult {
-        match t::input_backend(&has, x11(), ydotool_socket().exists()) {
-            t::Input::Off { error, .. } => Err(error),
-            t::Input::X11 => checked("xdotool", run("xdotool", &a, &[], secs), "").map(|_| ()),
-            t::Input::Ydotool => {
-                let sock = ydotool_socket().to_string_lossy().into_owned();
-                checked("ydotool", run("ydotool", &a, &[("YDOTOOL_SOCKET", sock)], secs), "").map(|_| ())
-            }
+        let (x, answers, can_start) = input_probe();
+        let sock = match t::input_backend(&has, x, answers, can_start) {
+            t::Input::Off { error, .. } => return Err(error),
+            t::Input::X11 => return checked("xdotool", run("xdotool", &a, &[], secs), "").map(|_| ()),
+            t::Input::Ydotool => ydotool_socket(),
+            t::Input::OwnYdotoold => self.own_ydotoold()?,
+        };
+        checked("ydotool", run("ydotool", &a, &[("YDOTOOL_SOCKET", sock.to_string_lossy().into_owned())], secs), "").map(|_| ())
+    }
+
+    /// Starts the host's own ydotoold on a private socket unless it already answers. Only actions
+    /// get here, so LUMORA_DECK_DRY_RUN never starts it. It dies with the host (PDEATHSIG).
+    fn own_ydotoold(&self) -> Result<PathBuf, ActionError> {
+        let _one = self.ydotoold.lock().unwrap_or_else(|p| p.into_inner());
+        let sock = own_ydotool_socket().ok_or_else(|| ActionError::failed("XDG_RUNTIME_DIR is not set."))?;
+        if socket_answers(&sock) {
+            return Ok(sock);
         }
+        let fail = || ActionError::failed("ydotoold did not start.").hint("Start ydotoold yourself, or log in to an X11 session.");
+        if let Some(dir) = sock.parent() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_| fail())?;
+        }
+        let _ = std::fs::remove_file(&sock); // stale, from a daemon that died
+        let a = t::ydotoold_args(&sock.to_string_lossy());
+        // The spawning thread waits on the daemon for its whole life: PDEATHSIG fires when that thread ends.
+        std::thread::spawn(move || {
+            let mut c = Command::new("ydotoold");
+            c.args(a).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                let host = std::process::id();
+                // SAFETY: prctl, getppid and _exit are async-signal-safe.
+                unsafe {
+                    c.pre_exec(move || {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        if libc::getppid() as u32 != host {
+                            libc::_exit(0); // the host already exited
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            if let Ok(mut child) = c.spawn() {
+                let _ = child.wait();
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            if socket_answers(&sock) {
+                return Ok(sock);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(fail())
     }
 
     fn mpris(&self, key: MediaKey) -> ActionResult {
@@ -427,7 +501,8 @@ impl Adapter for UnixAdapter {
         if let Some((_, c)) = cache.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
             return c.clone();
         }
-        let c = t::capabilities(&has, x11(), ydotool_socket().exists());
+        let (x, answers, can_start) = input_probe();
+        let c = t::capabilities(&has, x, answers, can_start);
         *cache = Some((Instant::now(), c.clone()));
         c
     }

@@ -77,6 +77,7 @@ Linux: lighting, sensors, per-app audio, game profiles, the Deck and start at lo
 - **Fans**: the motherboard's sensor driver (often `nct6775` or `it87`) and write access to `/sys/class/hwmon/*/pwm*` (root or a udev rule).
 - **RAM lighting**: the `i2c-dev` module and access to `/dev/i2c-*`.
 - **Clips**: gpu-screen-recorder on Wayland.
+- **Deck hotkeys and typing**: xdotool on X11; ydotool on Wayland (built into Bazzite). Lumora starts its own `ydotoold` when yours isn't running, which needs your user to be able to open `/dev/uinput`.
 
 macOS (13 or later; per-app audio needs 14.2): a menu bar app with USB lighting, CPU/GPU/RAM sensors and temperatures, the overlay and notices, clips through ScreenCaptureKit and VideoToolbox, per-app volume, mute and output through Core Audio process taps, game profiles, Low Power / High Power Mode, the Deck, and start at login. Not on a Mac: game FPS, per-app microphones, fan control and RAM lighting. Changing the power mode asks for an administrator password, so it never switches by itself while gaming. macOS asks once each for Screen Recording (clips), System Audio Recording (per-app audio), Microphone (mic in clips) and Accessibility (Deck hotkeys).
 
